@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 use anyhow::{bail, Result};
@@ -95,7 +96,14 @@ pub(crate) fn list() -> Result<()> {
                 (non_zero as u64) * 64 * 1024
             })?
         } else {
-            meta.blocks() * 512
+            #[cfg(unix)]
+            {
+                meta.blocks() * 512
+            }
+            #[cfg(not(unix))]
+            {
+                meta.len()
+            }
         };
         checkpoints.push((name, disk_usage, meta.modified()?, is_cas));
     }

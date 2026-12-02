@@ -86,8 +86,8 @@ const NBD_EIO: u32 = 5;
 const NBD_EINVAL: u32 = 22;
 
 /// Handle one NBD client connection (blocking I/O on the stream).
-pub fn handle_client(
-    mut stream: std::os::unix::net::UnixStream,
+pub fn handle_client<S: Read + Write>(
+    mut stream: S,
     backend: Arc<dyn NbdBackend>,
 ) -> anyhow::Result<()> {
     handshake(&mut stream, backend.as_ref())?;
@@ -95,8 +95,8 @@ pub fn handle_client(
     Ok(())
 }
 
-fn handshake(
-    stream: &mut std::os::unix::net::UnixStream,
+fn handshake<S: Read + Write>(
+    stream: &mut S,
     backend: &dyn NbdBackend,
 ) -> anyhow::Result<()> {
     // Server sends: NBDMAGIC + IHAVEOPT + handshake flags
@@ -168,8 +168,8 @@ fn handshake(
     }
 }
 
-fn send_export_info(
-    stream: &mut std::os::unix::net::UnixStream,
+fn send_export_info<S: Write>(
+    stream: &mut S,
     option: u32,
     backend: &dyn NbdBackend,
 ) -> std::io::Result<()> {
@@ -183,8 +183,8 @@ fn send_export_info(
     stream.flush()
 }
 
-fn send_option_reply(
-    stream: &mut std::os::unix::net::UnixStream,
+fn send_option_reply<S: Write>(
+    stream: &mut S,
     option: u32,
     reply_type: u32,
     data: &[u8],
@@ -199,8 +199,8 @@ fn send_option_reply(
     Ok(())
 }
 
-fn transmission(
-    stream: &mut std::os::unix::net::UnixStream,
+fn transmission<S: Read + Write>(
+    stream: &mut S,
     backend: &dyn NbdBackend,
 ) -> anyhow::Result<()> {
     let mut req_header = [0u8; 28];
@@ -278,8 +278,8 @@ fn transmission(
     }
 }
 
-fn send_reply(
-    stream: &mut std::os::unix::net::UnixStream,
+fn send_reply<S: Write>(
+    stream: &mut S,
     error: u32,
     handle: &[u8],
     data: Option<&[u8]>,

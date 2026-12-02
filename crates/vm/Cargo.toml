@@ -27,3 +27,6 @@ vm-darwin = { version = "2.0.2", path = "../vm-darwin" }
 vm-linux = { version = "2.0.2", path = "../vm-linux" }
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 vm-ch = { version = "2.0.2", path = "../vm-ch" }
+[target.'cfg(target_os = "windows")'.dependencies]
+vm-windows = { version = "2.0.2", path = "../vm-windows" }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }

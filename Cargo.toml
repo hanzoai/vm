@@ -5,6 +5,7 @@ members = [
     "crates/vm-darwin",
     "crates/vm-linux",
     "crates/vm-ch",
+    "crates/vm-windows",
     "crates/vm-proto",
     "crates/vm-proxy",
     "crates/vm-sdk",

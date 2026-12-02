@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::io::RawFd;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket};
@@ -82,7 +81,7 @@ pub struct NetworkStack {
 
 impl NetworkStack {
     pub fn new(
-        host_fd: RawFd,
+        host_fd: crate::NetFd,
         event_tx: mpsc::UnboundedSender<StackEvent>,
         cmd_rx: mpsc::UnboundedReceiver<StackCommand>,
     ) -> Self {

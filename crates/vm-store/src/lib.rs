@@ -8,10 +8,14 @@ pub use cas::{CasBackend, ChunkIndex, ChunkStore, LocalChunkStore};
 pub use s3::{S3ChunkStore, S3Config, Tiered};
 pub use nbd::NbdBackend;
 
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
@@ -19,19 +23,32 @@ use tracing::{debug, info, warn};
 /// Handle to a running NBD server. Dropping it shuts the server down.
 pub struct NbdHandle {
     socket_path: String,
+    #[cfg(windows)]
+    listen_addr: std::net::SocketAddr,
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// CAS backend reference for saving checkpoints. None for flat file mode.
     cas_backend: Option<Arc<CasBackend>>,
-    /// Raw fd of the active client connection, or -1 if idle.
-    /// Used by Drop to interrupt blocking reads via `libc::shutdown()`.
+    /// Raw fd of the active client connection, or -1 if idle (Unix).
+    #[cfg(unix)]
     active_fd: Arc<AtomicI32>,
+    /// Active TCP stream on Windows so Drop can shut it down.
+    #[cfg(windows)]
+    active_stream: Arc<Mutex<Option<std::net::TcpStream>>>,
 }
 
 impl NbdHandle {
     /// NBD URI for VZNetworkBlockDeviceStorageDeviceAttachment.
     pub fn uri(&self) -> String {
-        format!("nbd+unix:///export?socket={}", self.socket_path)
+        #[cfg(unix)]
+        {
+            format!("nbd+unix:///export?socket={}", self.socket_path)
+        }
+        #[cfg(windows)]
+        {
+            let _ = &self.socket_path;
+            format!("nbd://{}/export", self.listen_addr)
+        }
     }
 
     /// Save the current disk state as a checkpoint index. Only works with CAS backend.
@@ -54,15 +71,27 @@ impl Drop for NbdHandle {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        // Interrupt any active client read by shutting down the socket
-        let fd = self.active_fd.load(Ordering::Acquire);
-        if fd >= 0 {
-            unsafe {
-                libc::shutdown(fd, libc::SHUT_RDWR);
+        #[cfg(unix)]
+        {
+            // Interrupt any active client read by shutting down the socket
+            let fd = self.active_fd.load(Ordering::Acquire);
+            if fd >= 0 {
+                unsafe {
+                    libc::shutdown(fd, libc::SHUT_RDWR);
+                }
             }
+            // Unblock accept() with a dummy connection
+            let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
         }
-        // Unblock accept() with a dummy connection
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        #[cfg(windows)]
+        {
+            if let Ok(mut guard) = self.active_stream.lock() {
+                if let Some(s) = guard.take() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            let _ = std::net::TcpStream::connect(self.listen_addr);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -70,6 +99,7 @@ impl Drop for NbdHandle {
     }
 }
 
+#[cfg(unix)]
 fn start_nbd_with_backend(
     backend: Arc<dyn NbdBackend>,
     socket_path: &str,
@@ -95,8 +125,6 @@ fn start_nbd_with_backend(
                             debug!("NBD server shutting down");
                             break;
                         }
-                        // No read timeout — shutdown interrupts via libc::shutdown()
-                        // on the fd, which makes blocking reads return immediately.
                         use std::os::unix::io::AsRawFd;
                         let fd = stream.as_raw_fd();
                         active_fd_thread.store(fd, Ordering::Release);
@@ -124,6 +152,65 @@ fn start_nbd_with_backend(
         thread: Some(thread),
         cas_backend,
         active_fd,
+    })
+}
+
+#[cfg(windows)]
+fn start_nbd_with_backend(
+    backend: Arc<dyn NbdBackend>,
+    socket_path: &str,
+    cas_backend: Option<Arc<CasBackend>>,
+) -> Result<NbdHandle> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("failed to bind local TCP NBD server")?;
+    let listen_addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+    let active_stream: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::new(Mutex::new(None));
+    let active_stream_thread = active_stream.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("vm-nbd".into())
+        .spawn(move || {
+            info!("NBD server listening on {}", listen_addr);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if shutdown_rx.try_recv().is_ok() {
+                            debug!("NBD server shutting down");
+                            break;
+                        }
+                        if let Ok(cloned) = stream.try_clone() {
+                            if let Ok(mut guard) = active_stream_thread.lock() {
+                                *guard = Some(cloned);
+                            }
+                        }
+                        info!("NBD client connected");
+                        if let Err(e) = nbd::handle_client(stream, backend.clone()) {
+                            warn!("NBD client session ended: {}", e);
+                        }
+                        if let Ok(mut guard) = active_stream_thread.lock() {
+                            *guard = None;
+                        }
+                        debug!("NBD client disconnected, waiting for reconnect...");
+                    }
+                    Err(e) => {
+                        if shutdown_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        warn!("NBD accept error: {}", e);
+                    }
+                }
+            }
+            info!("NBD server stopped");
+        })?;
+
+    Ok(NbdHandle {
+        socket_path: socket_path.to_string(),
+        listen_addr,
+        shutdown: Some(shutdown_tx),
+        thread: Some(thread),
+        cas_backend,
+        active_stream,
     })
 }
 

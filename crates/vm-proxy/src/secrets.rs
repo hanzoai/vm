@@ -179,9 +179,39 @@ async fn run_provider(
         .split_first()
         .ok_or_else(|| anyhow!("command is empty"))?;
 
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new(program);
+        c.args(args);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = if program.ends_with(".sh") {
+            let sh = [
+                r"C:\Program Files\Git\bin\sh.exe",
+                r"C:\Program Files\Git\usr\bin\sh.exe",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .unwrap_or("sh");
+            let mut c = tokio::process::Command::new(sh);
+            c.arg(program).args(args);
+            c
+        } else if program.ends_with(".cmd") || program.ends_with(".bat") {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.arg("/C").arg(program).args(args);
+            c
+        } else {
+            let mut c = tokio::process::Command::new(program);
+            c.args(args);
+            c
+        };
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

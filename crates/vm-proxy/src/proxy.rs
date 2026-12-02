@@ -2,11 +2,17 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use boring::ssl::{SslConnector, SslMethod};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+#[cfg(unix)]
+type UpstreamSsl = SslConnector;
+#[cfg(windows)]
+type UpstreamSsl = tokio_rustls::TlsConnector;
 
 use crate::config::ProxyConfig;
 use crate::dns;
@@ -36,7 +42,7 @@ pub struct ProxyEngine {
     connections: HashMap<ConnectionId, mpsc::UnboundedSender<Vec<u8>>>,
     secrets: Arc<SecretResolver>,
     ca: Arc<tokio::sync::Mutex<CertificateAuthority>>,
-    upstream_ssl: SslConnector,
+    upstream_ssl: UpstreamSsl,
     allowed_ips: AllowedIps,
 }
 
@@ -49,11 +55,24 @@ impl ProxyEngine {
         placeholders: HashMap<String, String>,
         allowed_ips: AllowedIps,
     ) -> Self {
-        // BoringSSL upstream connector — Chrome's TLS stack so Cloudflare
-        // doesn't reject our MITM connections based on JA3/JA4 fingerprint.
-        let mut builder = SslConnector::builder(SslMethod::tls()).expect("SslConnector");
-        builder.set_alpn_protos(b"\x08http/1.1").expect("ALPN");
-        let upstream_ssl = builder.build();
+        #[cfg(unix)]
+        let upstream_ssl = {
+            // BoringSSL upstream connector — Chrome's TLS stack so Cloudflare
+            // doesn't reject our MITM connections based on JA3/JA4 fingerprint.
+            let mut builder = SslConnector::builder(SslMethod::tls()).expect("SslConnector");
+            builder.set_alpn_protos(b"\x08http/1.1").expect("ALPN");
+            builder.build()
+        };
+        #[cfg(windows)]
+        let upstream_ssl = {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
+        };
 
         let config = Arc::new(config);
         let secrets = Arc::new(SecretResolver::new(config.clone(), placeholders));
@@ -141,7 +160,7 @@ async fn handle_connection(
     config: &ProxyConfig,
     ca: Arc<tokio::sync::Mutex<CertificateAuthority>>,
     secrets: Arc<SecretResolver>,
-    upstream_ssl: SslConnector,
+    upstream_ssl: UpstreamSsl,
     allowed_ips: &AllowedIps,
 ) -> anyhow::Result<()> {
     // Check if this is a connection to an exposed host port (host.vm.internal).
@@ -343,7 +362,7 @@ async fn handle_mitm(
     ca: Arc<tokio::sync::Mutex<CertificateAuthority>>,
     secrets: Arc<SecretResolver>,
     substitutions: Vec<(String, String)>,
-    upstream_ssl: SslConnector,
+    upstream_ssl: UpstreamSsl,
 ) -> anyhow::Result<()> {
     let acceptor = {
         let mut ca = ca.lock().await;
@@ -356,11 +375,21 @@ async fn handle_mitm(
     // Client-side: rustls with our generated CA cert
     let guest_tls = acceptor.accept(guest_stream).await?;
 
-    // Upstream: BoringSSL — Chrome's TLS fingerprint passes Cloudflare
+    // Upstream TLS connection
     let upstream_tcp = TcpStream::connect(dst).await?;
+    #[cfg(unix)]
     let upstream_tls = tokio_boring::connect(upstream_ssl.configure()?, &domain, upstream_tcp)
         .await
         .map_err(|e| anyhow::anyhow!("BoringSSL connect to {domain}: {e}"))?;
+    #[cfg(windows)]
+    let upstream_tls = {
+        let server_name = rustls::pki_types::ServerName::try_from(domain.clone())
+            .map_err(|e| anyhow::anyhow!("invalid TLS server name '{domain}': {e}"))?;
+        upstream_ssl
+            .connect(server_name, upstream_tcp)
+            .await
+            .map_err(|e| anyhow::anyhow!("TLS connect to {domain}: {e}"))?
+    };
 
     // HTTP/1.1 text-based relay with secret substitution
     let (mut guest_rd, mut guest_wr) = tokio::io::split(guest_tls);

@@ -13,8 +13,28 @@ pub use config::ProxyConfig;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
+#[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::sync::{Arc, RwLock};
+
+#[cfg(windows)]
+pub type NetFd = i32;
+#[cfg(unix)]
+pub type NetFd = RawFd;
+
+#[cfg(windows)]
+static WIN_PROXY_SOCKETS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<i32, std::net::UdpSocket>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn take_win_proxy_socket(id: i32) -> Option<std::net::UdpSocket> {
+    WIN_PROXY_SOCKETS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?
+        .remove(&id)
+}
 
 use lru::LruCache;
 use proxy::ProxyEngine;
@@ -59,9 +79,11 @@ fn generate_placeholder() -> String {
     format!("hanzo_tok_{:016x}{:04x}", ts, seq)
 }
 
-/// Create a Unix datagram socketpair for VZFileHandleNetworkDeviceAttachment.
-/// Returns (vm_fd, host_fd). The vm_fd goes to VZ, host_fd goes to the proxy.
-pub fn create_socketpair() -> anyhow::Result<(RawFd, RawFd)> {
+/// Create a Unix datagram socketpair (Unix) or loopback UDP socket endpoint (Windows)
+/// for VM network device attachment.
+/// Returns (vm_fd, host_fd). On Windows both equal the UDP port bound on 127.0.0.1.
+#[cfg(unix)]
+pub fn create_socketpair() -> anyhow::Result<(NetFd, NetFd)> {
     let mut fds = [0i32; 2];
     let ret = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
     if ret != 0 {
@@ -96,11 +118,24 @@ pub fn create_socketpair() -> anyhow::Result<(RawFd, RawFd)> {
     Ok((fds[0], fds[1]))
 }
 
+#[cfg(windows)]
+pub fn create_socketpair() -> anyhow::Result<(NetFd, NetFd)> {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    sock.set_nonblocking(true)?;
+    let port = sock.local_addr()?.port() as i32;
+    WIN_PROXY_SOCKETS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| anyhow::anyhow!("proxy socket mutex poisoned"))?
+        .insert(port, sock);
+    Ok((port, port))
+}
+
 /// Start the proxy engine. Returns a handle that keeps it running.
 ///
 /// - `host_fd`: the host end of the socketpair (raw L2 Ethernet frames)
 /// - `config`: proxy configuration (secrets, network rules)
-pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle> {
+pub fn start(host_fd: NetFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle> {
     // Install rustls crypto provider (process-wide, idempotent)
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 

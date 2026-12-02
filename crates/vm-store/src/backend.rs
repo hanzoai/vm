@@ -1,7 +1,11 @@
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 
-/// Flat-file backend using pread/pwrite for thread-safe positional I/O.
+/// Flat-file backend using pread/pwrite (Unix) or seek_read/seek_write (Windows)
+/// for thread-safe positional I/O.
 pub struct FlatFileBackend {
     file: File,
     path: String,
@@ -27,6 +31,7 @@ impl FlatFileBackend {
         self.size
     }
 
+    #[cfg(unix)]
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         let fd = self.file.as_raw_fd();
         let n = unsafe {
@@ -44,6 +49,12 @@ impl FlatFileBackend {
         }
     }
 
+    #[cfg(windows)]
+    pub fn read(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.seek_read(buf, offset)
+    }
+
+    #[cfg(unix)]
     pub fn write(&self, offset: u64, buf: &[u8]) -> std::io::Result<usize> {
         let fd = self.file.as_raw_fd();
         let n = unsafe {
@@ -61,6 +72,12 @@ impl FlatFileBackend {
         }
     }
 
+    #[cfg(windows)]
+    pub fn write(&self, offset: u64, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.seek_write(buf, offset)
+    }
+
+    #[cfg(unix)]
     pub fn flush(&self) -> std::io::Result<()> {
         let fd = self.file.as_raw_fd();
         let ret = unsafe { libc::fsync(fd) };
@@ -69,5 +86,10 @@ impl FlatFileBackend {
         } else {
             Ok(())
         }
+    }
+
+    #[cfg(windows)]
+    pub fn flush(&self) -> std::io::Result<()> {
+        self.file.sync_all()
     }
 }

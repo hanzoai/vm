@@ -725,6 +725,8 @@ fn clone_file_cow(src: &str, dst: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 use vm::clone_file as clone_file_cow;
+#[cfg(target_os = "windows")]
+use vm::clone_file as clone_file_cow;
 
 struct BootedVm {
     sandbox: vm::Sandbox,

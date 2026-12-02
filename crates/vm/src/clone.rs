@@ -1,21 +1,18 @@
-//! Linux rootfs clone. The base image is a 4 GB sparse ext4 file; a plain
-//! `fs::copy` materializes every hole as written zeros (~1.2 s on ext4), so
-//! clone with the cheapest mechanism the filesystem offers:
-//!
-//! 1. `ioctl(FICLONE)` — free reflink on XFS/btrfs.
-//! 2. Sparse copy — walk `lseek(SEEK_DATA)`/`lseek(SEEK_HOLE)` extents,
-//!    `copy_file_range` only the data, `ftruncate` to full size so holes
-//!    stay holes.
-//! 3. `fs::copy` — filesystems without SEEK_HOLE.
+//! Rootfs clone (Linux & Windows). The base image is a 4 GB sparse ext4 file;
+//! a plain `fs::copy` materializes every hole as written zeros, so clone with
+//! the cheapest sparse mechanism the host filesystem offers.
 #![allow(unsafe_code)]
 
 use std::fs::File;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 
 use anyhow::{Context, Result};
 
 /// Clone `src` to `dst`, preserving sparseness where the filesystem allows.
+#[cfg(target_os = "linux")]
 pub fn clone_file(src: &str, dst: &str) -> Result<()> {
     let sf = File::open(src).with_context(|| format!("failed to open {}", src))?;
     let df = File::create(dst).with_context(|| format!("failed to create {}", dst))?;
@@ -30,9 +27,70 @@ pub fn clone_file(src: &str, dst: &str) -> Result<()> {
     Ok(())
 }
 
+/// Clone `src` to `dst` on Windows NTFS using `FSCTL_SET_SPARSE` and skipping
+/// all-zero blocks, plus writing a `.source` sidecar so `vm-windows` can stage
+/// directly from its WSL2 ext4 cache when the source image is unchanged.
+#[cfg(target_os = "windows")]
+pub fn clone_file(src: &str, dst: &str) -> Result<()> {
+    use std::io::Read;
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let mut sf = File::open(src).with_context(|| format!("failed to open {}", src))?;
+    let len = sf.metadata()?.len();
+    let df = File::create(dst).with_context(|| format!("failed to create {}", dst))?;
+
+    unsafe {
+        let mut returned: u32 = 0;
+        let _ = DeviceIoControl(
+            df.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
+
+    df.set_len(len)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut offset: u64 = 0;
+    while offset < len {
+        let n = sf.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if chunk.iter().any(|&b| b != 0) {
+            let mut written = 0usize;
+            while written < n {
+                let w = df.seek_write(&chunk[written..], offset + written as u64)?;
+                if w == 0 {
+                    anyhow::bail!("seek_write returned 0 writing {}", dst);
+                }
+                written += w;
+            }
+        }
+        offset += n as u64;
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(src) {
+        let _ = std::fs::write(
+            format!("{dst}.source"),
+            format!("{}\n{}\n", canon.display(), len),
+        );
+    }
+    Ok(())
+}
+
 /// Reflink `src` to `dst` (FICLONE), no fallback. Fails on filesystems
 /// without reflink (ext4, tmpfs) and across filesystems (EXDEV); the
 /// caller decides where the working copy should live in that case.
+#[cfg(target_os = "linux")]
 pub fn reflink_file(src: &str, dst: &str) -> io::Result<()> {
     let sf = File::open(src)?;
     let df = File::create(dst)?;
@@ -44,6 +102,7 @@ pub fn reflink_file(src: &str, dst: &str) -> io::Result<()> {
     r
 }
 
+#[cfg(target_os = "linux")]
 fn reflink(src: &File, dst: &File) -> io::Result<()> {
     // EOPNOTSUPP on ext4/tmpfs; the caller falls through to sparse_copy.
     let ret = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
@@ -54,6 +113,7 @@ fn reflink(src: &File, dst: &File) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sparse_copy(src: &File, dst: &File) -> io::Result<()> {
     let len = src.metadata()?.len();
     dst.set_len(len)?;
@@ -138,9 +198,8 @@ fn sparse_copy(src: &File, dst: &File) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
-    use std::os::unix::fs::MetadataExt;
 
-    const HOLE: u64 = 100 * 1024 * 1024;
+    const HOLE: u64 = 16 * 1024 * 1024;
 
     #[test]
     fn clone_preserves_content_and_holes() {
@@ -156,29 +215,30 @@ mod tests {
         f.set_len(HOLE + 4096).unwrap();
         drop(f);
 
-        // On ext4/tmpfs the FICLONE attempt fails (EOPNOTSUPP) and the
-        // sparse copy takes over; on XFS/btrfs the reflink succeeds. Either
-        // way the result must be identical and stay sparse.
         clone_file(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
 
         assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&dst).unwrap());
         let meta = std::fs::metadata(&dst).unwrap();
         assert_eq!(meta.len(), HOLE + 4096);
-        let allocated = meta.blocks() * 512;
-        assert!(
-            allocated < 1024 * 1024,
-            "destination materialized holes: {} bytes allocated for {} apparent",
-            allocated,
-            meta.len()
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let allocated = meta.blocks() * 512;
+            assert!(
+                allocated < 1024 * 1024,
+                "destination materialized holes: {} bytes allocated for {} apparent",
+                allocated,
+                meta.len()
+            );
+        }
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn clone_across_filesystems_stays_sparse() {
-        // ext4 -> tmpfs: copy_file_range returns EXDEV on kernels >= 5.19,
-        // so this exercises the pread/pwrite fallback.
+        use std::os::unix::fs::MetadataExt;
         if !std::path::Path::new("/dev/shm").is_dir() {
             return;
         }

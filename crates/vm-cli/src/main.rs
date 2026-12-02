@@ -121,7 +121,17 @@ fn main() -> Result<()> {
                     continue;
                 };
                 // Check if the process is still running
+                #[cfg(unix)]
                 let alive = unsafe { libc::kill(pid, 0) } == 0;
+                #[cfg(windows)]
+                let alive = std::process::Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                    .output()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .contains(&format!(",\"{pid}\","))
+                    })
+                    .unwrap_or(false);
                 if !alive {
                     std::fs::remove_dir_all(entry.path())?;
                     removed += 1;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io::IsTerminal;
 
@@ -21,7 +22,7 @@ pub(crate) fn clone_file(src: &str, dst: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use vm::clone_file;
 
 use vm::{MountConfig, PortMapping, Sandbox};
@@ -326,6 +327,12 @@ fn clone_rootfs(source: &str, work_rootfs: &mut String, _discard: bool, _bytes: 
     clone_file(source, work_rootfs)
 }
 
+#[cfg(target_os = "windows")]
+#[allow(clippy::ptr_arg)]
+fn clone_rootfs(source: &str, work_rootfs: &mut String, _discard: bool, _bytes: u64) -> Result<()> {
+    clone_file(source, work_rootfs)
+}
+
 /// Clone the base image to the working copy. Reflink when the filesystem
 /// offers it (XFS/btrfs). Otherwise a throwaway disk goes to tmpfs when it
 /// fits: the sparse copy runs at page-cache speed, nothing is ever written
@@ -563,19 +570,39 @@ fn parse_mount_parts(host: &str, guest: &str, mode: Option<&str>) -> Result<Moun
     })
 }
 
-fn parse_mount_spec(s: &str) -> Result<MountConfig> {
-    let parts: Vec<&str> = s.splitn(3, ':').collect();
-    if parts.len() < 2 {
-        bail!("expected HOST:GUEST[:ro|rw] format (e.g. ./src:/workspace:rw)");
+fn split_mount_spec(s: &str) -> Result<(String, &str, Option<&str>)> {
+    let bytes = s.as_bytes();
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if has_drive_prefix {
+        let rest = &s[2..];
+        let parts: Vec<&str> = rest.splitn(3, ':').collect();
+        if parts.len() < 2 {
+            bail!("expected HOST:GUEST[:ro|rw] format (e.g. C:\\project:/workspace:rw)");
+        }
+        Ok((
+            format!("{}{}", &s[..2], parts[0]),
+            parts[1],
+            parts.get(2).copied(),
+        ))
+    } else {
+        let parts: Vec<&str> = s.splitn(3, ':').collect();
+        if parts.len() < 2 {
+            bail!("expected HOST:GUEST[:ro|rw] format (e.g. ./src:/workspace:rw)");
+        }
+        Ok((parts[0].to_string(), parts[1], parts.get(2).copied()))
     }
+}
 
-    let host_path = std::fs::canonicalize(parts[0])
-        .with_context(|| format!("host path does not exist: '{}'", parts[0]))?
+fn parse_mount_spec(s: &str) -> Result<MountConfig> {
+    let (raw_host, guest, mode) = split_mount_spec(s)?;
+
+    let host_path = std::fs::canonicalize(&raw_host)
+        .with_context(|| format!("host path does not exist: '{}'", raw_host))?
         .to_string_lossy()
         .to_string();
-
-    let guest = parts[1];
-    let mode = parts.get(2).copied();
 
     parse_mount_parts(&host_path, guest, mode)
 }

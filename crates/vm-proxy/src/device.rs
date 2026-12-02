@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::os::unix::io::RawFd;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 
 use smoltcp::phy::{self, Checksum, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
@@ -7,19 +10,22 @@ use smoltcp::time::Instant;
 const MTU: usize = 1514; // 14-byte Ethernet header + 1500-byte IP payload
 const MAX_PENDING_FRAMES: usize = 256;
 
-/// smoltcp Device backed by a Unix datagram socketpair fd.
-///
-/// One end of the socketpair is given to VZFileHandleNetworkDeviceAttachment
-/// (the VM side). This Device reads/writes the other end (the host side),
-/// giving us raw L2 Ethernet frames from/to the guest.
+/// smoltcp Device backed by a Unix datagram socketpair fd (Unix) or loopback
+/// UDP datagram socket (Windows), carrying one raw L2 Ethernet frame per packet.
 pub struct VZDevice {
+    #[cfg(unix)]
     fd: RawFd,
+    #[cfg(windows)]
+    sock: Arc<std::net::UdpSocket>,
+    #[cfg(windows)]
+    peer: Arc<Mutex<Option<std::net::SocketAddr>>>,
     recv_buf: Vec<u8>,
     /// Frames pre-read by `drain_recv()`, waiting to be consumed by smoltcp.
     pending_rx: VecDeque<Vec<u8>>,
 }
 
 impl VZDevice {
+    #[cfg(unix)]
     pub fn new(fd: RawFd) -> Self {
         VZDevice {
             fd,
@@ -28,7 +34,23 @@ impl VZDevice {
         }
     }
 
+    #[cfg(windows)]
+    pub fn new(fd: i32) -> Self {
+        let sock = crate::take_win_proxy_socket(fd).unwrap_or_else(|| {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind fallback UDP socket");
+            let _ = s.set_nonblocking(true);
+            s
+        });
+        VZDevice {
+            sock: Arc::new(sock),
+            peer: Arc::new(Mutex::new(None)),
+            recv_buf: vec![0u8; MTU + 64],
+            pending_rx: VecDeque::new(),
+        }
+    }
+
     /// Non-blocking read of a single frame from the socketpair.
+    #[cfg(unix)]
     fn recv_one_frame(&mut self) -> Option<Vec<u8>> {
         let n = unsafe {
             libc::recv(
@@ -42,6 +64,19 @@ impl VZDevice {
             return None;
         }
         Some(self.recv_buf[..n as usize].to_vec())
+    }
+
+    #[cfg(windows)]
+    fn recv_one_frame(&mut self) -> Option<Vec<u8>> {
+        match self.sock.recv_from(&mut self.recv_buf) {
+            Ok((n, src)) if n > 0 => {
+                if let Ok(mut p) = self.peer.lock() {
+                    *p = Some(src);
+                }
+                Some(self.recv_buf[..n].to_vec())
+            }
+            _ => None,
+        }
     }
 
     /// Drain all available frames from the socketpair (non-blocking).
@@ -90,7 +125,12 @@ impl phy::RxToken for VZRxToken {
 }
 
 pub struct VZTxToken {
+    #[cfg(unix)]
     fd: RawFd,
+    #[cfg(windows)]
+    sock: Arc<std::net::UdpSocket>,
+    #[cfg(windows)]
+    peer: Arc<Mutex<Option<std::net::SocketAddr>>>,
 }
 
 impl phy::TxToken for VZTxToken {
@@ -100,16 +140,28 @@ impl phy::TxToken for VZTxToken {
     {
         let mut buffer = vec![0u8; len];
         let result = f(&mut buffer);
-        let sent = unsafe {
-            libc::send(
-                self.fd,
-                buffer.as_ptr() as *const libc::c_void,
-                buffer.len(),
-                0,
-            )
-        };
-        if sent < 0 {
-            tracing::debug!("TX {len} bytes failed: sent={sent}");
+        #[cfg(unix)]
+        {
+            let sent = unsafe {
+                libc::send(
+                    self.fd,
+                    buffer.as_ptr() as *const libc::c_void,
+                    buffer.len(),
+                    0,
+                )
+            };
+            if sent < 0 {
+                tracing::debug!("TX {len} bytes failed: sent={sent}");
+            }
+        }
+        #[cfg(windows)]
+        {
+            let dst = self.peer.lock().ok().and_then(|g| *g);
+            if let Some(addr) = dst {
+                if let Err(e) = self.sock.send_to(&buffer, addr) {
+                    tracing::debug!("TX {len} bytes failed: {e}");
+                }
+            }
         }
         result
     }
@@ -131,12 +183,29 @@ impl Device for VZDevice {
             if Self::is_icmp(&buffer) {
                 continue;
             }
-            return Some((VZRxToken { buffer }, VZTxToken { fd: self.fd }));
+            #[cfg(unix)]
+            let tx = VZTxToken { fd: self.fd };
+            #[cfg(windows)]
+            let tx = VZTxToken {
+                sock: self.sock.clone(),
+                peer: self.peer.clone(),
+            };
+            return Some((VZRxToken { buffer }, tx));
         }
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(VZTxToken { fd: self.fd })
+        #[cfg(unix)]
+        {
+            Some(VZTxToken { fd: self.fd })
+        }
+        #[cfg(windows)]
+        {
+            Some(VZTxToken {
+                sock: self.sock.clone(),
+                peer: self.peer.clone(),
+            })
+        }
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

@@ -96,6 +96,7 @@ fn cli_tarball_name(version: &str) -> Result<String> {
         ("macos", "aarch64") => "darwin-aarch64",
         ("linux", "aarch64") => "linux-aarch64",
         ("linux", "x86_64") => "linux-x86_64",
+        ("windows", "x86_64") => "windows-x86_64",
         (os, arch) => bail!("automatic upgrade is not supported on {}-{}", os, arch),
     };
 
@@ -168,9 +169,14 @@ pub fn upgrade(data_dir: &str) -> Result<()> {
 
     // Extract to a temp file next to the current binary
     let tmp_path = current_exe.with_extension("new");
+    let expected_bin = if cfg!(windows) {
+        "hanzo-vm.exe"
+    } else {
+        "hanzo-vm"
+    };
     for entry in archive.entries().context("failed to read CLI archive")? {
         let mut entry = entry.context("failed to read archive entry")?;
-        if entry.path()?.to_str() == Some("hanzo-vm") {
+        if entry.path()?.file_name().and_then(|s| s.to_str()) == Some(expected_bin) {
             let mut out = fs::File::create(&tmp_path).context("failed to create temp binary")?;
             io::copy(&mut entry, &mut out)?;
             break;

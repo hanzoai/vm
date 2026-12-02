@@ -1,10 +1,36 @@
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(unix)]
+fn stdin_raw_fd() -> i32 {
+    std::io::stdin().as_raw_fd()
+}
+#[cfg(windows)]
+fn stdin_raw_fd() -> i32 {
+    0
+}
+#[cfg(unix)]
+fn stdout_raw_fd() -> i32 {
+    std::io::stdout().as_raw_fd()
+}
+#[cfg(windows)]
+fn stdout_raw_fd() -> i32 {
+    1
+}
+#[cfg(unix)]
+fn stderr_raw_fd() -> i32 {
+    std::io::stderr().as_raw_fd()
+}
+#[cfg(windows)]
+fn stderr_raw_fd() -> i32 {
+    2
+}
 
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
@@ -174,12 +200,9 @@ impl VmConfigBuilder {
         // skipping the device saves its probe during guest boot.
         if self.console || self.verbose {
             let serial_attachment = if self.console {
-                FileHandleSerialAttachment::new(
-                    std::io::stdin().as_raw_fd(),
-                    std::io::stdout().as_raw_fd(),
-                )
+                FileHandleSerialAttachment::new(stdin_raw_fd(), stdout_raw_fd())
             } else {
-                FileHandleSerialAttachment::new_write_only(std::io::stderr().as_raw_fd())
+                FileHandleSerialAttachment::new_write_only(stderr_raw_fd())
             };
             let serial = VirtioConsoleSerialPort::new_with_attachment(&serial_attachment);
             config.set_serial_ports(&[serial]);
@@ -754,7 +777,7 @@ impl Sandbox {
     /// vsock, and handles SIGWINCH for window resize.
     /// Returns the guest process exit code.
     pub fn shell(&self, argv: &[impl AsRef<str>], env: &HashMap<String, String>) -> Result<i32> {
-        let stdin_fd = std::io::stdin().as_raw_fd();
+        let stdin_fd = stdin_raw_fd();
         let (rows, cols) = terminal::terminal_size(stdin_fd);
 
         let stream = self.connect_vsock()?;
