@@ -487,8 +487,7 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
         let _ = std::fs::remove_file(&prepared.work_rootfs);
     }
     trace_boot("vm running");
-    if std::env::var("HANZO_VM_BOOT_TRACE").is_ok() {
-        let _ = sandbox.wait_ready();
+    if std::env::var("HANZO_VM_BOOT_TRACE").is_ok() && sandbox.wait_ready().is_ok() {
         trace_boot("guest vsock ready");
     }
 

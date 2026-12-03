@@ -145,6 +145,31 @@ hanzo-vm checkpoint list
 hanzo-vm checkpoint delete myenv
 ```
 
+### Boot benchmark
+
+Run this on a supported KVM or Apple Silicon host with Python 3 and
+`/usr/bin/time` (GNU time on Linux). Use the native VM setup above. A
+source build also needs CMake, a C/C++ compiler, and libclang with its headers.
+
+```sh
+cargo build --release --locked
+cargo test --locked
+uv run scripts/benchmark-boot.py --binary ./target/release/hanzo-vm --runs 10 > boot.csv
+```
+
+The script creates a temporary disk checkpoint, warms both boot paths, and
+alternates their order. Each sample measures the elapsed time from launch
+planning to a responding guest agent. Both paths boot a fresh VM, with the
+restore path booting from the saved disk. The guest checks whether a file
+written during checkpoint creation is present to verify the disk source.
+
+CSV contains the raw latency and the host OS's peak RSS for the timed command,
+with platform-specific units normalized to bytes. On Linux x86_64 this peak
+may include child accounting, depending on the OS. It does not sum concurrent
+processes or report guest memory use. Per-mode medians and host metadata go to
+stderr. The first image download, checkpoint creation, warmups, and cleanup
+are outside the reported samples.
+
 ### Measurement
 
 `hanzo-vm measure` states what a boot would be — the kernel, the command line
