@@ -34,6 +34,18 @@ pub struct TcpConnection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionId(SocketHandle);
 
+#[cfg(test)]
+impl ConnectionId {
+    pub(crate) fn dummy() -> Self {
+        let mut set = SocketSet::new(vec![]);
+        let sock = TcpSocket::new(
+            tcp::SocketBuffer::new(vec![]),
+            tcp::SocketBuffer::new(vec![]),
+        );
+        Self(set.add(sock))
+    }
+}
+
 /// Events from the network stack to the proxy engine.
 pub enum StackEvent {
     /// A new TCP connection was established from the guest.

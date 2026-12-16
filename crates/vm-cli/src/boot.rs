@@ -29,6 +29,7 @@ use vm::{MountConfig, PortMapping, Sandbox};
 use crate::assets;
 use crate::cli::VmArgs;
 use crate::config::Config;
+use crate::zt::{self, ZtPlan, ZtTunnelGuard};
 
 pub(crate) fn trace_boot(label: &str) {
     use std::sync::OnceLock;
@@ -58,6 +59,7 @@ pub(crate) struct Plan {
     pub memory: u64,
     pub disk_size: u64,
     pub proxy_config: Option<vm_proxy::config::ProxyConfig>,
+    pub zt_plan: Option<ZtPlan>,
     pub verbose: bool,
     pub forwards: Vec<PortMapping>,
     pub mounts: Vec<MountConfig>,
@@ -99,39 +101,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let allow_host_writes = vm.allow_host_writes || cfg.allow_host_writes.unwrap_or(false);
     let verbose = vm.verbose;
 
-    let proxy_config = if allow_net {
-        let mut proxy = cfg.to_proxy_config()?;
-
-        if let Some(resolver) = vm.dns_resolver {
-            proxy.dns_resolver = resolver;
-        }
-
-        // Merge --secret flags: NAME=ENV_VAR@host1,host2
-        for s in &vm.secret {
-            let (name, from, hosts) = parse_secret_flag(s).with_context(|| {
-                format!("invalid --secret: '{}' (expected NAME=ENV@host1,host2)", s)
-            })?;
-            proxy
-                .secrets
-                .insert(name, vm_proxy::config::SecretConfig::from_env(from, hosts));
-        }
-
-        // Merge --allow-domain flags
-        for d in &vm.allow_host {
-            proxy.network.allow.push(d.clone());
-        }
-
-        // Merge --expose-host flags
-        for s in &vm.expose_host {
-            let mapping = crate::config::parse_expose_host(s)
-                .with_context(|| format!("invalid --expose-host: '{}'", s))?;
-            proxy.expose_host.push(mapping);
-        }
-
-        Some(proxy)
-    } else {
-        None
-    };
+    let (proxy_config, zt_plan) = build_network_plan(vm, cfg, allow_net)?;
 
     // Merge port forwards: CLI flags + config file
     let mut port_strs: Vec<&str> = vm.port.iter().map(|s| s.as_str()).collect();
@@ -242,6 +212,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         memory,
         disk_size,
         proxy_config,
+        zt_plan,
         verbose,
         forwards,
         mounts,
@@ -443,6 +414,35 @@ pub(crate) struct RunResult {
     pub nbd_handle: Option<vm_store::NbdHandle>,
 }
 
+/// Start host-side networking (optional Zero Trust tunnel + `vm-proxy`) for a prepared VM.
+pub(crate) fn start_networking(
+    prepared: &PreparedVm,
+) -> Result<(
+    Option<i32>,
+    Option<vm_proxy::ProxyHandle>,
+    Option<ZtTunnelGuard>,
+)> {
+    let Some(ref base_config) = prepared.proxy_config else {
+        return Ok((None, None, None));
+    };
+
+    let mut proxy_config = base_config.clone();
+    let zt_guard = if let Some(ref zt_plan) = prepared.zt_plan {
+        zt::start_tunnels(zt_plan, &mut proxy_config, prepared.verbose)?
+    } else {
+        None
+    };
+
+    let (vm_fd, host_fd) = vm_proxy::create_socketpair()?;
+    let handle = vm_proxy::start(host_fd, proxy_config)?;
+
+    if prepared.verbose {
+        eprintln!("hanzo-vm: proxy started");
+    }
+
+    Ok((Some(vm_fd), Some(handle), zt_guard))
+}
+
 pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<RunResult> {
     if prepared.verbose {
         eprintln!("hanzo-vm: kernel={}", prepared.kernel_path);
@@ -453,19 +453,8 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
         prepared.cpus, prepared.memory, prepared.disk_size
     );
 
-    // Set up proxy networking if --allow-net
-    let (vm_fd, proxy_handle) = if let Some(ref proxy_config) = prepared.proxy_config {
-        let (vm_fd, host_fd) = vm_proxy::create_socketpair()?;
-        let handle = vm_proxy::start(host_fd, proxy_config.clone())?;
-
-        if prepared.verbose {
-            eprintln!("hanzo-vm: proxy started");
-        }
-
-        (Some(vm_fd), Some(handle))
-    } else {
-        (None, None)
-    };
+    // Set up proxy networking if --allow-net or --zt
+    let (vm_fd, proxy_handle, _zt_guard) = start_networking(prepared)?;
 
     let nbd_handle = start_nbd(prepared)?;
     let nbd_uri = nbd_handle.as_ref().map(|h| h.uri());
@@ -538,11 +527,104 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
 
     drop(proxy_handle);
     let _ = sandbox.stop();
+    drop(_zt_guard);
     trace_boot("vm stopped");
     Ok(RunResult {
         exit_code,
         nbd_handle,
     })
+}
+
+/// Resolve proxy + Zero Trust network planning without touching host sockets or spawning subprocesses.
+fn build_network_plan(
+    vm: &VmArgs,
+    cfg: &Config,
+    allow_net: bool,
+) -> Result<(Option<vm_proxy::config::ProxyConfig>, Option<ZtPlan>)> {
+    let cfg_zt = cfg.zero_trust.as_ref();
+    let zt_enabled = vm.zt
+        || cfg_zt.and_then(|z| z.enabled).unwrap_or_else(|| {
+            !vm.zt_service.is_empty()
+                || cfg_zt
+                    .and_then(|z| z.services.as_ref())
+                    .is_some_and(|s| !s.is_empty())
+        });
+
+    if !allow_net && !zt_enabled {
+        return Ok((None, None));
+    }
+
+    let mut proxy = cfg.to_proxy_config()?;
+
+    if let Some(resolver) = vm.dns_resolver {
+        proxy.dns_resolver = resolver;
+    }
+
+    // Merge --secret flags: NAME=ENV_VAR@host1,host2
+    for s in &vm.secret {
+        let (name, from, hosts) = parse_secret_flag(s).with_context(|| {
+            format!("invalid --secret: '{}' (expected NAME=ENV@host1,host2)", s)
+        })?;
+        proxy
+            .secrets
+            .insert(name, vm_proxy::config::SecretConfig::from_env(from, hosts));
+    }
+
+    // Merge --allow-domain flags
+    for d in &vm.allow_host {
+        proxy.network.allow.push(d.clone());
+    }
+
+    // Merge --expose-host flags
+    for s in &vm.expose_host {
+        let mapping = crate::config::parse_expose_host(s)
+            .with_context(|| format!("invalid --expose-host: '{}'", s))?;
+        proxy.expose_host.push(mapping);
+    }
+
+    let zt_plan = if zt_enabled {
+        proxy.zero_trust.enabled = true;
+
+        let identity = vm.zt_identity.clone().or_else(|| {
+            cfg_zt.and_then(|z| z.identity.clone()).map(|p| {
+                if p.is_relative() {
+                    if let Some(ref dir) = cfg.config_dir {
+                        return dir.join(p);
+                    }
+                }
+                p
+            })
+        });
+        let controller = vm
+            .zt_controller
+            .clone()
+            .or_else(|| cfg_zt.and_then(|z| z.controller.clone()));
+        let token_command = vm
+            .zt_token_command
+            .clone()
+            .or_else(|| cfg_zt.and_then(|z| z.token_command.clone()));
+
+        let mut services = Vec::new();
+        if let Some(cfg_services) = cfg_zt.and_then(|z| z.services.as_ref()) {
+            for s in cfg_services {
+                services.push(zt::parse_zt_service_spec(s)?);
+            }
+        }
+        for s in &vm.zt_service {
+            services.push(zt::parse_zt_service_spec(s)?);
+        }
+
+        Some(ZtPlan {
+            identity,
+            controller,
+            token_command,
+            services,
+        })
+    } else {
+        None
+    };
+
+    Ok((Some(proxy), zt_plan))
 }
 
 /// Pure string validation — no filesystem access. Separated from `parse_mount_spec`
@@ -768,5 +850,43 @@ mod tests {
         }];
         let err = validate_mounts_with_cwd(&mounts, false, std::path::Path::new("/")).unwrap_err();
         assert!(err.to_string().contains("current working directory is '/'"));
+    }
+
+    #[test]
+    fn zt_enables_proxy_without_allow_net() {
+        use clap::Parser;
+        let parsed = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--zt",
+            "--zt-service",
+            "api.myorg.zt:443=127.0.0.1:19000",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        let cfg = Config::default();
+        let (proxy, zt_plan) = build_network_plan(&vm, &cfg, false).unwrap();
+        let proxy = proxy.expect("--zt must attach proxy even without --allow-net");
+        assert!(proxy.zero_trust.enabled);
+        let zt_plan = zt_plan.expect("zt_plan should be populated");
+        assert_eq!(zt_plan.services.len(), 1);
+        assert_eq!(zt_plan.services[0].domain, "api.myorg.zt");
+        assert_eq!(zt_plan.services[0].port, 443);
+    }
+
+    #[test]
+    fn no_net_and_no_zt_keeps_networking_disabled() {
+        use clap::Parser;
+        let parsed = crate::cli::Cli::try_parse_from(["hanzo-vm", "run", "true"]).unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        let cfg = Config::default();
+        let (proxy, zt_plan) = build_network_plan(&vm, &cfg, false).unwrap();
+        assert!(proxy.is_none());
+        assert!(zt_plan.is_none());
     }
 }

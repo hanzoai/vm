@@ -19,10 +19,27 @@ pub(crate) struct Config {
     pub network: Option<NetworkEntry>,
     /// Host ports to expose to the guest (e.g. "3000:8080" or "5432").
     pub expose_host: Option<Vec<String>>,
+    /// Zero Trust dark-network configuration (hanzozt).
+    pub zero_trust: Option<ZeroTrustEntry>,
     /// Directory holding this config, used as the working directory for
     /// secret provider commands. Set on load, never deserialized.
     #[serde(skip)]
     pub config_dir: Option<PathBuf>,
+}
+
+/// Zero Trust dark-network configuration in `vm.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ZeroTrustEntry {
+    /// Enable strict Zero Trust dark-network mode.
+    pub enabled: Option<bool>,
+    /// Path to host-side enrolled identity JSON (never mounted into guest).
+    pub identity: Option<PathBuf>,
+    /// Controller URL when authenticating via Hanzo IAM (`token_command`).
+    pub controller: Option<String>,
+    /// Host-side command printing a Hanzo IAM access token (never exposed to guest).
+    pub token_command: Option<String>,
+    /// Services mapped into the guest (`DOMAIN[:PORT][=HOST:PORT]`).
+    pub services: Option<Vec<String>>,
 }
 
 /// A secret to inject via the proxy. The value comes from either a host
@@ -121,6 +138,13 @@ impl Config {
         if let Some(ref secrets) = self.secrets {
             for (name, entry) in secrets {
                 entry.to_secret_config(name)?;
+            }
+        }
+        if let Some(ref zt) = self.zero_trust {
+            if let Some(ref services) = zt.services {
+                for spec in services {
+                    crate::zt::parse_zt_service_spec(spec)?;
+                }
             }
         }
         Ok(())
@@ -302,5 +326,30 @@ mod tests {
             r#"{"secrets":{"GITHUB_TOKEN":{"command":["./mint.sh"],"ttl":"soon","hosts":["api.github.com"]}}}"#,
         );
         assert!(err.contains("GITHUB_TOKEN"), "{err}");
+    }
+
+    #[test]
+    fn parses_and_validates_zero_trust_config() {
+        let cfg = config_from(
+            r#"{
+                "zero_trust": {
+                    "enabled": true,
+                    "identity": "/etc/hanzozt/agent.json",
+                    "controller": "https://zt-api.hanzo.ai",
+                    "token_command": "hanzo auth token",
+                    "services": ["api.myorg.zt", "db.myorg.zt:5432=127.0.0.1:19000"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let zt = cfg.zero_trust.unwrap();
+        assert_eq!(zt.enabled, Some(true));
+        assert_eq!(zt.identity, Some(PathBuf::from("/etc/hanzozt/agent.json")));
+        assert_eq!(zt.controller.as_deref(), Some("https://zt-api.hanzo.ai"));
+        assert_eq!(zt.token_command.as_deref(), Some("hanzo auth token"));
+        assert_eq!(zt.services.unwrap().len(), 2);
+
+        let err = rejection(r#"{"zero_trust":{"enabled":true,"services":["bad:0"]}}"#);
+        assert!(err.contains("port must be greater than zero"), "{err}");
     }
 }

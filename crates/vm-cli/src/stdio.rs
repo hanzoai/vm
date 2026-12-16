@@ -322,14 +322,8 @@ fn send_error_shared(
 pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Result<i32> {
     let out: SharedWriter = Arc::new(Mutex::new(io::stdout()));
 
-    // Set up proxy networking if --allow-net
-    let (vm_fd, proxy_handle) = if let Some(ref proxy_config) = prepared.proxy_config {
-        let (vm_fd, host_fd) = vm_proxy::create_socketpair()?;
-        let handle = vm_proxy::start(host_fd, proxy_config.clone())?;
-        (Some(vm_fd), Some(handle))
-    } else {
-        (None, None)
-    };
+    // Set up proxy networking if --allow-net or --zt
+    let (vm_fd, proxy_handle, _zt_guard) = boot::start_networking(prepared)?;
 
     let nbd_handle = boot::start_nbd(prepared)?;
     let nbd_uri = nbd_handle.as_ref().map(|h| h.uri());
