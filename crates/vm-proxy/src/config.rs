@@ -1,7 +1,42 @@
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// A Zero Trust service mapped into the guest's dark network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZtServiceMapping {
+    /// Guest-visible .zt domain (e.g. "api.hanzo.zt", normalized lowercase without trailing dot).
+    pub domain: String,
+    /// Synthetic IPv4 VIP inside 100.64.0.0/10 returned to the guest by vm-proxy DNS.
+    pub vip: Ipv4Addr,
+    /// Guest-visible TCP port (default 443 or explicit port).
+    pub port: u16,
+    /// Host-side loopback address where host-managed `zt tunnel proxy` listens.
+    pub upstream: SocketAddr,
+}
+
+/// Zero Trust dark-network configuration for `vm-proxy`.
+#[derive(Debug, Clone, Default)]
+pub struct ZeroTrustConfig {
+    /// When true, vm-proxy operates in strict dark-network mode:
+    /// - ONLY registered ZT service domains resolve (returning their synthetic VIP); all other DNS returns REFUSED (zero upstream DNS, zero DNS tunneling).
+    /// - ONLY TCP connections to registered (vip, port) pairs are forwarded to their host-side ZT tunnel upstream; all other TCP connections are refused/dropped.
+    pub enabled: bool,
+    pub services: Vec<ZtServiceMapping>,
+}
+
+/// Deterministically allocate a synthetic IPv4 VIP inside `100.64.0.0/10`
+/// starting at `100.64.10.1`.
+pub fn allocate_zt_vip(index: usize) -> Ipv4Addr {
+    const BASE: u32 = u32::from_be_bytes([100, 64, 10, 1]);
+    const MAX_OFFSET: u32 = u32::from_be_bytes([100, 127, 255, 254]) - BASE;
+    let offset = u32::try_from(index)
+        .ok()
+        .filter(|&n| n <= MAX_OFFSET)
+        .expect("zero-trust VIP pool exhausted");
+    Ipv4Addr::from(BASE + offset)
+}
 
 /// A host port exposed to the guest via host.vm.internal.
 #[derive(Debug, Clone)]
@@ -25,6 +60,8 @@ pub struct ProxyConfig {
     pub network: NetworkConfig,
     /// Host ports exposed to the guest via host.vm.internal.
     pub expose_host: Vec<ExposeHostMapping>,
+    /// Zero Trust dark-network configuration (hanzozt).
+    pub zero_trust: ZeroTrustConfig,
     /// Working directory for secret provider commands. Normally the directory
     /// holding the resolved vm.json, so relative paths in a config behave
     /// the same wherever hanzo-vm is invoked from. None inherits the process cwd.
@@ -38,6 +75,7 @@ impl Default for ProxyConfig {
             secrets: HashMap::new(),
             network: NetworkConfig::default(),
             expose_host: Vec::new(),
+            zero_trust: ZeroTrustConfig::default(),
             config_dir: None,
         }
     }
@@ -130,6 +168,24 @@ impl ProxyConfig {
             .find(|m| m.guest_port == guest_port)
             .map(|m| m.host_port)
     }
+
+    /// Look up a registered Zero Trust service by guest-queried domain
+    /// (case-insensitive, trailing dot ignored).
+    pub fn zt_service_by_domain(&self, domain: &str) -> Option<&ZtServiceMapping> {
+        let query = domain.trim_end_matches('.');
+        self.zero_trust
+            .services
+            .iter()
+            .find(|svc| svc.domain.trim_end_matches('.').eq_ignore_ascii_case(query))
+    }
+
+    /// Look up a registered Zero Trust service by synthetic destination VIP and port.
+    pub fn zt_service_by_dst(&self, ip: Ipv4Addr, port: u16) -> Option<&ZtServiceMapping> {
+        self.zero_trust
+            .services
+            .iter()
+            .find(|svc| svc.vip == ip && svc.port == port)
+    }
 }
 
 /// Simple wildcard domain matching.
@@ -218,5 +274,49 @@ mod tests {
             ProxyConfig::default().dns_resolver,
             Ipv4Addr::new(8, 8, 8, 8)
         );
+    }
+
+    #[test]
+    fn allocate_zt_vip_is_deterministic_in_cgnat_range() {
+        assert_eq!(allocate_zt_vip(0), Ipv4Addr::new(100, 64, 10, 1));
+        assert_eq!(allocate_zt_vip(1), Ipv4Addr::new(100, 64, 10, 2));
+        assert_eq!(allocate_zt_vip(255), Ipv4Addr::new(100, 64, 11, 0));
+    }
+
+    #[test]
+    fn zt_service_lookups_match_domain_and_dst() {
+        let upstream: SocketAddr = "127.0.0.1:19000".parse().unwrap();
+        let vip = allocate_zt_vip(0);
+        let config = ProxyConfig {
+            zero_trust: ZeroTrustConfig {
+                enabled: true,
+                services: vec![ZtServiceMapping {
+                    domain: "api.hanzo.zt".into(),
+                    vip,
+                    port: 443,
+                    upstream,
+                }],
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.zt_service_by_domain("api.hanzo.zt").map(|s| s.vip),
+            Some(vip)
+        );
+        assert_eq!(
+            config.zt_service_by_domain("API.HANZO.ZT.").map(|s| s.vip),
+            Some(vip)
+        );
+        assert!(config.zt_service_by_domain("other.hanzo.zt").is_none());
+
+        assert_eq!(
+            config.zt_service_by_dst(vip, 443).map(|s| s.upstream),
+            Some(upstream)
+        );
+        assert!(config.zt_service_by_dst(vip, 8443).is_none());
+        assert!(config
+            .zt_service_by_dst(Ipv4Addr::new(100, 64, 10, 2), 443)
+            .is_none());
     }
 }

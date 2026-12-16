@@ -144,6 +144,28 @@ async fn handle_connection(
     upstream_ssl: SslConnector,
     allowed_ips: &AllowedIps,
 ) -> anyhow::Result<()> {
+    // Check Zero Trust service mappings first (before any raw internet/allowlist/host check).
+    if let std::net::IpAddr::V4(ipv4) = dst.ip() {
+        if let Some(svc) = config.zt_service_by_dst(ipv4, dst.port()) {
+            debug!(
+                "zero-trust: {}:{} ({}) -> {}",
+                ipv4,
+                dst.port(),
+                svc.domain,
+                svc.upstream
+            );
+            let upstream = match TcpStream::connect(svc.upstream).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    let _ = cmd_tx.send(StackCommand::Close { id });
+                    return Err(e.into());
+                }
+            };
+            let (mut upstream_rd, mut upstream_wr) = upstream.into_split();
+            return blind_relay(id, &mut upstream_rd, &mut upstream_wr, data_rx, cmd_tx).await;
+        }
+    }
+
     // Check if this is a connection to an exposed host port (host.vm.internal).
     if let std::net::IpAddr::V4(ipv4) = dst.ip() {
         if let Some(host_port) = config.exposed_host_port(ipv4, dst.port()) {
@@ -160,6 +182,16 @@ async fn handle_connection(
             let (mut upstream_rd, mut upstream_wr) = upstream.into_split();
             return blind_relay(id, &mut upstream_rd, &mut upstream_wr, data_rx, cmd_tx).await;
         }
+    }
+
+    // Strict Zero Trust fail-closed dark network: refuse any connection that did
+    // not match a registered ZT (vip, port) or explicitly exposed host port.
+    if config.zero_trust.enabled {
+        debug!("zero-trust dark network blocked connection to {dst}");
+        let _ = cmd_tx.send(StackCommand::Close { id });
+        return Err(anyhow::anyhow!(
+            "connection to {dst} blocked: zero-trust dark network allows only registered ZT services"
+        ));
     }
 
     // When a domain allowlist is active, only allow connections to IPs that
@@ -503,10 +535,222 @@ pub fn extract_sni(data: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{allocate_zt_vip, ExposeHostMapping, ZeroTrustConfig, ZtServiceMapping};
+    use lru::LruCache;
+    use std::net::Ipv4Addr;
+    use std::num::NonZeroUsize;
+    use std::sync::RwLock;
+    use tokio::net::TcpListener;
+
+    fn test_runtime_parts(
+        config: Arc<ProxyConfig>,
+    ) -> (
+        Arc<tokio::sync::Mutex<CertificateAuthority>>,
+        Arc<SecretResolver>,
+        SslConnector,
+        AllowedIps,
+    ) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ca = Arc::new(tokio::sync::Mutex::new(
+            CertificateAuthority::new().unwrap(),
+        ));
+        let secrets = Arc::new(SecretResolver::new(config, HashMap::new()));
+        let ssl = SslConnector::builder(SslMethod::tls()).unwrap().build();
+        let allowed_ips = Arc::new(RwLock::new(LruCache::new(NonZeroUsize::new(16).unwrap())));
+        (ca, secrets, ssl, allowed_ips)
+    }
 
     #[test]
     fn test_extract_sni_none_for_non_tls() {
         assert_eq!(extract_sni(b"GET / HTTP/1.1\r\n"), None);
         assert_eq!(extract_sni(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn zt_relays_registered_service_to_host_upstream() {
+        // Mock host-side `zt tunnel proxy` loopback listener
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"hello zero-trust");
+            sock.write_all(b"ack from zt host").await.unwrap();
+        });
+
+        let vip = allocate_zt_vip(0);
+        let config = Arc::new(ProxyConfig {
+            zero_trust: ZeroTrustConfig {
+                enabled: true,
+                services: vec![ZtServiceMapping {
+                    domain: "api.hanzo.zt".into(),
+                    vip,
+                    port: 443,
+                    upstream: upstream_addr,
+                }],
+            },
+            ..Default::default()
+        });
+        let (ca, secrets, ssl, allowed_ips) = test_runtime_parts(config.clone());
+
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let id = ConnectionId::dummy();
+        let dst = SocketAddr::new(std::net::IpAddr::V4(vip), 443);
+
+        data_tx.send(b"hello zero-trust".to_vec()).unwrap();
+
+        let handle = tokio::spawn(async move {
+            handle_connection(
+                id,
+                dst,
+                data_rx,
+                cmd_tx,
+                &config,
+                ca,
+                secrets,
+                ssl,
+                &allowed_ips,
+            )
+            .await
+        });
+
+        let mut received = Vec::new();
+        let mut saw_close = false;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                StackCommand::Send { payload, .. } => received.extend_from_slice(&payload),
+                StackCommand::Close { .. } => {
+                    saw_close = true;
+                    break;
+                }
+                StackCommand::DnsResponse { .. } => {}
+            }
+        }
+
+        assert_eq!(received, b"ack from zt host");
+        assert!(saw_close);
+        server.await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn zt_rejects_raw_internet_lan_and_wrong_port() {
+        let vip = allocate_zt_vip(0);
+        let config = Arc::new(ProxyConfig {
+            zero_trust: ZeroTrustConfig {
+                enabled: true,
+                services: vec![ZtServiceMapping {
+                    domain: "api.hanzo.zt".into(),
+                    vip,
+                    port: 443,
+                    upstream: "127.0.0.1:19999".parse().unwrap(),
+                }],
+            },
+            ..Default::default()
+        });
+
+        let blocked_targets = [
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 5432),
+            SocketAddr::new(std::net::IpAddr::V4(vip), 8443),
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080),
+        ];
+
+        for dst in blocked_targets {
+            let (ca, secrets, ssl, allowed_ips) = test_runtime_parts(config.clone());
+            let (_data_tx, data_rx) = mpsc::unbounded_channel();
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+            let id = ConnectionId::dummy();
+
+            let err = handle_connection(
+                id,
+                dst,
+                data_rx,
+                cmd_tx,
+                &config,
+                ca,
+                secrets,
+                ssl,
+                &allowed_ips,
+            )
+            .await
+            .expect_err(&format!("expected {dst} to be rejected"));
+            assert!(
+                err.to_string().contains("zero-trust dark network"),
+                "unexpected error for {dst}: {err}"
+            );
+
+            match cmd_rx.try_recv() {
+                Ok(StackCommand::Close { id: closed_id }) => assert_eq!(closed_id, id),
+                other => panic!(
+                    "expected StackCommand::Close for {dst}, got {:?}",
+                    other.is_ok()
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zt_allows_explicit_expose_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping");
+            sock.write_all(b"pong").await.unwrap();
+        });
+
+        let config = Arc::new(ProxyConfig {
+            expose_host: vec![ExposeHostMapping {
+                host_port,
+                guest_port: 8080,
+            }],
+            zero_trust: ZeroTrustConfig {
+                enabled: true,
+                services: vec![],
+            },
+            ..Default::default()
+        });
+        let (ca, secrets, ssl, allowed_ips) = test_runtime_parts(config.clone());
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let id = ConnectionId::dummy();
+        let dst = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080);
+
+        data_tx.send(b"ping".to_vec()).unwrap();
+
+        let handle = tokio::spawn(async move {
+            handle_connection(
+                id,
+                dst,
+                data_rx,
+                cmd_tx,
+                &config,
+                ca,
+                secrets,
+                ssl,
+                &allowed_ips,
+            )
+            .await
+        });
+
+        let mut received = Vec::new();
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                StackCommand::Send { payload, .. } => received.extend_from_slice(&payload),
+                StackCommand::Close { .. } => break,
+                StackCommand::DnsResponse { .. } => {}
+            }
+        }
+
+        assert_eq!(received, b"pong");
+        server.await.unwrap();
+        handle.await.unwrap().unwrap();
     }
 }

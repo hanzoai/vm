@@ -63,6 +63,26 @@ pub(crate) struct VmArgs {
     #[arg(long = "expose-host", value_name = "HOST:GUEST", hide = true)]
     pub expose_host: Vec<String>,
 
+    /// Enable strict Hanzo Zero Trust dark-network mode (zero raw egress, zero DNS tunneling)
+    #[arg(long)]
+    pub zt: bool,
+
+    /// Path to host-side Zero Trust enrolled identity JSON (never mounted into guest)
+    #[arg(long = "zt-identity", value_name = "PATH")]
+    pub zt_identity: Option<PathBuf>,
+
+    /// Zero Trust controller URL when authenticating via Hanzo IAM (--zt-token-command)
+    #[arg(long = "zt-controller", value_name = "URL")]
+    pub zt_controller: Option<String>,
+
+    /// Host-side command printing a Hanzo IAM access token (never exposed to guest)
+    #[arg(long = "zt-token-command", value_name = "CMD")]
+    pub zt_token_command: Option<String>,
+
+    /// Map a Zero Trust service into the guest (DOMAIN[:PORT][=HOST:PORT], repeatable)
+    #[arg(long = "zt-service", value_name = "SPEC")]
+    pub zt_service: Vec<String>,
+
     /// Path to config file (default: ./vm.json)
     #[arg(long)]
     pub config: Option<String>,
@@ -205,16 +225,7 @@ mod tests {
         Cli::command().debug_assert();
 
         let run = Cli::try_parse_from([
-            "hanzo-vm",
-            "run",
-            "--cpus",
-            "8",
-            "--memory",
-            "8GiB",
-            "--disk",
-            "32GiB",
-            "uname",
-            "-a",
+            "hanzo-vm", "run", "--cpus", "8", "--memory", "8GiB", "--disk", "32GiB", "uname", "-a",
         ])
         .expect("run with human units parses");
         match run.command {
@@ -247,6 +258,47 @@ mod tests {
                 assert_eq!(disk_mb, 65536);
             }
             _ => panic!("expected Resize"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_zero_trust_flags() {
+        let run = Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--zt",
+            "--zt-identity",
+            "/tmp/agent.json",
+            "--zt-controller",
+            "https://zt-api.hanzo.ai",
+            "--zt-token-command",
+            "hanzo auth token",
+            "--zt-service",
+            "api.myorg.zt",
+            "--zt-service",
+            "db.myorg.zt:5432=127.0.0.1:19000",
+            "curl",
+            "https://api.myorg.zt",
+        ])
+        .expect("run with zero-trust flags parses");
+
+        match run.command {
+            Commands::Run { vm, command, .. } => {
+                assert!(vm.zt);
+                assert!(!vm.allow_net);
+                assert_eq!(vm.zt_identity, Some(PathBuf::from("/tmp/agent.json")));
+                assert_eq!(vm.zt_controller.as_deref(), Some("https://zt-api.hanzo.ai"));
+                assert_eq!(vm.zt_token_command.as_deref(), Some("hanzo auth token"));
+                assert_eq!(
+                    vm.zt_service,
+                    vec![
+                        "api.myorg.zt".to_string(),
+                        "db.myorg.zt:5432=127.0.0.1:19000".to_string()
+                    ]
+                );
+                assert_eq!(command, ["curl", "https://api.myorg.zt"]);
+            }
+            _ => panic!("expected Run"),
         }
     }
 }

@@ -49,22 +49,50 @@ async fn resolve_query(
 
     let qname = question.qname.to_string();
     let domain = qname.trim_end_matches('.');
+    let qtype = question.qtype;
+
+    // Zero Trust services resolve locally to synthetic VIPs with zero upstream DNS.
+    if let Some(svc) = config.zt_service_by_domain(domain) {
+        if qtype == simple_dns::QTYPE::TYPE(simple_dns::TYPE::A) {
+            debug!("DNS zero-trust: {domain} -> {}", svc.vip);
+            return build_a_response(query_bytes, svc.vip);
+        }
+        // IPv4-only stack (and non-A record types like AAAA/HTTPS/SVCB):
+        // return empty NOERROR so guest resolvers fall back to the A record
+        // without ever touching upstream DNS.
+        debug!("DNS zero-trust non-A empty ({qtype:?}): {domain}");
+        return build_empty_response(query_bytes);
+    }
+
+    // Resolve host.vm.internal to the gateway IP so the guest can reach
+    // explicitly exposed host ports without knowing the raw IP.
+    // Under Zero Trust dark-network mode, only expose host.vm.internal when
+    // host ports were explicitly exposed.
+    if domain.eq_ignore_ascii_case("host.vm.internal")
+        && (!config.zero_trust.enabled || !config.expose_host.is_empty())
+    {
+        if qtype == simple_dns::QTYPE::TYPE(simple_dns::TYPE::AAAA) {
+            debug!("DNS AAAA empty (IPv4-only): {domain}");
+            return build_empty_response(query_bytes);
+        }
+        debug!("DNS host.vm.internal -> 10.0.0.1");
+        return build_a_response(query_bytes, Ipv4Addr::new(10, 0, 0, 1));
+    }
+
+    // Strict Zero Trust dark-network mode: refuse all other DNS queries
+    // immediately without ever forwarding upstream (blocks DNS tunneling).
+    if config.zero_trust.enabled {
+        debug!("DNS blocked (zero-trust dark network): {domain}");
+        return build_refused_response(query_bytes);
+    }
 
     // The VM network stack is IPv4-only (smoltcp proto-ipv4).
     // Return empty NOERROR for AAAA queries — musl's getaddrinfo treats
     // REFUSED as a hard failure (EAI_AGAIN), but empty NOERROR means
     // "no AAAA records" and falls back to A records gracefully.
-    let qtype = question.qtype;
     if qtype == simple_dns::QTYPE::TYPE(simple_dns::TYPE::AAAA) {
         debug!("DNS AAAA empty (IPv4-only): {domain}");
         return build_empty_response(query_bytes);
-    }
-
-    // Resolve host.vm.internal to the gateway IP so the guest can
-    // reach exposed host ports without knowing the raw IP.
-    if domain == "host.vm.internal" {
-        debug!("DNS host.vm.internal -> 10.0.0.1");
-        return build_a_response(query_bytes, Ipv4Addr::new(10, 0, 0, 1));
     }
 
     debug!("DNS query: {domain}");
@@ -181,17 +209,22 @@ mod tests {
         Arc::new(RwLock::new(LruCache::new(NonZeroUsize::new(cap).unwrap())))
     }
 
-    /// Build a minimal DNS A query for testing.
-    fn build_a_query(domain: &str) -> Vec<u8> {
+    /// Build a minimal DNS query of the given record type for testing.
+    fn build_query(domain: &str, qtype: simple_dns::TYPE) -> Vec<u8> {
         use simple_dns::{Name, Packet, Question, QCLASS, QTYPE};
         let mut packet = Packet::new_query(1);
         packet.questions.push(Question::new(
             Name::new_unchecked(domain),
-            QTYPE::TYPE(simple_dns::TYPE::A),
+            QTYPE::TYPE(qtype),
             QCLASS::CLASS(simple_dns::CLASS::IN),
             false,
         ));
         packet.build_bytes_vec().unwrap()
+    }
+
+    /// Build a minimal DNS A query for testing.
+    fn build_a_query(domain: &str) -> Vec<u8> {
+        build_query(domain, simple_dns::TYPE::A)
     }
 
     #[test]
@@ -244,5 +277,128 @@ mod tests {
         assert!(!cache.contains(&Ipv4Addr::new(1, 1, 1, 1)));
         assert!(cache.contains(&Ipv4Addr::new(2, 2, 2, 2)));
         assert!(cache.contains(&Ipv4Addr::new(3, 3, 3, 3)));
+    }
+
+    fn zt_proxy_config() -> ProxyConfig {
+        use crate::config::{allocate_zt_vip, ZeroTrustConfig, ZtServiceMapping};
+        ProxyConfig {
+            // Unreachable resolver (RFC 5737 TEST-NET-1): any accidental upstream
+            // DNS attempt would time out / fail.
+            dns_resolver: Ipv4Addr::new(192, 0, 2, 1),
+            zero_trust: ZeroTrustConfig {
+                enabled: true,
+                services: vec![
+                    ZtServiceMapping {
+                        domain: "api.hanzo.zt".into(),
+                        vip: allocate_zt_vip(0),
+                        port: 443,
+                        upstream: "127.0.0.1:19001".parse().unwrap(),
+                    },
+                    ZtServiceMapping {
+                        domain: "db.hanzo.zt".into(),
+                        vip: allocate_zt_vip(1),
+                        port: 5432,
+                        upstream: "127.0.0.1:19002".parse().unwrap(),
+                    },
+                ],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn zt_resolves_registered_service_without_upstream() {
+        let config = zt_proxy_config();
+        let allowed = new_allowed(16);
+
+        // Exact match returns synthetic VIP 100.64.10.1
+        let query = build_a_query("api.hanzo.zt");
+        let resp = resolve_query(&query, &config, &allowed).await.unwrap();
+        let packet = Packet::parse(&resp).unwrap();
+        assert_eq!(packet.rcode(), simple_dns::RCODE::NoError);
+        assert_eq!(packet.answers.len(), 1);
+        match &packet.answers[0].rdata {
+            simple_dns::rdata::RData::A(a) => {
+                assert_eq!(Ipv4Addr::from(a.address), Ipv4Addr::new(100, 64, 10, 1));
+            }
+            other => panic!("expected A record, got {other:?}"),
+        }
+
+        // Case-insensitive match returns 100.64.10.2
+        let query_upper = build_a_query("DB.HANZO.ZT");
+        let resp_upper = resolve_query(&query_upper, &config, &allowed)
+            .await
+            .unwrap();
+        let packet_upper = Packet::parse(&resp_upper).unwrap();
+        assert_eq!(packet_upper.rcode(), simple_dns::RCODE::NoError);
+        match &packet_upper.answers[0].rdata {
+            simple_dns::rdata::RData::A(a) => {
+                assert_eq!(Ipv4Addr::from(a.address), Ipv4Addr::new(100, 64, 10, 2));
+            }
+            other => panic!("expected A record, got {other:?}"),
+        }
+
+        // AAAA query for registered ZT service returns empty NOERROR (IPv4-only fallback)
+        let aaaa_query = build_query("api.hanzo.zt", simple_dns::TYPE::AAAA);
+        let aaaa_resp = resolve_query(&aaaa_query, &config, &allowed).await.unwrap();
+        let aaaa_pkt = Packet::parse(&aaaa_resp).unwrap();
+        assert_eq!(aaaa_pkt.rcode(), simple_dns::RCODE::NoError);
+        assert!(aaaa_pkt.answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn zt_refuses_unregistered_domains_and_blocks_dns_tunneling() {
+        let config = zt_proxy_config();
+        let allowed = new_allowed(16);
+
+        for (domain, qtype) in [
+            ("example.com", simple_dns::TYPE::A),
+            ("evil.tunnel.com", simple_dns::TYPE::A),
+            (
+                "exfil-secret-payload.evil.tunnel.com",
+                simple_dns::TYPE::TXT,
+            ),
+            ("example.com", simple_dns::TYPE::AAAA),
+            ("unregistered.hanzo.zt", simple_dns::TYPE::A),
+        ] {
+            let query = build_query(domain, qtype);
+            let resp = resolve_query(&query, &config, &allowed).await.unwrap();
+            let packet = Packet::parse(&resp).unwrap();
+            assert_eq!(
+                packet.rcode(),
+                simple_dns::RCODE::Refused,
+                "expected REFUSED for {domain} ({qtype:?})"
+            );
+            assert!(packet.answers.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn zt_host_vm_internal_only_resolves_when_exposed() {
+        let mut config = zt_proxy_config();
+        let allowed = new_allowed(16);
+
+        // No expose_host configured -> host.vm.internal is refused in dark-network mode
+        let query = build_a_query("host.vm.internal");
+        let resp = resolve_query(&query, &config, &allowed).await.unwrap();
+        assert_eq!(
+            Packet::parse(&resp).unwrap().rcode(),
+            simple_dns::RCODE::Refused
+        );
+
+        // Explicitly exposed host port -> host.vm.internal resolves to 10.0.0.1
+        config.expose_host.push(crate::config::ExposeHostMapping {
+            host_port: 3000,
+            guest_port: 8080,
+        });
+        let resp = resolve_query(&query, &config, &allowed).await.unwrap();
+        let packet = Packet::parse(&resp).unwrap();
+        assert_eq!(packet.rcode(), simple_dns::RCODE::NoError);
+        match &packet.answers[0].rdata {
+            simple_dns::rdata::RData::A(a) => {
+                assert_eq!(Ipv4Addr::from(a.address), Ipv4Addr::new(10, 0, 0, 1));
+            }
+            other => panic!("expected A record, got {other:?}"),
+        }
     }
 }

@@ -6,6 +6,7 @@ mod config;
 mod measure;
 mod resize;
 mod stdio;
+mod zt;
 
 use std::process;
 

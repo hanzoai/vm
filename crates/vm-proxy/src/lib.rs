@@ -8,7 +8,7 @@ mod stream;
 mod substitute;
 mod tls;
 
-pub use config::ProxyConfig;
+pub use config::{allocate_zt_vip, ProxyConfig, ZeroTrustConfig, ZtServiceMapping};
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;

@@ -10,7 +10,10 @@ use tracing::info;
 // Re-exports
 pub use vm::{default_data_dir, MountConfig};
 pub use vm_proto::{DirEntry, ReadDirResponse, StatResponse, WatchEvent};
-pub use vm_proxy::config::{ExposeHostMapping, NetworkConfig, ProxyConfig, SecretConfig};
+pub use vm_proxy::config::{
+    allocate_zt_vip, ExposeHostMapping, NetworkConfig, ProxyConfig, SecretConfig, ZeroTrustConfig,
+    ZtServiceMapping,
+};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -91,6 +94,10 @@ pub struct SandboxConfig {
     pub ports: Vec<vm_proto::PortMapping>,
     /// Host ports exposed to the guest via host.vm.internal.
     pub expose_host: Vec<ExposeHostMapping>,
+    /// Zero Trust dark-network configuration (hanzozt).
+    /// When `enabled`, attaches virtio-net in strict dark-network mode even if
+    /// `allow_net` is false.
+    pub zero_trust: ZeroTrustConfig,
     /// Boot from a named checkpoint instead of base rootfs.
     pub from: Option<String>,
     /// Storage backend mode. Default: Direct (flat file with CoW).
@@ -113,6 +120,7 @@ impl Default for SandboxConfig {
             allowed_hosts: vec![],
             ports: vec![],
             expose_host: vec![],
+            zero_trust: ZeroTrustConfig::default(),
             from: None,
             storage: StorageMode::default(),
             env: HashMap::new(),
@@ -864,11 +872,12 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
         None
     };
 
-    // Set up proxy networking if enabled
-    let (vm_fd, proxy_handle) = if config.allow_net {
+    // Set up proxy networking if enabled (or in Zero Trust dark-network mode)
+    let (vm_fd, proxy_handle) = if config.allow_net || config.zero_trust.enabled {
         let proxy_config = ProxyConfig {
             secrets: config.secrets,
             expose_host: config.expose_host,
+            zero_trust: config.zero_trust,
             network: NetworkConfig {
                 allow: config.allowed_hosts,
             },
