@@ -1,7 +1,7 @@
 use std::net::TcpStream;
 use std::os::unix::io::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 
@@ -36,6 +36,7 @@ pub struct VirtualMachine {
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl VirtualMachine {
@@ -44,6 +45,7 @@ impl VirtualMachine {
         let (state_tx, state_rx) = bounded(4);
         let running = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let guest_cid = allocate_guest_cid();
 
         let create_config = kvm::VmCreateConfig {
@@ -73,6 +75,7 @@ impl VirtualMachine {
                     state_rx,
                     running,
                     paused,
+                    stop_signal,
                 }
             }
             Err(e) => {
@@ -84,6 +87,7 @@ impl VirtualMachine {
                     state_rx,
                     running,
                     paused,
+                    stop_signal,
                 }
             }
         }
@@ -109,16 +113,23 @@ impl VirtualMachine {
         // Notify state change
         let _ = self.state_tx.try_send(VmState::Running);
 
-        // Spawn a monitor thread that watches the running flag
+        // Spawn a monitor thread woken immediately via Condvar on stop(),
+        // with a lightweight fallback wait for guest-initiated poweroff.
         let running = kvm_vm.running.clone();
         let state_tx = self.state_tx.clone();
         let vm_running = self.running.clone();
+        let stop_signal = self.stop_signal.clone();
+        *stop_signal.0.lock().unwrap() = false;
         std::thread::Builder::new()
             .name("hanzo-vm-monitor".into())
             .spawn(move || {
-                // Poll until vCPUs stop
-                while running.load(Ordering::Acquire) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                let (lock, cvar) = &*stop_signal;
+                let mut stopped = lock.lock().unwrap();
+                while running.load(Ordering::Acquire) && !*stopped {
+                    let (next, _) = cvar
+                        .wait_timeout(stopped, std::time::Duration::from_millis(10))
+                        .unwrap();
+                    stopped = next;
                 }
                 vm_running.store(false, Ordering::Release);
                 let _ = state_tx.try_send(VmState::Stopped);
@@ -135,6 +146,11 @@ impl VirtualMachine {
         }
         self.running.store(false, Ordering::Release);
         self.paused.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
         let _ = self.state_tx.try_send(VmState::Stopped);
         Ok(())
     }

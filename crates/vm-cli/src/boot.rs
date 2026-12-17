@@ -264,7 +264,7 @@ pub(crate) fn prepare_vm_with_persist(
             clone_rootfs(
                 &plan.source_rootfs,
                 &mut work_rootfs,
-                discard && !persist,
+                !persist,
                 disk_size * 1024 * 1024,
             )?;
             // The clone is a fresh vnode: its pages are cold even when the source

@@ -33,10 +33,30 @@ fn main() -> Result<()> {
             vm,
             from,
             persist,
+            restore,
             console,
             stdio,
             command,
         } => {
+            if let Some(ref snap_dir) = restore {
+                let code = if stdio {
+                    stdio::run_stdio_restored(snap_dir)?
+                } else {
+                    let cmd = if !command.is_empty() {
+                        command
+                    } else {
+                        vec!["/bin/sh".to_string()]
+                    };
+                    let sb = vm::Sandbox::from_snapshot(snap_dir)?;
+                    sb.wait_ready()?;
+                    let mut out = std::io::stdout();
+                    let mut err = std::io::stderr();
+                    let code = sb.exec(&cmd, &mut out, &mut err)?;
+                    let _ = sb.stop();
+                    code
+                };
+                process::exit(code);
+            }
             let cfg = load_config(vm.config.as_deref())?;
 
             // Command resolution: CLI args > config > default /bin/sh

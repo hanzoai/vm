@@ -89,7 +89,7 @@ fn wait_for_socket(path: &str, timeout: Duration) -> bool {
         if Path::new(path).exists() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_micros(500));
     }
     false
 }
@@ -126,6 +126,68 @@ impl VirtualMachine {
             running: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Construct a fresh VMM and restore a paused guest snapshot from `dir`,
+    /// reading the recorded vsock path from `dir/config.json` so vsock exec
+    /// attaches immediately upon `resume()`.
+    pub fn from_snapshot(dir: &Path) -> Result<Self> {
+        let cfg_bytes = std::fs::read(dir.join("config.json"))
+            .map_err(|e| VzError::new(format!("read snapshot config.json: {}", e)))?;
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes)
+            .map_err(|e| VzError::new(format!("parse snapshot config.json: {}", e)))?;
+
+        let (state_tx, state_rx) = bounded(4);
+        let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_dir =
+            std::env::temp_dir().join(format!("hanzo-vm-res-{}-{}", std::process::id(), seq));
+        std::fs::create_dir_all(&run_dir)
+            .map_err(|e| VzError::new(format!("create restore run_dir: {}", e)))?;
+        let api_socket = run_dir.join("ch-api.sock").to_string_lossy().into_owned();
+
+        // Cloud Hypervisor binds the vsock socket path recorded in config.json.
+        // Ensure its parent directory exists and no stale socket lingers there.
+        let vsock_socket = cfg_json
+            .get("vsock")
+            .and_then(|v| v.get("socket"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| run_dir.join("vsock.sock").to_string_lossy().into_owned());
+        if let Some(parent) = Path::new(&vsock_socket).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&vsock_socket);
+
+        let vm = VirtualMachine {
+            config: ConfigData {
+                cpu_count: 1,
+                memory_size: 0,
+                kernel_path: String::new(),
+                initrd_path: None,
+                command_line: String::new(),
+                serial_write_fd: None,
+                serial_read_fd: None,
+                disk_path: None,
+                disk_read_only: false,
+                network_fd: None,
+                network_mac: None,
+                has_socket: true,
+                mounts: Vec::new(),
+            },
+            serial_in: None,
+            serial_out: None,
+            run_dir,
+            api_socket,
+            vsock_socket,
+            ch_pid: Mutex::new(None),
+            virtiofsd: Mutex::new(Vec::new()),
+            state_tx,
+            state_rx,
+            running: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+        };
+        vm.restore(dir)?;
+        Ok(vm)
     }
 
     pub fn supported() -> bool {
@@ -310,14 +372,13 @@ impl VirtualMachine {
     }
 
     pub fn stop(&self) -> Result<()> {
-        // Ask the VMM to shut down; fall back to SIGKILL.
-        let _ = api::put(&self.api_socket, "vm.shutdown", None);
+        // Single vmm.shutdown cleanly halts the guest and exits the VMM.
         let _ = api::put(&self.api_socket, "vmm.shutdown", None);
 
         if let Some(pid) = *self.ch_pid.lock().unwrap() {
             let deadline = Instant::now() + Duration::from_secs(2);
             while self.running.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(1));
             }
             if self.running.load(Ordering::Acquire) {
                 unsafe { libc::kill(pid, libc::SIGKILL) };

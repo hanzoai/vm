@@ -114,6 +114,10 @@ pub(crate) enum Commands {
         #[arg(long)]
         persist: Option<String>,
 
+        /// Restore a live memory+device snapshot directory (x86_64) instead of cold booting
+        #[arg(long)]
+        restore: Option<PathBuf>,
+
         /// Attach to raw serial console instead of running a command
         #[arg(long)]
         console: bool,
