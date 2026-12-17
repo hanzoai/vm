@@ -59,6 +59,38 @@ Keep the index, parent indexes and backing image locally. Even in
 required mode the archive contains only chunks. It does not publish a
 portable checkpoint or capture RAM or device state.
 
+## Portable encrypted S3 suspend and fenced second-host restore
+
+To publish a portable, AES-256-GCM encrypted checkpoint (or full x86_64
+Cloud Hypervisor memory+device+disk suspend) to native S3 with Quasar
+fencing and generation certification, set `HANZO_VM_S3_ENDPOINT`,
+`HANZO_VM_S3_BUCKET`, S3 credentials, and `HANZO_VM_SEAL_KEY` (plus
+optional `HANZO_VM_QUASAR_ENDPOINT` to use an external Quasar service
+instead of native S3 `If-None-Match: *` fencing):
+
+```sh
+# Push a portable disk-only checkpoint (certified in Quasar)
+hanzo-vm checkpoint push myenv --owner org1 --json
+
+# Push a full live memory+device+disk snapshot captured on x86_64
+hanzo-vm checkpoint push myenv --owner org1 --disk ~/.hanzo/vm/disks/myenv.ext4 --snapshot-dir /tmp/snap --json
+
+# Pull on a second host: fences the previous writer at round+1, verifies bindings & lineage
+hanzo-vm checkpoint pull myenv --owner org1 --json
+hanzo-vm run --from myenv -- uname -a
+
+# Full-suspend restore on a compatible x86_64 second host
+hanzo-vm checkpoint pull myenv --owner org1 --restore-dir /tmp/restored-snap --json
+hanzo-vm run --restore /tmp/restored-snap -- uname -a
+```
+
+Dirty chunks upload with bounded concurrency (`HANZO_VM_S3_CONCURRENCY`,
+default `8`) without holding global write locks across remote I/O. The
+sealed manifest is published last after all chunks are acknowledged, and
+the generation is certified in Quasar only after manifest publication.
+Disk-only checkpoints and full memory+device suspends are explicitly
+labeled in both manifest metadata and CLI output.
+
 ## Linux hosts
 
 Both Linux backends need read/write access to `/dev/kvm` (membership in the

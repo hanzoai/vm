@@ -194,12 +194,50 @@ fn main() -> Result<()> {
             }
             CheckpointCommands::List => checkpoint::list()?,
             CheckpointCommands::Delete { name } => checkpoint::delete(&name)?,
-            CheckpointCommands::Push { name: _ } => {
-                anyhow::bail!("checkpoint push is not yet implemented")
-            }
-            CheckpointCommands::Pull { name: _ } => {
-                anyhow::bail!("checkpoint pull is not yet implemented")
-            }
+            CheckpointCommands::Push {
+                name,
+                owner,
+                workload,
+                disk,
+                snapshot_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            } => checkpoint::push(checkpoint::PushArgs {
+                name,
+                owner,
+                workload,
+                disk,
+                snapshot_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            })?,
+            CheckpointCommands::Pull {
+                name,
+                owner,
+                workload,
+                restore_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            } => checkpoint::pull(checkpoint::PullArgs {
+                name,
+                owner,
+                workload,
+                restore_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            })?,
         },
         Commands::Resize {
             checkpoint,

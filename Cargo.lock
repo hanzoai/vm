@@ -2272,14 +2272,19 @@ name = "vm-store"
 version = "2.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "blake3",
  "hmac",
  "libc",
+ "ring",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
