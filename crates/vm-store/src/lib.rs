@@ -1,11 +1,25 @@
 mod backend;
 pub mod cas;
 mod nbd;
+pub mod portable;
+pub mod quasar;
 mod s3;
 
 pub use backend::FlatFileBackend;
-pub use cas::{CasBackend, ChunkIndex, ChunkStore, LocalChunkStore};
+pub use cas::{
+    compute_disk_root, configured_upload_concurrency, CasBackend, ChunkIndex, ChunkStore,
+    LocalChunkStore,
+};
 pub use nbd::NbdBackend;
+pub use portable::{
+    publish_portable, restore_portable, seal_manifest, unseal_manifest, CompatSpec,
+    ManifestBindings, PortableManifest, PortableStats, PublishRequest, RestoreRequest,
+    RestoreResult, SealedManifestEnvelope, SealingKey,
+};
+pub use quasar::{
+    CertifiedGeneration, FencingToken, HttpQuasarAuthority, InMemoryQuasarAuthority,
+    QuasarAuthority, S3QuasarAuthority, SuspendKind,
+};
 pub use s3::{S3ChunkStore, S3Config, Tiered};
 
 use std::os::unix::net::UnixListener;

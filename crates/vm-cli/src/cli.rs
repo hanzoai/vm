@@ -210,16 +210,84 @@ pub(crate) enum CheckpointCommands {
         name: String,
     },
 
-    /// Push a checkpoint to a remote store
+    /// Push a verified, encrypted portable checkpoint (or full suspend snapshot) to native S3
     Push {
         /// Checkpoint name
         name: String,
+
+        /// Owner / tenant identifier bound into the sealed manifest and Quasar authority
+        #[arg(long, env = "HANZO_VM_OWNER", default_value = "default")]
+        owner: String,
+
+        /// Workload identifier in Quasar (defaults to checkpoint name)
+        #[arg(long)]
+        workload: Option<String>,
+
+        /// Explicit source .ext4 disk path (defaults to ~/.hanzo/vm/checkpoints/<name>.ext4)
+        #[arg(long)]
+        disk: Option<PathBuf>,
+
+        /// Optional paused Cloud Hypervisor snapshot directory for portable FullSuspend
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
+
+        /// Image measurement digest bound into the sealed manifest
+        #[arg(long)]
+        image_digest: Option<String>,
+
+        /// Host/holder identifier recorded in Quasar fencing round
+        #[arg(long)]
+        holder: Option<String>,
+
+        /// Monotonic credential epoch (stale epochs are rejected by Quasar)
+        #[arg(long, env = "HANZO_VM_CREDENTIAL_EPOCH", default_value_t = 1)]
+        credential_epoch: u64,
+
+        /// Bounded concurrent chunk upload worker count (1..=64)
+        #[arg(long)]
+        concurrency: Option<usize>,
+
+        /// Emit machine-readable JSON statistics on stdout
+        #[arg(long)]
+        json: bool,
     },
 
-    /// Pull a checkpoint from a remote store
+    /// Pull and verify a portable checkpoint from native S3, fencing the prior writer in Quasar
     Pull {
-        /// Checkpoint name
+        /// Local checkpoint name to materialize
         name: String,
+
+        /// Expected owner / tenant identifier bound in the sealed manifest
+        #[arg(long, env = "HANZO_VM_OWNER", default_value = "default")]
+        owner: String,
+
+        /// Workload identifier in Quasar (defaults to checkpoint name)
+        #[arg(long)]
+        workload: Option<String>,
+
+        /// Target directory to materialize a FullSuspend snapshot (for `hanzo-vm run --restore`)
+        #[arg(long)]
+        restore_dir: Option<PathBuf>,
+
+        /// Optional expected image digest to enforce during manifest verification
+        #[arg(long)]
+        image_digest: Option<String>,
+
+        /// Host/holder identifier recorded in the new Quasar fencing round
+        #[arg(long)]
+        holder: Option<String>,
+
+        /// Monotonic credential epoch (stale epochs are rejected by Quasar)
+        #[arg(long, env = "HANZO_VM_CREDENTIAL_EPOCH", default_value_t = 1)]
+        credential_epoch: u64,
+
+        /// Bounded concurrent chunk download worker count (1..=64)
+        #[arg(long)]
+        concurrency: Option<usize>,
+
+        /// Emit machine-readable JSON statistics on stdout
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -307,6 +375,87 @@ mod tests {
                 assert_eq!(command, ["curl", "https://api.myorg.zt"]);
             }
             _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_portable_checkpoint_push_and_pull() {
+        let push = Cli::try_parse_from([
+            "hanzo-vm",
+            "checkpoint",
+            "push",
+            "snap1",
+            "--owner",
+            "org-a",
+            "--workload",
+            "wl-1",
+            "--snapshot-dir",
+            "/tmp/snap",
+            "--credential-epoch",
+            "3",
+            "--concurrency",
+            "8",
+            "--json",
+        ])
+        .expect("checkpoint push parses");
+        match push.command {
+            Commands::Checkpoint {
+                action:
+                    CheckpointCommands::Push {
+                        name,
+                        owner,
+                        workload,
+                        snapshot_dir,
+                        credential_epoch,
+                        concurrency,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "snap1");
+                assert_eq!(owner, "org-a");
+                assert_eq!(workload.as_deref(), Some("wl-1"));
+                assert_eq!(snapshot_dir, Some(PathBuf::from("/tmp/snap")));
+                assert_eq!(credential_epoch, 3);
+                assert_eq!(concurrency, Some(8));
+                assert!(json);
+            }
+            _ => panic!("expected Checkpoint Push"),
+        }
+
+        let pull = Cli::try_parse_from([
+            "hanzo-vm",
+            "checkpoint",
+            "pull",
+            "snap1",
+            "--owner",
+            "org-a",
+            "--restore-dir",
+            "/tmp/restore",
+            "--credential-epoch",
+            "4",
+            "--json",
+        ])
+        .expect("checkpoint pull parses");
+        match pull.command {
+            Commands::Checkpoint {
+                action:
+                    CheckpointCommands::Pull {
+                        name,
+                        owner,
+                        restore_dir,
+                        credential_epoch,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "snap1");
+                assert_eq!(owner, "org-a");
+                assert_eq!(restore_dir, Some(PathBuf::from("/tmp/restore")));
+                assert_eq!(credential_epoch, 4);
+                assert!(json);
+            }
+            _ => panic!("expected Checkpoint Pull"),
         }
     }
 }

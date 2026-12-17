@@ -2,11 +2,22 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, Result};
 
 pub const CHUNK_SIZE: usize = 64 * 1024; // 64KB
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 8;
+pub const MAX_UPLOAD_CONCURRENCY: usize = 64;
+
+pub fn configured_upload_concurrency() -> usize {
+    std::env::var("HANZO_VM_S3_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_UPLOAD_CONCURRENCY))
+        .unwrap_or(DEFAULT_UPLOAD_CONCURRENCY)
+}
 
 /// Trait for content-addressable chunk storage backends.
 /// Implement this for S3, SSH, or any other remote storage.
@@ -75,17 +86,24 @@ impl ChunkStore for LocalChunkStore {
         let path = self.chunk_path(&hex);
         // Never expose a partially written chunk to a concurrent reader or
         // leave a truncated file in the dedup path after a failed write.
+        // Fsync both the chunk file and directory entry for crash durability.
         if self.get(&hex)?.is_none() {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.chunks_dir)?;
             tmp.write_all(data)?;
-            if let Err(err) = tmp.persist_noclobber(&path) {
-                if err.error.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(err.error.into());
+            tmp.as_file().sync_all()?;
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => {
+                    fs::File::open(&self.chunks_dir)?.sync_all()?;
                 }
-                anyhow::ensure!(
-                    self.get(&hex)?.is_some(),
-                    "chunk disappeared during deduplication"
-                );
+                Err(err) => {
+                    if err.error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(err.error.into());
+                    }
+                    anyhow::ensure!(
+                        self.get(&hex)?.is_some(),
+                        "chunk disappeared during deduplication"
+                    );
+                }
             }
         }
         Ok(hex)
@@ -136,6 +154,15 @@ impl ChunkIndex {
 
     pub fn get_hash(&self, chunk_idx: usize) -> Option<&str> {
         self.hashes.get(chunk_idx).map(|s| s.as_str())
+    }
+
+    pub fn hashes(&self) -> &[String] {
+        &self.hashes
+    }
+
+    /// Deterministic BLAKE3 root digest binding disk size and exact ordered chunk table.
+    pub fn disk_root(&self) -> String {
+        compute_disk_root(self.disk_size, &self.hashes)
     }
 
     pub fn set_hash(&mut self, chunk_idx: usize, hash: String) {
@@ -272,11 +299,28 @@ impl ChunkIndex {
     }
 }
 
+/// Compute a deterministic BLAKE3 root digest over disk geometry and every chunk hash.
+pub fn compute_disk_root(disk_size: u64, hashes: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hanzo-vm-disk-root-v1\0");
+    hasher.update(&disk_size.to_le_bytes());
+    hasher.update(&(hashes.len() as u64).to_le_bytes());
+    for h in hashes {
+        hasher.update(&(h.len() as u32).to_le_bytes());
+        hasher.update(h.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// CAS-backed storage backend for the NBD server.
 pub struct CasBackend {
     store: Box<dyn ChunkStore>,
     index: RwLock<ChunkIndex>,
-    dirty: RwLock<HashMap<usize, Vec<u8>>>,
+    /// Dirty chunks tagged with a monotonic write sequence so concurrent writes
+    /// arriving while a flush is doing remote I/O are never dropped or blocked.
+    dirty: RwLock<HashMap<usize, (u64, Vec<u8>)>>,
+    write_seq: AtomicU64,
+    max_concurrency: usize,
     /// Preserve the infallible constructors, but never serve an incomplete chain.
     parents: Result<Vec<ChunkIndex>>,
     /// Optional flat file for lazy ingestion at the bottom of the chain.
@@ -293,6 +337,8 @@ impl CasBackend {
             store,
             index: RwLock::new(index),
             dirty: RwLock::new(HashMap::new()),
+            write_seq: AtomicU64::new(0),
+            max_concurrency: configured_upload_concurrency(),
             parents,
             fallback: None,
             source_index_path: None,
@@ -309,10 +355,21 @@ impl CasBackend {
             store,
             index: RwLock::new(index),
             dirty: RwLock::new(HashMap::new()),
+            write_seq: AtomicU64::new(0),
+            max_concurrency: configured_upload_concurrency(),
             parents,
             fallback: Some(fallback),
             source_index_path: None,
         }
+    }
+
+    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.clamp(1, MAX_UPLOAD_CONCURRENCY);
+        self
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.dirty.read().unwrap().len()
     }
 
     fn load_parent_chain(
@@ -427,7 +484,11 @@ impl CasBackend {
                 chunk
             };
 
-            self.dirty.write().unwrap().insert(chunk_idx, chunk_data);
+            let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            self.dirty
+                .write()
+                .unwrap()
+                .insert(chunk_idx, (seq, chunk_data));
 
             pos += to_write;
             file_offset += to_write as u64;
@@ -436,28 +497,86 @@ impl CasBackend {
         Ok(data.len())
     }
 
+    /// Flush dirty chunks with bounded concurrency without holding global locks
+    /// across remote I/O. Concurrent writes arriving mid-flush remain in `dirty`
+    /// with a higher sequence number, and any failed chunk stays dirty for retry.
     pub fn flush(&self) -> std::io::Result<()> {
         self.parents()?;
+
+        // Snapshot dirty entries under a brief read lock, then release all locks
+        // before performing remote/store I/O.
+        let snapshot: Vec<(usize, u64, Vec<u8>)> = {
+            let dirty = self.dirty.read().unwrap();
+            if dirty.is_empty() {
+                return Ok(());
+            }
+            dirty
+                .iter()
+                .map(|(&idx, (seq, data))| (idx, *seq, data.clone()))
+                .collect()
+        };
+
+        let workers = self.max_concurrency.min(snapshot.len()).max(1);
+        let cursor = AtomicUsize::new(0);
+        let outcomes: Mutex<Vec<(usize, u64, Result<String>)>> =
+            Mutex::new(Vec::with_capacity(snapshot.len()));
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    if pos >= snapshot.len() {
+                        break;
+                    }
+                    let (chunk_idx, seq, ref data) = snapshot[pos];
+                    let res = self.store.put(data);
+                    outcomes.lock().unwrap().push((chunk_idx, seq, res));
+                });
+            }
+        });
+
+        let outcomes = outcomes.into_inner().unwrap();
+        let mut first_err: Option<String> = None;
+
+        // Apply acknowledged uploads under brief write locks. Never drop a chunk
+        // whose sequence advanced due to a concurrent write, and never drop any
+        // chunk whose store put failed.
         let mut dirty = self.dirty.write().unwrap();
         let mut index = self.index.write().unwrap();
-
-        // Draining drops unprocessed writes on the first store error. Keep the
-        // full dirty set for retry until every put has been acknowledged.
-        for (&chunk_idx, data) in dirty.iter() {
-            let hash = self
-                .store
-                .put(data)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            index.set_hash(chunk_idx, hash);
+        for (chunk_idx, seq, res) in outcomes {
+            match res {
+                Ok(hash) => {
+                    let is_current = dirty
+                        .get(&chunk_idx)
+                        .is_some_and(|(cur_seq, _)| *cur_seq == seq);
+                    if is_current {
+                        dirty.remove(&chunk_idx);
+                        index.set_hash(chunk_idx, hash);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
         }
-        dirty.clear();
+
+        if let Some(msg) = first_err {
+            return Err(std::io::Error::other(msg));
+        }
         Ok(())
     }
 
     /// Publish a new local checkpoint after a successful flush. The index
     /// covers the disk geometry. ZERO entries still inherit parent content.
     pub fn save_index(&self, path: &str) -> Result<()> {
-        self.flush().map_err(|e| anyhow::anyhow!(e))?;
+        loop {
+            self.flush().map_err(|e| anyhow::anyhow!(e))?;
+            if self.dirty.read().unwrap().is_empty() {
+                break;
+            }
+        }
         let mut index = self.index.write().unwrap();
         index.parent_path = self.source_index_path.clone();
         // Propagate fallback path so the chain can always resolve to the flat file
@@ -472,7 +591,7 @@ impl CasBackend {
     fn read_chunk(&self, chunk_idx: usize) -> std::io::Result<Vec<u8>> {
         let parents = self.parents()?;
         // 1. Check dirty map
-        if let Some(data) = self.dirty.read().unwrap().get(&chunk_idx) {
+        if let Some((_, data)) = self.dirty.read().unwrap().get(&chunk_idx) {
             return Ok(data.clone());
         }
 
@@ -806,6 +925,171 @@ mod tests {
         match index.check_size_against_backend(8 * 1024 * 1024, "test") {
             Err(e) => assert!(e.to_string().contains("exceeds")),
             Ok(_) => panic!("expected size check to fail when flat file exceeds virtual disk"),
+        }
+    }
+
+    #[test]
+    fn concurrent_flush_releases_locks_bounds_parallelism_and_preserves_concurrent_writes() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        struct BoundedSlowStore {
+            local: LocalChunkStore,
+            in_flight: AtomicUsize,
+            max_seen: AtomicUsize,
+            barrier: Option<Arc<Barrier>>,
+            delay: Duration,
+        }
+
+        impl ChunkStore for BoundedSlowStore {
+            fn put(&self, data: &[u8]) -> Result<String> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(cur, Ordering::SeqCst);
+                if let Some(ref b) = self.barrier {
+                    // Only synchronize on the first wave to test lock-free concurrent write.
+                    if cur == 1 {
+                        b.wait();
+                    }
+                }
+                std::thread::sleep(self.delay);
+                let res = self.local.put(data);
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                res
+            }
+
+            fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
+                self.local.get(hash)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(BoundedSlowStore {
+            local: LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap(),
+            in_flight: AtomicUsize::new(0),
+            max_seen: AtomicUsize::new(0),
+            barrier: None,
+            delay: Duration::from_millis(15),
+        });
+
+        struct ArcStore(Arc<BoundedSlowStore>);
+        impl ChunkStore for ArcStore {
+            fn put(&self, data: &[u8]) -> Result<String> {
+                self.0.put(data)
+            }
+            fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
+                self.0.get(hash)
+            }
+        }
+
+        let num_chunks = 12usize;
+        let backend = Arc::new(
+            CasBackend::new(
+                Box::new(ArcStore(store.clone())),
+                ChunkIndex::new((num_chunks * CHUNK_SIZE) as u64),
+            )
+            .with_concurrency(4),
+        );
+
+        for i in 0..num_chunks {
+            backend
+                .write((i * CHUNK_SIZE) as u64, &[i as u8; 16])
+                .unwrap();
+        }
+
+        // Launch flush in a thread and perform a concurrent write to chunk 0 while flush is in flight.
+        let b_flush = backend.clone();
+        let handle = std::thread::spawn(move || b_flush.flush());
+        // Wait until at least one upload is in flight so we prove write() is not blocked by global lock.
+        while store.in_flight.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        backend.write(0, b"CONCURRENT-WRITE").unwrap();
+        handle.join().unwrap().unwrap();
+
+        // Bound respected: never exceeded 4 concurrent uploads, and actually used concurrency (>1).
+        let peak = store.max_seen.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&peak),
+            "expected bounded concurrency in 2..=4, got {peak}"
+        );
+
+        // Concurrent write to chunk 0 was preserved (not clobbered by in-flight flush of older data).
+        let mut check = [0u8; 16];
+        backend.read(0, &mut check).unwrap();
+        assert_eq!(&check, b"CONCURRENT-WRITE");
+
+        // Final save_index flushes any remaining concurrent write cleanly.
+        let idx_path = tmp.path().join("concurrent.idx");
+        backend.save_index(idx_path.to_str().unwrap()).unwrap();
+        assert_eq!(backend.dirty_count(), 0);
+        let reloaded = CasBackend::new(
+            Box::new(LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap()),
+            ChunkIndex::load(idx_path.to_str().unwrap()).unwrap(),
+        );
+        let mut persisted = [0u8; 16];
+        reloaded.read(0, &mut persisted).unwrap();
+        assert_eq!(&persisted, b"CONCURRENT-WRITE");
+    }
+
+    #[test]
+    fn partial_out_of_order_failure_preserves_unacknowledged_chunks_for_retry() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        struct FlakyStore {
+            local: LocalChunkStore,
+            fail_marker: u8,
+            failing: Arc<AtomicBool>,
+        }
+        impl ChunkStore for FlakyStore {
+            fn put(&self, data: &[u8]) -> Result<String> {
+                if self.failing.load(Ordering::SeqCst) && data[0] == self.fail_marker {
+                    anyhow::bail!("simulated remote failure for chunk");
+                }
+                self.local.put(data)
+            }
+            fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
+                self.local.get(hash)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let failing = Arc::new(AtomicBool::new(true));
+        let store = FlakyStore {
+            local: LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap(),
+            fail_marker: 3,
+            failing: failing.clone(),
+        };
+        let backend = CasBackend::new(Box::new(store), ChunkIndex::new((6 * CHUNK_SIZE) as u64))
+            .with_concurrency(4);
+        for i in 0..6u8 {
+            backend
+                .write((i as usize * CHUNK_SIZE) as u64, &[i; 32])
+                .unwrap();
+        }
+        // First flush fails on chunk 3, leaving chunk 3 dirty while acknowledged chunks persist.
+        assert!(backend.flush().is_err());
+        assert_eq!(backend.dirty_count(), 1);
+        let mut buf = [0u8; 32];
+        backend.read((3 * CHUNK_SIZE) as u64, &mut buf).unwrap();
+        assert_eq!(buf, [3u8; 32]);
+
+        // Recover remote store and retry save_index.
+        failing.store(false, Ordering::SeqCst);
+        let idx = tmp.path().join("retried.idx");
+        backend.save_index(idx.to_str().unwrap()).unwrap();
+        assert_eq!(backend.dirty_count(), 0);
+        let loaded = ChunkIndex::load(idx.to_str().unwrap()).unwrap();
+        assert!(!loaded.disk_root().is_empty());
+        let restored = CasBackend::new(
+            Box::new(LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap()),
+            loaded,
+        );
+        for i in 0..6u8 {
+            restored
+                .read((i as usize * CHUNK_SIZE) as u64, &mut buf)
+                .unwrap();
+            assert_eq!(buf, [i; 32]);
         }
     }
 }

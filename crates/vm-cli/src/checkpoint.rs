@@ -1,13 +1,44 @@
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use vm::default_data_dir;
+use vm_store::{
+    configured_upload_concurrency, publish_portable, restore_portable, CompatSpec,
+    HttpQuasarAuthority, LocalChunkStore, PublishRequest, QuasarAuthority, RestoreRequest,
+    S3ChunkStore, S3QuasarAuthority, SealingKey, SuspendKind,
+};
 
 use crate::boot;
 use crate::cli::VmArgs;
 use crate::config::load_config;
 use crate::measure;
+
+pub(crate) struct PushArgs {
+    pub name: String,
+    pub owner: String,
+    pub workload: Option<String>,
+    pub disk: Option<PathBuf>,
+    pub snapshot_dir: Option<PathBuf>,
+    pub image_digest: Option<String>,
+    pub holder: Option<String>,
+    pub credential_epoch: u64,
+    pub concurrency: Option<usize>,
+    pub json: bool,
+}
+
+pub(crate) struct PullArgs {
+    pub name: String,
+    pub owner: String,
+    pub workload: Option<String>,
+    pub restore_dir: Option<PathBuf>,
+    pub image_digest: Option<String>,
+    pub holder: Option<String>,
+    pub credential_epoch: u64,
+    pub concurrency: Option<usize>,
+    pub json: bool,
+}
 
 pub(crate) fn create(
     name: String,
@@ -165,4 +196,200 @@ pub(crate) fn delete(name: &str) -> Result<()> {
 fn checkpoint_exists(checkpoints_dir: &str, name: &str) -> bool {
     std::path::Path::new(&format!("{}/{}.idx", checkpoints_dir, name)).exists()
         || std::path::Path::new(&format!("{}/{}.ext4", checkpoints_dir, name)).exists()
+}
+
+fn default_holder_id() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_else(|| "hanzo-vm-host".to_string());
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        format!("host-{}", std::process::id())
+    } else {
+        format!("{cleaned}-{}", std::process::id())
+    }
+}
+
+fn resolve_quasar(s3: &S3ChunkStore) -> Box<dyn QuasarAuthority> {
+    if let Some(http) = HttpQuasarAuthority::from_env() {
+        Box::new(http)
+    } else {
+        Box::new(S3QuasarAuthority::new(s3.clone()))
+    }
+}
+
+fn default_image_digest(data_dir: &str) -> String {
+    let version = std::fs::read_to_string(format!("{data_dir}/VERSION")).unwrap_or_default();
+    let kernel_len = std::fs::metadata(format!("{data_dir}/Image"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut h = blake3::Hasher::new();
+    h.update(b"hanzo-vm-image-v1\0");
+    h.update(version.trim().as_bytes());
+    h.update(&kernel_len.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+pub(crate) fn push(args: PushArgs) -> Result<()> {
+    vm::validate_checkpoint_name(&args.name).map_err(|e| anyhow::anyhow!(e))?;
+    let data_dir = default_data_dir();
+    let disk_path = if let Some(p) = args.disk {
+        p
+    } else {
+        let ck = PathBuf::from(format!("{data_dir}/checkpoints/{}.ext4", args.name));
+        let pd = PathBuf::from(format!("{data_dir}/disks/{}.ext4", args.name));
+        if ck.exists() {
+            ck
+        } else if pd.exists() {
+            pd
+        } else {
+            bail!(
+                "checkpoint disk not found at {} or {}; pass --disk <PATH>",
+                ck.display(),
+                pd.display()
+            );
+        }
+    };
+
+    let s3 = S3ChunkStore::from_env()
+        .context("HANZO_VM_S3_ENDPOINT must be set for portable checkpoint push")?;
+    let key = SealingKey::from_env()?;
+    let local = LocalChunkStore::open(&format!("{data_dir}/cas"))?;
+    let quasar = resolve_quasar(&s3);
+
+    let workload_id = args.workload.unwrap_or_else(|| args.name.clone());
+    let holder_id = args.holder.unwrap_or_else(default_holder_id);
+    let image_digest = args
+        .image_digest
+        .unwrap_or_else(|| default_image_digest(&data_dir));
+    let concurrency = args
+        .concurrency
+        .unwrap_or_else(configured_upload_concurrency);
+
+    // Claim the next sequential fencing round before uploading/certifying.
+    let current = quasar.current_round(&args.owner, &workload_id)?;
+    let token = quasar.acquire_round(
+        &args.owner,
+        &workload_id,
+        current + 1,
+        &holder_id,
+        args.credential_epoch,
+    )?;
+
+    let req = PublishRequest {
+        owner: args.owner,
+        workload_id,
+        holder_id,
+        credential_epoch: args.credential_epoch,
+        image_digest,
+        compat: CompatSpec::current_host(2, 1024 * 1024 * 1024),
+        disk_path,
+        snapshot_dir: args.snapshot_dir,
+        concurrency,
+    };
+
+    let (cert, stats) = publish_portable(&req, &token, &local, &s3, quasar.as_ref(), &key)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&vm_store::portable::stats_as_json(&stats))?
+        );
+    } else {
+        let label = match stats.kind {
+            SuspendKind::DiskOnly => "disk-only",
+            SuspendKind::FullSuspend => "full-suspend",
+        };
+        eprintln!(
+            "hanzo-vm: pushed portable {} checkpoint '{}' (gen={}, round={}, digest={}, bytes={}, {}ms)",
+            label,
+            args.name,
+            cert.generation,
+            cert.round,
+            &cert.manifest_digest[..16],
+            stats.bytes_transferred,
+            stats.duration_ms
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn pull(args: PullArgs) -> Result<()> {
+    vm::validate_checkpoint_name(&args.name).map_err(|e| anyhow::anyhow!(e))?;
+    let data_dir = default_data_dir();
+
+    let s3 = S3ChunkStore::from_env()
+        .context("HANZO_VM_S3_ENDPOINT must be set for portable checkpoint pull")?;
+    let key = SealingKey::from_env()?;
+    let local = LocalChunkStore::open(&format!("{data_dir}/cas"))?;
+    let quasar = resolve_quasar(&s3);
+
+    let workload_id = args.workload.unwrap_or_else(|| args.name.clone());
+    let holder_id = args.holder.unwrap_or_else(default_holder_id);
+    let concurrency = args
+        .concurrency
+        .unwrap_or_else(configured_upload_concurrency);
+
+    let output_disk_path = if let Some(ref restore_dir) = args.restore_dir {
+        restore_dir.join("disk.ext4")
+    } else {
+        let checkpoints_dir = format!("{data_dir}/checkpoints");
+        std::fs::create_dir_all(&checkpoints_dir)?;
+        PathBuf::from(format!("{checkpoints_dir}/{}.ext4", args.name))
+    };
+
+    let req = RestoreRequest {
+        owner: args.owner,
+        workload_id,
+        holder_id,
+        credential_epoch: args.credential_epoch,
+        expected_image_digest: args.image_digest,
+        target_compat: CompatSpec::current_host(2, 1024 * 1024 * 1024),
+        output_disk_path: output_disk_path.clone(),
+        output_snapshot_dir: args.restore_dir.clone(),
+        concurrency,
+    };
+
+    let restored = restore_portable(&req, &local, &s3, quasar.as_ref(), &key)?;
+    if args.restore_dir.is_none() {
+        if let Some(p) = output_disk_path.to_str() {
+            measure::warm(p);
+        }
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&vm_store::portable::stats_as_json(&restored.stats))?
+        );
+    } else {
+        let label = match restored.stats.kind {
+            SuspendKind::DiskOnly => "disk-only",
+            SuspendKind::FullSuspend => "full-suspend",
+        };
+        eprintln!(
+            "hanzo-vm: pulled portable {} checkpoint '{}' (gen={}, fenced_round={}, cache_hits={}, remote_chunks={}, bytes={}, {}ms)",
+            label,
+            args.name,
+            restored.stats.generation,
+            restored.stats.round,
+            restored.stats.chunks_cache_hit,
+            restored.stats.chunks_transferred,
+            restored.stats.bytes_transferred,
+            restored.stats.duration_ms
+        );
+    }
+    Ok(())
 }
