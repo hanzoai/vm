@@ -221,7 +221,10 @@ const sb = await Sandbox.start({
 });
 ```
 
-Omit `network.allow` to allow all domains.
+Omit `network.allow` to allow every domain on the public internet. Loopback,
+private and link-local addresses and the host's own addresses stay unreachable
+unless an entry names them: an IPv4 address, or a domain written out in full
+(a wildcard never opens them).
 
 ## Concurrency
 

@@ -97,7 +97,8 @@ hanzo-vm run
 # Run a command
 hanzo-vm run -- echo hello
 
-# With network access
+# With network access to the public internet (never the host, its LAN, or
+# cloud metadata)
 hanzo-vm run --allow-net
 
 # Restrict to specific hosts
@@ -257,7 +258,11 @@ that mints the value and is re-run as it expires; see
 }
 ```
 
-`network.allow` restricts which hosts the guest can reach; omit it to allow all.
+`network.allow` restricts which hosts the guest can reach; omit it to allow the
+public internet. Loopback, private and link-local ranges (including the cloud
+metadata address) and the host's own addresses are reachable only when an entry
+names them: an IPv4 address, or a domain written out in full, which may then
+resolve to one. A wildcard entry never opens them.
 
 ## SDK
 

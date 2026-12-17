@@ -127,7 +127,8 @@ fn parse_duration(s: &str) -> Result<Duration> {
 /// Network access policy.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct NetworkEntry {
-    /// Allowed domain patterns. Empty or absent = allow all.
+    /// Allowed domain patterns or IPv4 addresses. Empty or absent = the public
+    /// internet only (see `vm_proxy::config::NetworkConfig`).
     pub allow: Option<Vec<String>>,
 }
 

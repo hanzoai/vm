@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::config::ProxyConfig;
+use crate::reach;
 use crate::stack::StackCommand;
 use crate::AllowedIps;
 
@@ -112,23 +113,36 @@ async fn resolve_query(
 
     // Pin resolved IPs so the proxy allows direct connections to them.
     if config.network.has_allowlist() {
-        pin_resolved_ips(&response_bytes, allowed_ips);
+        pin_resolved_ips(&response_bytes, domain, config, allowed_ips);
     }
 
     Ok(response_bytes)
 }
 
 /// Extract A record IPs from a DNS response and add them to the allowed set.
-fn pin_resolved_ips(response: &[u8], allowed_ips: &AllowedIps) {
+///
+/// An answer outside the public internet (loopback, private, link-local, the
+/// host's own address) is pinned only for a domain the allowlist names in
+/// full. A wildcard entry covers names an outsider can register, and a name
+/// that resolves to the metadata endpoint must not become a way to reach it.
+fn pin_resolved_ips(response: &[u8], domain: &str, config: &ProxyConfig, allowed_ips: &AllowedIps) {
     let packet = match Packet::parse(response) {
         Ok(p) => p,
         Err(_) => return,
+    };
+    let Some(own) = reach::host_addrs() else {
+        return;
     };
 
     let mut ips = Vec::new();
     for answer in &packet.answers {
         if let simple_dns::rdata::RData::A(a) = &answer.rdata {
-            ips.push(Ipv4Addr::from(a.address));
+            let ip = Ipv4Addr::from(a.address);
+            if reach::may_pin(config, domain, ip, &own) {
+                ips.push(ip);
+            } else {
+                debug!("DNS pin refused: {domain} -> {ip}");
+            }
         }
     }
 
@@ -233,7 +247,7 @@ mod tests {
         let response = build_a_response(&query, Ipv4Addr::new(93, 184, 216, 34)).unwrap();
 
         let allowed = new_allowed(16);
-        pin_resolved_ips(&response, &allowed);
+        pin_resolved_ips(&response, "example.com", &ProxyConfig::default(), &allowed);
 
         let cache = allowed.read().unwrap();
         assert!(cache.contains(&Ipv4Addr::new(93, 184, 216, 34)));
@@ -243,7 +257,12 @@ mod tests {
     #[test]
     fn pin_resolved_ips_ignores_invalid_response() {
         let allowed = new_allowed(16);
-        pin_resolved_ips(b"not a dns packet", &allowed);
+        pin_resolved_ips(
+            b"not a dns packet",
+            "example.com",
+            &ProxyConfig::default(),
+            &allowed,
+        );
 
         assert!(allowed.read().unwrap().is_empty());
     }
@@ -254,7 +273,7 @@ mod tests {
         let response = build_empty_response(&query).unwrap();
 
         let allowed = new_allowed(16);
-        pin_resolved_ips(&response, &allowed);
+        pin_resolved_ips(&response, "example.com", &ProxyConfig::default(), &allowed);
 
         assert!(allowed.read().unwrap().is_empty());
     }
@@ -262,21 +281,51 @@ mod tests {
     #[test]
     fn pin_resolved_ips_evicts_oldest_when_full() {
         let allowed = new_allowed(2);
+        let config = ProxyConfig::default();
         let q = build_a_query("example.com");
 
         let r1 = build_a_response(&q, Ipv4Addr::new(1, 1, 1, 1)).unwrap();
         let r2 = build_a_response(&q, Ipv4Addr::new(2, 2, 2, 2)).unwrap();
         let r3 = build_a_response(&q, Ipv4Addr::new(3, 3, 3, 3)).unwrap();
 
-        pin_resolved_ips(&r1, &allowed);
-        pin_resolved_ips(&r2, &allowed);
-        pin_resolved_ips(&r3, &allowed);
+        pin_resolved_ips(&r1, "example.com", &config, &allowed);
+        pin_resolved_ips(&r2, "example.com", &config, &allowed);
+        pin_resolved_ips(&r3, "example.com", &config, &allowed);
 
         let cache = allowed.read().unwrap();
         assert_eq!(cache.len(), 2);
         assert!(!cache.contains(&Ipv4Addr::new(1, 1, 1, 1)));
         assert!(cache.contains(&Ipv4Addr::new(2, 2, 2, 2)));
         assert!(cache.contains(&Ipv4Addr::new(3, 3, 3, 3)));
+    }
+
+    #[test]
+    fn pin_resolved_ips_refuses_private_answers_for_wildcard_names() {
+        use crate::config::NetworkConfig;
+        let config = ProxyConfig {
+            network: NetworkConfig {
+                allow: vec!["*.example.com".into(), "intranet.example.com".into()],
+            },
+            ..Default::default()
+        };
+        let q = build_a_query("evil.example.com");
+        let metadata = build_a_response(&q, Ipv4Addr::new(169, 254, 169, 254)).unwrap();
+        let loopback = build_a_response(&q, Ipv4Addr::LOCALHOST).unwrap();
+        let public = build_a_response(&q, Ipv4Addr::new(93, 184, 216, 34)).unwrap();
+        let private = build_a_response(&q, Ipv4Addr::new(10, 1, 2, 3)).unwrap();
+
+        let allowed = new_allowed(16);
+        pin_resolved_ips(&metadata, "evil.example.com", &config, &allowed);
+        pin_resolved_ips(&loopback, "evil.example.com", &config, &allowed);
+        pin_resolved_ips(&private, "evil.example.com", &config, &allowed);
+        assert!(allowed.read().unwrap().is_empty());
+
+        pin_resolved_ips(&public, "evil.example.com", &config, &allowed);
+        pin_resolved_ips(&private, "intranet.example.com", &config, &allowed);
+        let cache = allowed.read().unwrap();
+        assert!(cache.contains(&Ipv4Addr::new(93, 184, 216, 34)));
+        assert!(cache.contains(&Ipv4Addr::new(10, 1, 2, 3)));
+        assert_eq!(cache.len(), 2);
     }
 
     fn zt_proxy_config() -> ProxyConfig {

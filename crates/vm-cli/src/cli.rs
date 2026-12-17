@@ -31,7 +31,7 @@ pub(crate) struct VmArgs {
     #[arg(long, env = "HANZO_VM_INITRD")]
     pub initrd: Option<String>,
 
-    /// Allow network access
+    /// Allow network access to the public internet (not the host or its LAN)
     #[arg(long)]
     pub allow_net: bool,
 
@@ -55,7 +55,8 @@ pub(crate) struct VmArgs {
     #[arg(long = "secret", value_name = "NAME=ENV@HOSTS")]
     pub secret: Vec<String>,
 
-    /// Restrict network to specific hosts (repeatable)
+    /// Restrict network to specific hosts or IPv4 addresses (repeatable); only
+    /// an entry naming a private or loopback address opens one
     #[arg(long = "allow-host", value_name = "PATTERN")]
     pub allow_host: Vec<String>,
 
