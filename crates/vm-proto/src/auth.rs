@@ -7,12 +7,34 @@
 //! serves a connection only after the first frame on it carries the token.
 //! The guest answers with `AUTH_RESP`; a guest that never does is one that
 //! does not check, and the host refuses to talk to it.
+//!
+//! Two limits keep the check itself from being the way in. Only the host
+//! (CID 2) is served, so a process inside the guest, which also knows the
+//! token from `/proc/cmdline`, is dropped at accept. And a peer that has not
+//! yet proved anything holds one of a few slots for one fixed time, so a
+//! flood of silent connections cannot exhaust the guest's threads.
 
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::frame::{self, AUTH_REQ, AUTH_RESP};
 
 pub const TOKEN_LEN: usize = 32;
+
+/// The CID the host has on a guest's vsock (`VMADDR_CID_HOST`). Every
+/// connection from the host arrives from it, whoever opened it.
+pub const HOST_CID: u32 = 2;
+
+/// Pre-auth connections allowed at once on one port.
+pub const MAX_PENDING: usize = 64;
+
+/// Whether a connection from `cid` may be served. A peer inside the guest
+/// arrives from the guest's own CID or from the loopback CID, never from 2.
+pub fn peer_is_host(cid: u32) -> bool {
+    cid == HOST_CID
+}
 
 pub type Token = [u8; TOKEN_LEN];
 
@@ -87,6 +109,87 @@ pub fn serve(stream: &mut (impl Read + Write), token: Option<&Token>) -> bool {
     match token {
         Some(token) if same(&offered, token) => frame::write_frame(stream, AUTH_RESP, &[]).is_ok(),
         _ => false,
+    }
+}
+
+/// `serve` with one deadline for the whole exchange. Each read gets only the
+/// time that is left, so a peer that sends a byte at a time is dropped when
+/// `wait` is over, not when it stops. The stream's timeouts are cleared again
+/// before it returns.
+pub fn serve_within(stream: &mut TcpStream, token: Option<&Token>, wait: Duration) -> bool {
+    let mut bounded = Bounded {
+        stream,
+        until: Instant::now() + wait,
+    };
+    let admitted = serve(&mut bounded, token);
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    admitted
+}
+
+struct Bounded<'a> {
+    stream: &'a mut TcpStream,
+    until: Instant,
+}
+
+impl Bounded<'_> {
+    fn left(&self) -> io::Result<Duration> {
+        self.until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    }
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// How many peers on one port have connected and not yet proved the token.
+pub struct Pending {
+    open: AtomicUsize,
+    limit: usize,
+}
+
+/// One place among the pending ones. Dropping it gives the place back.
+pub struct Slot(&'static AtomicUsize);
+
+impl Pending {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            open: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// A place for one more unproven peer, or `None` when they are all taken.
+    pub fn take(&'static self) -> Option<Slot> {
+        self.open
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Slot(&self.open))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -193,6 +296,95 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             drop(host);
         });
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn serve_within_admits_the_right_token() {
+        let (mut host, mut guest) = tcp_pair();
+        let served = std::thread::spawn(move || {
+            serve_within(&mut guest, Some(&TOKEN), Duration::from_secs(5))
+        });
+        authenticate(&mut host, &TOKEN).unwrap();
+        assert!(served.join().unwrap());
+    }
+
+    #[test]
+    fn a_peer_that_trickles_bytes_is_dropped_at_the_deadline() {
+        // One byte every 40 ms would keep a per-read timeout alive for ever.
+        let (mut peer, mut guest) = tcp_pair();
+        let wait = Duration::from_millis(300);
+        let trickle = std::thread::spawn(move || {
+            let frame = [0, 0, 0, TOKEN_LEN as u8 + 1, AUTH_REQ];
+            for byte in frame.iter().chain(&TOKEN) {
+                if peer.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let start = Instant::now();
+        assert!(!serve_within(&mut guest, Some(&TOKEN), wait));
+        assert!(start.elapsed() < wait + Duration::from_millis(500));
+        trickle.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_peer_is_dropped_at_the_deadline() {
+        let (_peer, mut guest) = tcp_pair();
+        let start = Instant::now();
+        assert!(!serve_within(
+            &mut guest,
+            Some(&TOKEN),
+            Duration::from_millis(200)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_the_host_is_served() {
+        assert!(peer_is_host(2));
+        assert!(!peer_is_host(1), "the loopback CID");
+        assert!(!peer_is_host(0), "the hypervisor");
+        assert!(!peer_is_host(3), "a guest's own CID");
+        assert!(!peer_is_host(u32::MAX), "any CID");
+    }
+
+    #[test]
+    fn pending_places_run_out_and_come_back() {
+        static PORT: Pending = Pending::new(2);
+        let a = PORT.take().unwrap();
+        let _b = PORT.take().unwrap();
+        assert!(PORT.take().is_none());
+        drop(a);
+        let _c = PORT.take().expect("a place was given back");
+        assert!(PORT.take().is_none());
+    }
+
+    #[test]
+    fn pending_limit_holds_across_threads() {
+        static PORT: Pending = Pending::new(MAX_PENDING);
+        let taken: Vec<Slot> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..MAX_PENDING)
+                            .filter_map(|_| PORT.take())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(taken.len(), MAX_PENDING);
     }
 
     #[test]

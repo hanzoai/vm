@@ -65,6 +65,14 @@ guest that does not acknowledge the token is refused. The token lives only in
 the `hanzo-vm` process and the guest. It is not part of the measured command
 line, and a snapshot of guest memory carries it.
 
+The guest serves only the host (vsock CID 2). A process inside the guest can
+read the token from `/proc/cmdline`, so a peer from any other CID is closed at
+accept, and the guest kernel is built without the vsock loopback transport.
+Connections that have not yet shown the token are capped at 64 per port and
+get 2 seconds in all; past the cap the guest drops them. Every host user
+arrives as CID 2, so one can still keep the run's own connections waiting. It
+cannot crash the guest or read from it.
+
 `hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only) and
 `guest_auth` (every backend). To check two concurrent guests on a dedicated
 arm64 KVM worker with staged guest assets:
