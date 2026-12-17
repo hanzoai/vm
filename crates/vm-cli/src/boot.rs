@@ -81,6 +81,8 @@ pub(crate) struct PreparedVm {
     pub discard_disk: bool,
     /// Persistent named disk kept on disk after exit (never deleted on stop).
     pub persist: bool,
+    /// Resolve the disk backend once, before touching a persistent disk.
+    pub use_cas: bool,
 }
 
 /// A prepared VM answers for its plan: `prepared.cpus` is the plan's, and
@@ -233,6 +235,12 @@ pub(crate) fn prepare_vm_with_persist(
     discard: bool,
     persist_name: Option<&str>,
 ) -> Result<PreparedVm> {
+    let use_cas = disk_backend(
+        plan.cas_index.is_some(),
+        &std::env::var("HANZO_VM_STORAGE").unwrap_or_default(),
+        persist_name.is_some(),
+        vm_store::archive_required()?,
+    )?;
     let (verbose, disk_size) = (plan.verbose, plan.disk_size);
     let data_dir = vm::default_data_dir();
     // Create per-instance working copy (clean any stale dir from PID reuse)
@@ -309,6 +317,7 @@ pub(crate) fn prepare_vm_with_persist(
         sync_before_stop: persist,
         discard_disk: discard && !persist,
         persist,
+        use_cas,
     })
 }
 
@@ -409,9 +418,7 @@ pub(crate) fn build_sandbox(
 /// checkpoint always uses NBD since the chunk store is the only place its
 /// content exists.
 pub(crate) fn start_nbd(prepared: &PreparedVm) -> Result<Option<vm_store::NbdHandle>> {
-    let storage = std::env::var("HANZO_VM_STORAGE").unwrap_or_default();
-    let want_cas = storage == "cas" || storage == "nbd";
-    if prepared.cas_index.is_none() && !want_cas {
+    if !prepared.use_cas {
         return Ok(None);
     }
     let socket_path = format!("{}/nbd.sock", prepared.instance_dir);
@@ -546,11 +553,13 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
     trace_boot("command done");
 
     if prepared.sync_before_stop {
-        let _ = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
+        let sync = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
+        drop(proxy_handle);
+        finish_checkpoint(sync, sandbox.stop())?;
+    } else {
+        drop(proxy_handle);
+        let _ = sandbox.stop();
     }
-
-    drop(proxy_handle);
-    let _ = sandbox.stop();
     drop(_zt_guard);
     trace_boot("vm stopped");
     Ok(RunResult {
@@ -649,6 +658,33 @@ fn build_network_plan(
     };
 
     Ok((Some(proxy), zt_plan))
+}
+
+// Both operations run before checking either result. A failed sync must
+// still stop the guest, and neither failure permits checkpoint publication.
+fn finish_checkpoint(sync: Result<i32>, stop: Result<()>) -> Result<()> {
+    stop.context("failed to stop VM before saving disk state")?;
+    let status = sync.context("guest sync failed before saving disk state")?;
+    anyhow::ensure!(
+        status == 0,
+        "guest sync exited with {status} before saving disk state"
+    );
+    Ok(())
+}
+
+// A CAS checkpoint uses a throwaway placeholder. Never create that
+// placeholder at a named disk path, which would truncate an existing disk.
+fn disk_backend(indexed: bool, storage: &str, persist: bool, archive: bool) -> Result<bool> {
+    let cas = indexed || matches!(storage, "cas" | "nbd");
+    anyhow::ensure!(
+        !(persist && cas),
+        "--persist requires a direct disk and cannot use a CAS checkpoint"
+    );
+    anyhow::ensure!(
+        !archive || cas,
+        "a required S3 archive needs HANZO_VM_STORAGE=cas on a supported backend"
+    );
+    Ok(cas)
 }
 
 /// Pure string validation — no filesystem access. Separated from `parse_mount_spec`
@@ -769,6 +805,27 @@ fn parse_port_mapping(s: &str) -> Result<PortMapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_requires_sync_and_stop() {
+        assert!(finish_checkpoint(Ok(0), Ok(())).is_ok());
+        assert!(finish_checkpoint(Ok(1), Ok(())).is_err());
+        assert!(finish_checkpoint(Err(anyhow::anyhow!("guest disconnected")), Ok(())).is_err());
+        assert!(finish_checkpoint(Ok(0), Err(anyhow::anyhow!("stop failed"))).is_err());
+    }
+
+    #[test]
+    fn named_disks_and_required_archives_cannot_change_backends() {
+        assert!(!disk_backend(false, "", true, false).unwrap());
+        assert!(disk_backend(true, "direct", true, false).is_err());
+        for mode in ["cas", "nbd"] {
+            assert!(disk_backend(false, mode, true, false).is_err());
+            assert!(disk_backend(false, mode, false, true).unwrap());
+        }
+        assert!(disk_backend(true, "", false, true).unwrap());
+        assert!(disk_backend(false, "direct", false, true).is_err());
+        assert!(disk_backend(false, "", true, true).is_err());
+    }
 
     #[test]
     fn mount_defaults_to_read_only() {

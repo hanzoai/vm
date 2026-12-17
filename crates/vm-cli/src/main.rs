@@ -211,6 +211,7 @@ fn main() -> Result<()> {
 
 /// Run the VM in raw serial console mode (for debugging).
 fn run_console(prepared: &boot::PreparedVm) -> Result<i32> {
+    anyhow::ensure!(!prepared.use_cas, "console mode requires a direct disk");
     eprintln!("hanzo-vm: kernel={}", prepared.kernel_path);
     eprintln!("hanzo-vm: rootfs={} (work copy)", prepared.work_rootfs);
     eprintln!(

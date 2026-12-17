@@ -40,6 +40,25 @@ The first `hanzo-vm run` downloads the
 guest image (kernel, initramfs, root filesystem) from the matching GitHub
 release into `~/.hanzo/vm`; set `HANZO_VM_HOME` to put it elsewhere.
 
+## Local disk checkpoints and S3
+
+On macOS, set `HANZO_VM_STORAGE=cas` to enable chunk storage over NBD.
+Both Linux backends currently reject NBD attachments and require direct
+disk mode. The named disk option `--persist` and console mode also
+require direct disks. Combining either with a CAS checkpoint or the
+CAS backend fails before guest startup. The optional `HANZO_VM_S3_ENDPOINT` and
+`HANZO_VM_S3_BUCKET` configure an archive for changed chunks.
+`HANZO_VM_S3_WRITE_MODE=best-effort` is the default. With
+`HANZO_VM_S3_WRITE_MODE=required`, direct disk mode is refused,
+CAS startup requires an endpoint,
+and a flush or checkpoint fails if an updated chunk lacks an archive
+acknowledgement. Backing reads use the host page cache and write no
+chunks. An aligned full-chunk overwrite skips the read of old data.
+
+Keep the index, parent indexes and backing image locally. Even in
+required mode the archive contains only chunks. It does not publish a
+portable checkpoint or capture RAM or device state.
+
 ## Linux hosts
 
 Both Linux backends need read/write access to `/dev/kvm` (membership in the

@@ -6,10 +6,8 @@ description = "NBD-backed storage layer for Hanzo VM microVMs"
 license = "Apache-2.0"
 repository = "https://github.com/hanzoai/vm"
 
-[dev-dependencies]
-tempfile = "3"
-
 [dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"] }
 anyhow = "1"
 tracing = "0.1"
