@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,6 +182,7 @@ impl VmConfigBuilder {
 
         // No console named on the cmdline means no serial port needed:
         // skipping the device saves its probe during guest boot.
+        let mut shown = None;
         if self.console || self.verbose {
             let serial_attachment = if self.console {
                 FileHandleSerialAttachment::new(
@@ -189,7 +190,12 @@ impl VmConfigBuilder {
                     std::io::stdout().as_raw_fd(),
                 )
             } else {
-                FileHandleSerialAttachment::new_write_only(std::io::stderr().as_raw_fd())
+                // The kernel echoes its command line, which holds the token,
+                // so the console goes to the terminal through a filter.
+                let console = redacted_console().context("opening the verbose console")?;
+                let attachment = FileHandleSerialAttachment::new_write_only(console.as_raw_fd());
+                shown = Some(console);
+                attachment
             };
             let serial = VirtioConsoleSerialPort::new_with_attachment(&serial_attachment);
             config.set_serial_ports(&[serial]);
@@ -257,6 +263,7 @@ impl VmConfigBuilder {
             vm: Arc::new(VirtualMachine::new(&config)),
             token,
             mounts: Mutex::new(mount_requests),
+            _console: shown,
         })
     }
 }
@@ -283,10 +290,75 @@ fn admit(mut stream: TcpStream, token: &Token) -> Result<TcpStream> {
     Ok(stream)
 }
 
+/// A console for the guest that prints to this process's stderr with the run
+/// token hidden. The returned end is what the machine writes to; a thread
+/// copies what arrives, a line at a time, until every writer has closed.
+fn redacted_console() -> Result<std::io::PipeWriter> {
+    const LINE: u64 = 64 * 1024;
+    let (reader, writer) = std::io::pipe()?;
+    std::thread::Builder::new()
+        .name("hanzo-vm-console".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match (&mut reader).take(LINE).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let _ = std::io::stderr().write_all(&auth::redact(&line));
+                    }
+                }
+            }
+        })?;
+    Ok(writer)
+}
+
+/// Write `token` into the kernel command line of the snapshot in `dir`, which
+/// is where a restore reads it from.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn record_token(dir: &std::path::Path, token: &Token) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", path.display()))?;
+    let cmdline = config["payload"]["cmdline"].as_str().unwrap_or("");
+    config["payload"]["cmdline"] = auth::with_token(cmdline, token).into();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.write_all(config.to_string().as_bytes())?;
+    Ok(())
+}
+
+/// How long a guest may keep cutting connections off before they are
+/// answered, before the host stops asking. It does so to the oldest of its
+/// unproven peers whenever a newer one arrives, so a host that is not alone
+/// may need a few tries.
+const DROPPED: Duration = Duration::from_secs(10);
+
+/// Whether `err` is a connection the guest cut off before it answered, and
+/// the guest has not been doing so for longer than [`DROPPED`]. `since` is
+/// when it first did.
+fn keep_trying(err: &anyhow::Error, since: &mut Option<std::time::Instant>) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(auth::dropped)
+        && since.get_or_insert_with(std::time::Instant::now).elapsed() < DROPPED
+}
+
 // --- Sandbox ---
 
 pub struct Sandbox {
     vm: Arc<VirtualMachine>,
+    /// The write end of the verbose console's filter, kept open as long as
+    /// the machine may write to it.
+    _console: Option<std::io::PipeWriter>,
     /// This run's secret. It lives in this process and in the guest, nowhere else.
     token: Token,
     mounts: Mutex<Vec<MountRequest>>,
@@ -318,17 +390,37 @@ impl Sandbox {
             })?;
             let vm = VirtualMachine::from_snapshot(dir)
                 .map_err(|e| anyhow::anyhow!("Failed to restore snapshot: {}", e))?;
-            Ok(Sandbox {
+            let mut sandbox = Sandbox {
                 vm: Arc::new(vm),
                 token,
                 mounts: Mutex::new(Vec::new()),
-            })
+                _console: None,
+            };
+            // The snapshot's token is on disk and in every copy of it; this
+            // run gets its own before anything else is asked of the guest.
+            if let Err(e) = sandbox.rekey() {
+                let _ = sandbox.stop();
+                return Err(e);
+            }
+            Ok(sandbox)
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
             let _ = dir;
             bail!("cold snapshot restore is currently supported on linux x86_64")
         }
+    }
+
+    /// Replace the guest's run token with a fresh one, over a connection that
+    /// presents the old. Afterwards only the fresh one is accepted.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn rekey(&mut self) -> Result<()> {
+        let fresh = new_token()?;
+        let mut stream = self.connect_vsock()?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        auth::rekey(&mut stream, &fresh).context("rotating the run token of a restored guest")?;
+        self.token = fresh;
+        Ok(())
     }
 
     pub fn start(&self) -> Result<()> {
@@ -386,7 +478,10 @@ impl Sandbox {
         {
             self.vm
                 .snapshot(dir)
-                .map_err(|e| anyhow::anyhow!("Failed to snapshot VM: {}", e))
+                .map_err(|e| anyhow::anyhow!("Failed to snapshot VM: {}", e))?;
+            // The guest's memory holds the token it holds now, which is not
+            // the one the VMM was started with if the run was restored.
+            record_token(dir, &self.token)
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -1082,7 +1177,8 @@ impl Sandbox {
     fn connect_vsock(&self) -> Result<TcpStream> {
         let state_rx = self.vm.state_channel();
         let start = std::time::Instant::now();
-        let mut last;
+        let mut last: String;
+        let mut cut_off = None;
         loop {
             // Check if VM died (e.g. guest mount failure -> reboot POWER_OFF)
             if let Ok(state) = state_rx.try_recv() {
@@ -1095,8 +1191,11 @@ impl Sandbox {
                 }
             }
             match self.vm.connect_to_vsock_port(VSOCK_PORT) {
-                Ok(s) => return admit(s, &self.token),
-                Err(e) => last = e,
+                Ok(s) => match admit(s, &self.token) {
+                    Err(e) if keep_trying(&e, &mut cut_off) => last = format!("{e:#}"),
+                    done => return done,
+                },
+                Err(e) => last = e.to_string(),
             }
             let waited = start.elapsed();
             if waited >= Self::REACHABLE {
@@ -1152,10 +1251,18 @@ fn handle_forward_connection(
 /// the forward handshake, returning the connected stream. The stream is a raw
 /// bidirectional pipe to `127.0.0.1:guest_port` inside the guest.
 fn open_forward_stream(vm: &VirtualMachine, token: &Token, guest_port: u16) -> Result<TcpStream> {
-    let vsock_stream = vm
-        .connect_to_vsock_port(VSOCK_PORT_FORWARD)
-        .map_err(|e| anyhow::anyhow!("vsock connect for port forward: {}", e))?;
-    let mut vsock_stream = admit(vsock_stream, token)?;
+    let mut cut_off = None;
+    let mut vsock_stream = loop {
+        let vsock_stream = vm
+            .connect_to_vsock_port(VSOCK_PORT_FORWARD)
+            .map_err(|e| anyhow::anyhow!("vsock connect for port forward: {}", e))?;
+        match admit(vsock_stream, token) {
+            Err(e) if keep_trying(&e, &mut cut_off) => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            done => break done?,
+        }
+    };
 
     // Send forward request
     let req = ForwardRequest { port: guest_port };

@@ -16,14 +16,28 @@ mod guest {
     };
     use vm_proto::{VSOCK_PORT, VSOCK_PORT_FORWARD};
 
-    /// The run token the host put on the kernel command line. Without one the
+    /// The run token the host put on the kernel command line, or last handed
+    /// the guest over a connection that had presented it. Without one the
     /// guest serves nobody.
-    static TOKEN: std::sync::OnceLock<auth::Token> = std::sync::OnceLock::new();
+    static TOKEN: std::sync::RwLock<Option<auth::Token>> = std::sync::RwLock::new(None);
+
+    fn token() -> Option<auth::Token> {
+        *TOKEN
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_token(token: auth::Token) {
+        *TOKEN
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+    }
 
     /// How long a peer gets, in all, to present the token before it is
     /// dropped. A stranger cannot hold a thread longer by connecting and
-    /// saying nothing, or by saying it slowly.
-    const AUTH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    /// saying nothing, or by saying it slowly. The host answers at once, and
+    /// retries a connection that was dropped.
+    const AUTH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
     /// Peers that have connected and not yet proved the token, per port.
     static PENDING_CONTROL: auth::Pending = auth::Pending::new(auth::MAX_PENDING);
@@ -32,8 +46,8 @@ mod guest {
     /// True once the peer has proved it holds the run token. Every connection
     /// on both vsock ports goes through here before anything else is read.
     /// The pre-auth place it holds is given back either way.
-    fn admitted(stream: &mut std::net::TcpStream, _place: auth::Slot) -> bool {
-        auth::serve_within(stream, TOKEN.get(), AUTH_WAIT)
+    fn admitted(stream: &mut std::net::TcpStream, place: auth::Slot) -> bool {
+        auth::serve_within(stream, token().as_ref(), AUTH_WAIT, || place.claim())
     }
 
     /// The address of a vsock peer, as `accept` returns it.
@@ -90,15 +104,16 @@ mod guest {
         peer.is_host(len).then_some(stream)
     }
 
-    /// Give an accepted peer its own thread, if a pre-auth place and a thread
-    /// are to be had. Otherwise the peer is dropped, which closes it; a thread
-    /// that cannot be started must never take PID 1 down with it.
+    /// Give an accepted peer its own thread and a pre-auth place; when the
+    /// places are taken the oldest peer that has not proved itself is cut
+    /// loose. A peer that cannot be had a thread is dropped, which closes it;
+    /// a thread that cannot be started must never take PID 1 down with it.
     fn dispatch(
         stream: std::net::TcpStream,
         pending: &'static auth::Pending,
         handle: fn(std::net::TcpStream, auth::Slot),
     ) {
-        let Some(place) = pending.take() else {
+        let Some(place) = pending.take(&stream) else {
             return;
         };
         let _ = std::thread::Builder::new().spawn(move || handle(stream, place));
@@ -523,6 +538,15 @@ mod guest {
 
         while let Ok(Some((msg_type, payload))) = frame::read_frame(&mut reader) {
             match msg_type {
+                frame::REKEY_REQ => match auth::rekeyed(&payload) {
+                    Some(fresh) => {
+                        set_token(fresh);
+                        let _ = frame::write_frame(&mut writer, frame::REKEY_RESP, &[]);
+                    }
+                    None => {
+                        let _ = frame::write_frame(&mut writer, frame::ERROR, b"invalid run token");
+                    }
+                },
                 frame::MOUNT_REQ => {
                     let mount_req: MountRequest = match serde_json::from_slice(&payload) {
                         Ok(r) => r,
@@ -1811,7 +1835,7 @@ mod guest {
             .and_then(|cmdline| auth::from_cmdline(&cmdline))
         {
             Some(token) => {
-                let _ = TOKEN.set(token);
+                set_token(token);
                 stage(auth::GUEST_AUTH);
             }
             None => stage("no run token on the kernel command line: refusing every connection"),
@@ -1878,6 +1902,14 @@ mod guest {
         use super::*;
 
         const FULL: libc::socklen_t = std::mem::size_of::<SockaddrVm>() as libc::socklen_t;
+
+        #[test]
+        fn a_new_token_replaces_the_old_for_every_later_connection() {
+            set_token([1; auth::TOKEN_LEN]);
+            assert_eq!(token(), Some([1; auth::TOKEN_LEN]));
+            set_token([2; auth::TOKEN_LEN]);
+            assert_eq!(token(), Some([2; auth::TOKEN_LEN]));
+        }
 
         #[test]
         fn the_host_is_served() {

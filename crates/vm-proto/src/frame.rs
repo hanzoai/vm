@@ -65,6 +65,12 @@ pub const ATTEST_RESP: u8 = 0x61;
 // See `auth`.
 pub const AUTH_REQ: u8 = 0x70;
 pub const AUTH_RESP: u8 = 0x71;
+// Rotation. After a guest is brought back from a snapshot the host replaces
+// the token the snapshot held with a fresh one: REKEY_REQ carries the new
+// token (32 raw bytes), accepted only on the control port after
+// authentication, and the guest answers with an empty REKEY_RESP.
+pub const REKEY_REQ: u8 = 0x72;
+pub const REKEY_RESP: u8 = 0x73;
 
 const MAX_FRAME: u32 = 1 << 20; // 1 MB
 

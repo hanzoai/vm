@@ -118,17 +118,31 @@ line, and a snapshot of guest memory carries it.
 
 The guest serves only the host (vsock CID 2). A process inside the guest can
 read the token from `/proc/cmdline`, so a peer from any other CID is closed at
-accept, and the guest kernel is built without the vsock loopback transport.
+accept, and the guest kernel is built without the vsock loopback transport:
+`scripts/build-kernel.sh` fails on a config that enables it, and
+`scripts/prepare-rootfs.sh` refuses to stamp an image around a kernel that has
+it, a kept one included.
 Connections that have not yet shown the token are capped at 64 per port and
-get 2 seconds in all; past the cap the guest drops them. Every host user
-arrives as CID 2, so one can still keep the run's own connections waiting. It
-cannot crash the guest or read from it.
+get 250 ms in all; past the cap the guest cuts loose the oldest of them for the
+newest, so the newest is never the one refused, and the host retries a
+connection the guest dropped for up to 10 seconds. Every host user arrives as
+CID 2, so one that connects faster than the host can answer still slows the
+run's own connections down, but cannot shut them out, crash the guest or read
+from it. Telling host users apart needs a per-guest socket in a private
+directory, as x86_64 has.
 
 The token travels on the kernel command line, which the kernel echoes to the
 console unless the guest boots `quiet`. Guests boot `quiet` at a fixed
-`loglevel=4`; only `--verbose` prints the command line, on your own terminal.
-On x86_64 a snapshot's `config.json` holds the same command line, so a snapshot
-directory is created 0700 and its files 0600.
+`loglevel=4`; only `--verbose` prints the command line, on your own terminal,
+and it hides the token. On x86_64 the VMM is started with only its API socket
+and receives the machine, token included, over that socket in the run
+directory, so the token is on no process's argument list. A snapshot's
+`config.json` holds the same command line, so a snapshot directory is created
+0700 and its files 0600. A restored guest is given a fresh token over the first
+connection (the snapshot's own is valid for that one connection only), and a
+snapshot taken from it records the fresh one. A portable checkpoint is restored
+only if its `config.json` names the placeholder disk and vsock paths that
+`checkpoint push` writes; any other path is refused.
 
 A guest from before authentication answers every host user until it is
 stopped, and the host only notices after it has booted. So the host boots a
@@ -139,7 +153,7 @@ Anything older is refused before it boots; create it again. An image you built
 yourself needs the stamp written by `scripts/prepare-rootfs.sh`. A checkpoint
 pulled from the portable store carries no stamp, because the store does not
 record which guest the disk holds: it is refused too, until you write
-`hanzo-vm-guest-auth/1` to `checkpoints/NAME.ext4.guest-auth` having checked
+`hanzo-vm-guest-auth/2` to `checkpoints/NAME.ext4.guest-auth` having checked
 that the image it was made from is this generation. A memory snapshot restored
 with `--restore` is refused when its `config.json` carries no run token.
 

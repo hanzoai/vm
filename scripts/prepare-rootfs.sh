@@ -132,7 +132,7 @@ DPKG
     # The host boots only an image stamped as holding a guest that checks the
     # run token. The stamp is the generation the guest binary carries
     # (vm_proto::auth::GUEST_AUTH); a binary without it gets no image.
-    GUEST_AUTH="hanzo-vm-guest-auth/1"
+    GUEST_AUTH="hanzo-vm-guest-auth/2"
     if ! grep -aqF "$GUEST_AUTH" "$GUEST_BINARY"; then
         echo "ERROR: ${GUEST_BINARY} does not carry ${GUEST_AUTH}; rebuild vm-guest from this tree"
         exit 1
