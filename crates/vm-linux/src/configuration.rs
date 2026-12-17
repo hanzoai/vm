@@ -21,6 +21,7 @@ pub(crate) struct ConfigData {
     pub serial_write_fd: Option<RawFd>,
     pub disk_path: Option<String>,
     pub disk_read_only: bool,
+    pub disk_ephemeral: bool,
     pub network_fd: Option<RawFd>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
@@ -48,6 +49,7 @@ impl VirtualMachineConfiguration {
                 serial_write_fd: None,
                 disk_path: None,
                 disk_read_only: false,
+                disk_ephemeral: false,
                 network_fd: None,
                 network_mac: None,
                 has_socket: false,
@@ -86,6 +88,7 @@ impl VirtualMachineConfiguration {
             let mut inner = self.inner.borrow_mut();
             inner.disk_path = device.get_disk_path().map(|s| s.to_string());
             inner.disk_read_only = device.get_read_only();
+            inner.disk_ephemeral = device.get_ephemeral();
         }
     }
 

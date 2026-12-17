@@ -48,6 +48,7 @@ impl VirtualMachine {
             serial_read_fd: inner.serial_read_fd,
             disk_path: inner.disk_path.clone(),
             disk_read_only: inner.disk_read_only,
+            disk_ephemeral: inner.disk_ephemeral,
             network_fd: inner.network_fd,
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,
@@ -226,13 +227,16 @@ impl VirtualMachine {
                 return Err(VzError::new(format!("vsock connect failed: {}", errno)));
             }
 
-            // Wait for connect to complete with 2s timeout
+            // Wait for connect to complete with a 100ms timeout per probe.
+            // Local KVM vhost-vsock SYN/ACK completes in <1ms; a 2000ms wait
+            // turns a single dropped probe during guest kernel init into a 2-4.6s
+            // boot outlier.
             let mut pfd = libc::pollfd {
                 fd: sock,
                 events: libc::POLLOUT,
                 revents: 0,
             };
-            let poll_ret = unsafe { libc::poll(&mut pfd, 1, 2000) };
+            let poll_ret = unsafe { libc::poll(&mut pfd, 1, 100) };
             if poll_ret <= 0 {
                 unsafe { libc::close(sock) };
                 return Err(VzError::new("vsock connect timed out"));

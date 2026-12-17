@@ -63,7 +63,7 @@ impl SealingKey {
         anyhow::ensure!(!trimmed.is_empty(), "sealing key must not be empty");
         if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut out = [0u8; 32];
-            for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+            for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 let s = std::str::from_utf8(chunk)?;
                 out[i] = u8::from_str_radix(s, 16)?;
             }

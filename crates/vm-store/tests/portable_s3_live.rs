@@ -207,7 +207,7 @@ fn live_portable_s3_full_suspend_fenced_racing_restore_and_lineage() {
                 concurrency: 8,
             };
             b.wait();
-            restore_portable(&rreq, &local, &s3_c, &q_c, &key_c).map(|r| {
+            restore_portable(&rreq, &local, &s3_c, &q_c, &key_c).inspect(|r| {
                 // Verify restored disk + memory + rebound config inside winning thread while tempdir lives!
                 let restored_disk = fs::read(&r.restored_disk_path).unwrap();
                 assert_eq!(restored_disk, disk_bytes_copy(&r.manifest.disk.disk_size));
@@ -229,7 +229,6 @@ fn live_portable_s3_full_suspend_fenced_racing_restore_and_lineage() {
                 assert!(dpath.ends_with("restored-disk.ext4"));
                 let vpath = rebound_cfg["vsock"]["socket"].as_str().unwrap();
                 assert!(!vpath.contains("host-a-only"));
-                r
             })
         }));
     }

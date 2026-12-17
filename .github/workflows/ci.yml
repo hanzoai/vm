@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTC_WRAPPER: ''
+  CARGO_BUILD_RUSTC_WRAPPER: ''
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 (vm-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-vm-darwin-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vm-darwin-
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  linux-arm64:
+    name: Linux arm64 (vm-linux)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-vm-linux-arm64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vm-linux-arm64-
+      - run: cargo clippy -p vm-linux -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm --all-targets -- -D warnings
+      - run: cargo test -p vm-linux -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm
+
+  linux-amd64:
+    name: Linux amd64 (vm-ch + windows vm-measure)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-vm-linux-amd64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-vm-linux-amd64-
+      - run: cargo clippy -p vm-ch -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm --all-targets -- -D warnings
+      - run: cargo test -p vm-ch -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm
+      - run: cargo check -p vm-measure --target x86_64-pc-windows-gnu
+      - run: python3 -m unittest scripts/test_benchmark_boot.py

@@ -110,8 +110,9 @@ fn main() -> Result<()> {
                 boot::run_command(&prepared, &command).map(|r| r.exit_code)
             };
 
-            // Never delete a persistent named disk; only clean ephemeral work copies.
-            if !prepared.persist {
+            // Never delete a persistent named disk or the shared source image;
+            // only clean ephemeral per-run working copies.
+            if !prepared.persist && prepared.work_rootfs != prepared.plan.source_rootfs {
                 let _ = std::fs::remove_file(&prepared.work_rootfs);
             }
             let _ = std::fs::remove_dir_all(&prepared.instance_dir);

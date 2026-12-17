@@ -301,12 +301,26 @@ impl Sandbox {
     pub fn from_snapshot(dir: &std::path::Path) -> Result<Sandbox> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
+            let cfg_bytes = std::fs::read(dir.join("config.json"))
+                .with_context(|| format!("reading snapshot config.json in {}", dir.display()))?;
+            let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes)
+                .with_context(|| format!("parsing snapshot config.json in {}", dir.display()))?;
+            let cmdline = cfg_json
+                .get("payload")
+                .and_then(|p| p.get("cmdline"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            let token = auth::from_cmdline(cmdline).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "snapshot config.json in {} is missing guest run token (hanzo.token)",
+                    dir.display()
+                )
+            })?;
             let vm = VirtualMachine::from_snapshot(dir)
                 .map_err(|e| anyhow::anyhow!("Failed to restore snapshot: {}", e))?;
-            vm.resume()
-                .map_err(|e| anyhow::anyhow!("Failed to resume restored VM: {}", e))?;
             Ok(Sandbox {
                 vm: Arc::new(vm),
+                token,
                 mounts: Mutex::new(Vec::new()),
             })
         }

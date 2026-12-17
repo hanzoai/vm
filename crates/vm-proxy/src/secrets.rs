@@ -189,15 +189,27 @@ async fn run_provider(
         cmd.current_dir(cwd);
     }
 
-    let output = tokio::time::timeout(PROVIDER_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "'{program}' timed out after {}s",
-                PROVIDER_TIMEOUT.as_secs()
-            )
-        })?
-        .with_context(|| format!("running '{program}'"))?;
+    let output = {
+        let mut attempts = 0u8;
+        loop {
+            match tokio::time::timeout(PROVIDER_TIMEOUT, cmd.output()).await {
+                Ok(Ok(out)) => break out,
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * attempts as u64)).await;
+                }
+                Ok(Err(e)) => return Err(e).with_context(|| format!("running '{program}'")),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "'{program}' timed out after {}s",
+                        PROVIDER_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+        }
+    };
 
     if !output.status.success() {
         bail!(

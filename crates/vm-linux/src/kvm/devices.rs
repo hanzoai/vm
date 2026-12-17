@@ -581,31 +581,130 @@ pub fn write_used(
 // ===========================================================================
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const COW_PAGE_SIZE: usize = 4096;
 
 pub struct BlockBackend {
     disk: File,
+    disk_len: u64,
     capacity: u64,
     read_only: bool,
+    /// In-memory 4 KiB Copy-on-Write overlay for ephemeral runs. Keeps the
+    /// backing image strictly read-only and shared in the host page cache,
+    /// eliminating the per-boot 150 MiB `/dev/shm` copy and teardown unlink.
+    cow_pages: Option<std::collections::HashMap<u64, Box<[u8; COW_PAGE_SIZE]>>>,
     buf: Vec<u8>,
 }
 
 impl BlockBackend {
-    pub fn new(path: &str, read_only: bool) -> std::io::Result<Self> {
-        let disk = OpenOptions::new().read(true).write(!read_only).open(path)?;
-        let capacity = disk.metadata()?.len() / 512;
+    pub fn new_with_mode(
+        path: &str,
+        read_only: bool,
+        ephemeral_cow: bool,
+    ) -> std::io::Result<Self> {
+        let open_rw = !read_only && !ephemeral_cow;
+        let disk = OpenOptions::new().read(true).write(open_rw).open(path)?;
+        let disk_len = disk.metadata()?.len();
+        let capacity = disk_len / 512;
         Ok(BlockBackend {
             disk,
+            disk_len,
             capacity,
             read_only,
+            cow_pages: if ephemeral_cow && !read_only {
+                Some(std::collections::HashMap::new())
+            } else {
+                None
+            },
             buf: vec![0u8; 65536],
         })
+    }
+
+    fn read_backing_exact(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if offset >= self.disk_len {
+            dst.fill(0);
+            return Ok(());
+        }
+        let avail = ((self.disk_len - offset) as usize).min(dst.len());
+        let mut done = 0;
+        while done < avail {
+            let n = self
+                .disk
+                .read_at(&mut dst[done..avail], offset + done as u64)?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        if done < dst.len() {
+            dst[done..].fill(0);
+        }
+        Ok(())
+    }
+
+    fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let Some(ref cow) = self.cow_pages else {
+            return self.read_backing_exact(offset, dst);
+        };
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let cur = offset + pos as u64;
+            let page_idx = cur / COW_PAGE_SIZE as u64;
+            let page_off = (cur % COW_PAGE_SIZE as u64) as usize;
+            let chunk = (COW_PAGE_SIZE - page_off).min(dst.len() - pos);
+            if let Some(page) = cow.get(&page_idx) {
+                dst[pos..pos + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
+            } else {
+                self.read_backing_exact(cur, &mut dst[pos..pos + chunk])?;
+            }
+            pos += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, offset: u64, src: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if self.cow_pages.is_none() {
+            let mut done = 0;
+            while done < src.len() {
+                let n = self.disk.write_at(&src[done..], offset + done as u64)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "short disk write",
+                    ));
+                }
+                done += n;
+            }
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while pos < src.len() {
+            let cur = offset + pos as u64;
+            let page_idx = cur / COW_PAGE_SIZE as u64;
+            let page_off = (cur % COW_PAGE_SIZE as u64) as usize;
+            let chunk = (COW_PAGE_SIZE - page_off).min(src.len() - pos);
+            let exists = self.cow_pages.as_ref().unwrap().contains_key(&page_idx);
+            if !exists {
+                let mut page = Box::new([0u8; COW_PAGE_SIZE]);
+                if page_off != 0 || chunk != COW_PAGE_SIZE {
+                    self.read_backing_exact(page_idx * COW_PAGE_SIZE as u64, &mut page[..])?;
+                }
+                page[page_off..page_off + chunk].copy_from_slice(&src[pos..pos + chunk]);
+                self.cow_pages.as_mut().unwrap().insert(page_idx, page);
+            } else {
+                let page = self.cow_pages.as_mut().unwrap().get_mut(&page_idx).unwrap();
+                page[page_off..page_off + chunk].copy_from_slice(&src[pos..pos + chunk]);
+            }
+            pos += chunk;
+        }
+        Ok(())
     }
 }
 
@@ -692,16 +791,15 @@ impl VirtioBackend for BlockBackend {
                     status_addr = Some(desc.addr);
                 } else if status == VIRTIO_BLK_S_OK {
                     let len = desc.len as usize;
-                    if self.buf.len() < len {
-                        self.buf.resize(len, 0);
+                    let mut scratch = std::mem::take(&mut self.buf);
+                    if scratch.len() < len {
+                        scratch.resize(len, 0);
                     }
-                    let buf = &mut self.buf[..len];
+                    let buf = &mut scratch[..len];
 
                     match req_type {
                         VIRTIO_BLK_T_IN => {
-                            if self.disk.seek(SeekFrom::Start(disk_offset)).is_err()
-                                || self.disk.read_exact(buf).is_err()
-                            {
+                            if self.read_bytes(disk_offset, buf).is_err() {
                                 status = VIRTIO_BLK_S_IOERR;
                             } else {
                                 let _ = mem.write_slice(buf, GuestAddress(desc.addr));
@@ -709,8 +807,7 @@ impl VirtioBackend for BlockBackend {
                         }
                         VIRTIO_BLK_T_OUT if !self.read_only => {
                             if mem.read_slice(buf, GuestAddress(desc.addr)).is_err()
-                                || self.disk.seek(SeekFrom::Start(disk_offset)).is_err()
-                                || self.disk.write_all(buf).is_err()
+                                || self.write_bytes(disk_offset, buf).is_err()
                             {
                                 status = VIRTIO_BLK_S_IOERR;
                             }
@@ -719,6 +816,7 @@ impl VirtioBackend for BlockBackend {
                             status = VIRTIO_BLK_S_IOERR;
                         }
                     }
+                    self.buf = scratch;
                     disk_offset += len as u64;
                     total_data_len += desc.len;
                 }

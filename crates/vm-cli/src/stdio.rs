@@ -763,7 +763,8 @@ fn serve_stdio_loop(
                         &out,
                         req.id,
                         SERVER_ERROR,
-                        "disk checkpoint requires a booted rootfs (use snapshot for restored VMs)".into(),
+                        "disk checkpoint requires a booted rootfs (use snapshot for restored VMs)"
+                            .into(),
                     )?,
                 }
                 return Ok(stop(&sandbox, event_tx));
