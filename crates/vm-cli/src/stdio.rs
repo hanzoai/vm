@@ -1125,6 +1125,8 @@ fn handle_checkpoint(
         );
     }
 
+    // A checkpoint of the same name is replaced: a clone never writes over a file.
+    let _ = std::fs::remove_file(&checkpoint_path);
     if let Err(e) = boot::clone_file(&prepared.work_rootfs, &checkpoint_path) {
         return send_error_shared(
             out,

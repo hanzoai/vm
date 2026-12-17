@@ -468,17 +468,29 @@ fn clone_rootfs(source: &str, work_rootfs: &mut String, discard: bool, bytes: u6
     clone_file(source, work_rootfs)
 }
 
-/// A per-pid path on /dev/shm, only when the tmpfs has room for the full
+/// Where this user's throwaway disks live on tmpfs. /dev/shm is shared by
+/// every user, so the directory is per user and `vm::private_dir` refuses one
+/// that someone else made.
+#[cfg(target_os = "linux")]
+pub(crate) fn tmpfs_dir() -> String {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    format!("/dev/shm/hanzo-vm-{}", unsafe { libc::geteuid() })
+}
+
+/// A per-pid path in [`tmpfs_dir`], only when the tmpfs has room for the full
 /// disk. `prune` sweeps leftovers of crashed runs.
 #[cfg(target_os = "linux")]
 fn tmpfs_work_path(bytes: u64) -> Option<String> {
-    let dir = "/dev/shm/hanzo-vm";
-    std::fs::create_dir_all(dir).ok()?;
-    let stat = nix_statvfs(dir)?;
-    if stat < bytes {
+    let dir = tmpfs_dir();
+    vm::private_dir(std::path::Path::new(&dir)).ok()?;
+    if nix_statvfs(&dir)? < bytes {
         return None;
     }
-    Some(format!("{}/{}.ext4", dir, std::process::id()))
+    let path = format!("{}/{}.ext4", dir, std::process::id());
+    // The leftover of a crashed run with this pid. The directory is ours
+    // alone, so this unlink can only remove our own file.
+    let _ = std::fs::remove_file(&path);
+    Some(path)
 }
 
 /// Available bytes on the filesystem holding `path`.

@@ -181,7 +181,7 @@ fn main() -> Result<()> {
 
             // Throwaway work disks of crashed runs may live on tmpfs.
             #[cfg(target_os = "linux")]
-            if let Ok(entries) = std::fs::read_dir("/dev/shm/hanzo-vm") {
+            if let Ok(entries) = std::fs::read_dir(boot::tmpfs_dir()) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let Some(pid) = name

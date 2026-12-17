@@ -6,27 +6,44 @@
 //! 2. Sparse copy — walk `lseek(SEEK_DATA)`/`lseek(SEEK_HOLE)` extents,
 //!    `copy_file_range` only the data, `ftruncate` to full size so holes
 //!    stay holes.
-//! 3. `fs::copy` — filesystems without SEEK_HOLE.
+//! 3. Plain copy — filesystems without SEEK_HOLE.
 #![allow(unsafe_code)]
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 
 use anyhow::{Context, Result};
 
-/// Clone `src` to `dst`, preserving sparseness where the filesystem allows.
+/// Create `dst` for a clone: it must not exist, is never reached through a
+/// link, and is readable by this user alone. A disk that the guest boots is
+/// the guest's whole world, so nobody else gets to put a file where it will be.
+fn create_new(dst: &str) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)
+}
+
+/// Clone `src` to the new file `dst`, preserving sparseness where the
+/// filesystem allows. An existing `dst` is an error, never overwritten.
 pub fn clone_file(src: &str, dst: &str) -> Result<()> {
-    let sf = File::open(src).with_context(|| format!("failed to open {}", src))?;
-    let df = File::create(dst).with_context(|| format!("failed to create {}", dst))?;
+    let mut sf = File::open(src).with_context(|| format!("failed to open {}", src))?;
+    let mut df = create_new(dst).with_context(|| format!("failed to create {}", dst))?;
     if reflink(&sf, &df).is_ok() {
         return Ok(());
     }
     if sparse_copy(&sf, &df).is_ok() {
         return Ok(());
     }
-    drop(df); // fs::copy reopens and truncates any partial sparse copy
-    std::fs::copy(src, dst).with_context(|| format!("failed to copy {} -> {}", src, dst))?;
+    // Start over on the same open file: reopening the path would follow
+    // whatever it names by then.
+    df.set_len(0)?;
+    sf.seek(SeekFrom::Start(0))?;
+    io::copy(&mut sf, &mut df).with_context(|| format!("failed to copy {} -> {}", src, dst))?;
     Ok(())
 }
 
@@ -35,7 +52,7 @@ pub fn clone_file(src: &str, dst: &str) -> Result<()> {
 /// caller decides where the working copy should live in that case.
 pub fn reflink_file(src: &str, dst: &str) -> io::Result<()> {
     let sf = File::open(src)?;
-    let df = File::create(dst)?;
+    let df = create_new(dst)?;
     let r = reflink(&sf, &df);
     if r.is_err() {
         drop(df);
@@ -171,6 +188,34 @@ mod tests {
             allocated,
             meta.len()
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_clone_never_replaces_or_follows_what_is_already_there() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("vm-clone-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.img");
+        std::fs::write(&src, b"disk").unwrap();
+        let (src, dst) = (src.to_str().unwrap(), dir.join("dst.img"));
+
+        clone_file(src, dst.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"disk");
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(clone_file(src, dst.to_str().unwrap()).is_err());
+
+        // A link planted at the destination is not written through.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("link.img");
+        symlink(&victim, &link).unwrap();
+        assert!(clone_file(src, link.to_str().unwrap()).is_err());
+        assert!(reflink_file(src, link.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
