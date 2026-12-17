@@ -32,12 +32,39 @@ impl LinuxBootLoader {
     }
 
     pub fn set_command_line(&self, command_line: &str) {
-        // On KVM we use PL011 UART (ttyAMA0) instead of virtio console (hvc0).
-        // Add earlycon for immediate output from the first instruction.
-        let adjusted = command_line
-            .replace("console=hvc0", "console=ttyAMA0")
-            .replace(" quiet", "");
-        let with_earlycon = format!("{} earlycon=pl011,mmio,0x09000000", adjusted);
-        *self.command_line.borrow_mut() = Some(with_earlycon);
+        *self.command_line.borrow_mut() = Some(guest_command_line(command_line));
+    }
+}
+
+/// On KVM we use PL011 UART (ttyAMA0) instead of virtio console (hvc0), with
+/// earlycon for immediate output from the first instruction. `quiet` stays:
+/// without it the kernel echoes the whole command line, run token included, to
+/// the console. `loglevel=4` pins the level so nothing later raises it.
+fn guest_command_line(command_line: &str) -> String {
+    let line = command_line.replace("console=hvc0", "console=ttyAMA0");
+    let quiet = line.split_whitespace().any(|word| word == "quiet");
+    let loglevel = if quiet { " loglevel=4" } else { "" };
+    format!("{line}{loglevel} earlycon=pl011,mmio,0x09000000")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quiet_guest_stays_quiet_at_a_fixed_level() {
+        let line = guest_command_line("console=hvc0 root=/dev/vda quiet hanzo.token=ab");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert!(words.contains(&"quiet"));
+        assert!(words.contains(&"loglevel=4"));
+        assert!(words.contains(&"console=ttyAMA0"));
+        assert!(words.contains(&"earlycon=pl011,mmio,0x09000000"));
+    }
+
+    #[test]
+    fn a_verbose_guest_keeps_the_default_level() {
+        let line = guest_command_line("console=hvc0 root=/dev/vda");
+        assert!(!line.contains("quiet"));
+        assert!(!line.contains("loglevel"));
     }
 }
