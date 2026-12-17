@@ -1,19 +1,13 @@
-//! Chunks that outlive the host they were made on.
-//!
-//! A checkpoint is already content-addressed and chunked, so archiving one is
-//! not a new format — it is the same chunks, somewhere durable. This is the
-//! `ChunkStore` the trait in `cas` was written for, and a tier that puts a local
-//! cache in front of it so a reload pays the network once per chunk and never
-//! again.
+//! Optional content-addressed archive for changed disk chunks.
+//! The backing file, index and parent chain remain host-local.
 
-use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::cas::ChunkStore;
+use crate::cas::{read_verified, validate_hash, ChunkStore, CHUNK_SIZE};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -43,9 +37,12 @@ impl S3Config {
         Some(S3Config {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             bucket: env_any(&["HANZO_VM_S3_BUCKET", "S3_BUCKET"]).unwrap_or_else(|| "vm".into()),
-            region: env_any(&["HANZO_VM_S3_REGION", "AWS_REGION"]).unwrap_or_else(|| "us-east-1".into()),
-            access_key: env_any(&["HANZO_VM_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"]).unwrap_or_default(),
-            secret_key: env_any(&["HANZO_VM_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"]).unwrap_or_default(),
+            region: env_any(&["HANZO_VM_S3_REGION", "AWS_REGION"])
+                .unwrap_or_else(|| "us-east-1".into()),
+            access_key: env_any(&["HANZO_VM_S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID"])
+                .unwrap_or_default(),
+            secret_key: env_any(&["HANZO_VM_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"])
+                .unwrap_or_default(),
             prefix: env_any(&["HANZO_VM_S3_PREFIX"]).unwrap_or_else(|| "chunks".into()),
         })
     }
@@ -73,7 +70,10 @@ impl S3ChunkStore {
     }
 
     fn url(&self, hash: &str) -> String {
-        format!("{}/{}/{}/{}", self.cfg.endpoint, self.cfg.bucket, self.cfg.prefix, hash)
+        format!(
+            "{}/{}/{}/{}",
+            self.cfg.endpoint, self.cfg.bucket, self.cfg.prefix, hash
+        )
     }
 
     fn key(&self, hash: &str) -> String {
@@ -104,7 +104,10 @@ impl S3ChunkStore {
             hex(&Sha256::digest(canonical.as_bytes()))
         );
 
-        let mut k = hmac(format!("AWS4{}", self.cfg.secret_key).as_bytes(), date.as_bytes())?;
+        let mut k = hmac(
+            format!("AWS4{}", self.cfg.secret_key).as_bytes(),
+            date.as_bytes(),
+        )?;
         k = hmac(&k, self.cfg.region.as_bytes())?;
         k = hmac(&k, b"s3")?;
         k = hmac(&k, b"aws4_request")?;
@@ -127,6 +130,7 @@ impl S3ChunkStore {
 
 impl ChunkStore for S3ChunkStore {
     fn put(&self, data: &[u8]) -> Result<String> {
+        anyhow::ensure!((1..=CHUNK_SIZE).contains(&data.len()), "invalid chunk size");
         let hash = blake3::hash(data).to_hex().to_string();
         let payload = hex(&Sha256::digest(data));
         let mut req = ureq::put(&self.url(&hash));
@@ -134,29 +138,30 @@ impl ChunkStore for S3ChunkStore {
             req = req.header(&k, &v);
         }
         match req.send(data) {
-            Ok(_) => Ok(hash),
+            Ok(resp) if resp.status().as_u16() == 200 => Ok(hash),
+            Ok(resp) => bail!("unexpected S3 PUT status {}", resp.status()),
             Err(e) => bail!("s3 put {hash}: {e}"),
         }
     }
 
     fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-        const EMPTY_SHA: &str =
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        validate_hash(hash)?;
         let mut req = ureq::get(&self.url(hash));
         for (k, v) in self.sign("GET", &self.key(hash), EMPTY_SHA)? {
             req = req.header(&k, &v);
         }
         match req.call() {
             Ok(resp) => {
-                let mut buf = Vec::new();
-                resp.into_body()
-                    .into_reader()
-                    .read_to_end(&mut buf)
-                    .context("s3 get: read body")?;
-                Ok(Some(buf))
+                anyhow::ensure!(
+                    resp.status().as_u16() == 200,
+                    "unexpected S3 GET status {}",
+                    resp.status()
+                );
+                read_verified(resp.into_body().into_reader(), hash)
+                    .context("s3 get: verify chunk")
+                    .map(Some)
             }
-            // A chunk that is not there is not a failure: the caller falls back
-            // to whatever else it has, which is the whole point of a tier.
             Err(ureq::Error::StatusCode(404)) => Ok(None),
             Err(e) => bail!("s3 get {hash}: {e}"),
         }
@@ -165,32 +170,56 @@ impl ChunkStore for S3ChunkStore {
 
 /// Local first, remote behind it.
 ///
-/// A reload reads from the archive ONCE per chunk and keeps it, so the second
-/// resume of the same checkpoint costs nothing over a purely local one. Writes
-/// go to both, because a chunk that exists only locally is not archived and a
-/// chunk that exists only remotely makes every read a network round trip.
+/// Cache verified downloads locally. Changed chunks require a successful
+/// archive acknowledgement only in required mode.
 pub struct Tiered {
     near: Box<dyn ChunkStore>,
     far: Box<dyn ChunkStore>,
+    require_archive: bool,
 }
 
 impl Tiered {
     pub fn new(near: Box<dyn ChunkStore>, far: Box<dyn ChunkStore>) -> Self {
-        Tiered { near, far }
+        Tiered {
+            near,
+            far,
+            require_archive: false,
+        }
+    }
+
+    /// Require archive acknowledgement for newly written chunks. This does
+    /// not copy the backing file or make a local checkpoint portable.
+    pub fn required(near: Box<dyn ChunkStore>, far: Box<dyn ChunkStore>) -> Self {
+        Tiered {
+            near,
+            far,
+            require_archive: true,
+        }
     }
 }
 
 impl ChunkStore for Tiered {
     fn put(&self, data: &[u8]) -> Result<String> {
         let hash = self.near.put(data)?;
-        // The archive is durability, not correctness: a host that cannot reach
-        // it still has a working local checkpoint, and the chunk is
-        // content-addressed so a later put is the same bytes under the same
-        // name. Losing the write here costs a re-upload, never a wrong read.
-        if let Err(e) = self.far.put(data) {
-            tracing::warn!(%hash, error = %e, "chunk not archived; it is local-only until the next put");
+        let archived = self.far.put(data).and_then(|remote| {
+            anyhow::ensure!(
+                remote == hash,
+                "archive returned the wrong hash for chunk {hash}"
+            );
+            Ok(())
+        });
+        if self.require_archive {
+            archived.context("required chunk archive write failed")?;
+        } else if let Err(e) = archived {
+            tracing::warn!(%hash, error = %e, "chunk stored locally only");
         }
         Ok(hash)
+    }
+
+    fn cache(&self, data: &[u8]) -> Result<String> {
+        // The original backing file still owns these bytes. A guest read
+        // should not wait for a synchronous S3 PUT.
+        self.near.cache(data)
     }
 
     fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
@@ -201,7 +230,7 @@ impl ChunkStore for Tiered {
             Some(d) => {
                 // Populate on the way past, so this is the only time this chunk
                 // costs the network.
-                if let Err(e) = self.near.put(&d) {
+                if let Err(e) = self.near.cache(&d) {
                     tracing::warn!(%hash, error = %e, "chunk fetched but not cached locally");
                 }
                 Ok(Some(d))
@@ -232,7 +261,12 @@ fn ymd(secs: u64) -> String {
 fn iso8601(secs: u64) -> String {
     let (y, m, d) = civil(secs / 86_400);
     let t = secs % 86_400;
-    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", t / 3600, (t % 3600) / 60, t % 60)
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        t / 3600,
+        (t % 3600) / 60,
+        t % 60
+    )
 }
 
 /// Days since the epoch to a civil date. Howard Hinnant's algorithm.
@@ -252,6 +286,49 @@ fn civil(z: u64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingArchive(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl ChunkStore for FailingArchive {
+        fn put(&self, data: &[u8]) -> Result<String> {
+            anyhow::ensure!(
+                !self.0.load(std::sync::atomic::Ordering::Relaxed),
+                "offline"
+            );
+            Ok(blake3::hash(data).to_hex().to_string())
+        }
+
+        fn get(&self, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn required_archive_failure_keeps_all_writes_for_retry() {
+        use crate::{CasBackend, ChunkIndex, LocalChunkStore};
+        let tmp = tempfile::tempdir().unwrap();
+        let local = || Box::new(LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap());
+        let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let remote = || Box::new(FailingArchive(down.clone()));
+        assert!(Tiered::new(local(), remote()).put(b"best effort").is_ok());
+        let tier = Tiered::required(local(), remote());
+        assert!(tier.cache(b"backing").is_ok());
+        assert!(tier.put(b"dirty").is_err());
+        let index = ChunkIndex::new((2 * CHUNK_SIZE) as u64);
+        let backend = CasBackend::new(Box::new(tier), index);
+        let offset = (CHUNK_SIZE - 1) as u64;
+        backend.write(offset, b"xy").unwrap();
+        let path = tmp.path().join("checkpoint.idx");
+        assert!(backend.save_index(path.to_str().unwrap()).is_err());
+        assert!(!path.exists());
+        down.store(false, std::sync::atomic::Ordering::Relaxed);
+        backend.save_index(path.to_str().unwrap()).unwrap();
+        let saved = ChunkIndex::load(path.to_str().unwrap()).unwrap();
+        let restored = CasBackend::new(local(), saved);
+        let mut buf = [0; 2];
+        restored.read(offset, &mut buf).unwrap();
+        assert_eq!(&buf, b"xy");
+    }
 
     #[test]
     fn civil_dates_round_trip_known_days() {
