@@ -136,12 +136,17 @@ disk only if a `<disk>.guest-auth` file beside it names the guest generation
 this binary expects: the release image ships one for `rootfs.ext4`, and a
 persistent disk or checkpoint made from a stamped image is stamped with it.
 Anything older is refused before it boots; create it again. An image you built
-yourself needs the stamp written by `scripts/prepare-rootfs.sh`.
+yourself needs the stamp written by `scripts/prepare-rootfs.sh`. A checkpoint
+pulled from the portable store carries no stamp, because the store does not
+record which guest the disk holds: it is refused too, until you write
+`hanzo-vm-guest-auth/1` to `checkpoints/NAME.ext4.guest-auth` having checked
+that the image it was made from is this generation. A memory snapshot restored
+with `--restore` is refused when its `config.json` carries no run token.
 
 `hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only),
 `guest_auth` (every backend: the token, the acknowledgement, and the stamp
-above) and `guest_image`, the guest generation it boots. To check two concurrent guests on a dedicated
-arm64 KVM worker with staged guest assets:
+above) and `guest_image`, the guest generation it boots. To check two
+concurrent guests on a dedicated arm64 KVM worker with staged guest assets:
 
 ```sh
 python3 scripts/test-arm64-isolation.py target/release/hanzo-vm /path/to/Image /path/to/rootfs.ext4
