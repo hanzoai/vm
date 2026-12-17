@@ -331,6 +331,23 @@ pub(crate) fn push(args: PushArgs) -> Result<()> {
     Ok(())
 }
 
+/// The directory a memory snapshot is restored into holds the guest's memory
+/// and its run token, and the vsock socket beside them answers whoever can
+/// reach it, so it is this user's alone. A directory that is not is refused.
+fn private_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("failed to create {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        bail!("{} is not private to this user", dir.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn pull(args: PullArgs) -> Result<()> {
     vm::validate_checkpoint_name(&args.name).map_err(|e| anyhow::anyhow!(e))?;
     let data_dir = default_data_dir();
@@ -346,6 +363,10 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
     let concurrency = args
         .concurrency
         .unwrap_or_else(configured_upload_concurrency);
+
+    if let Some(ref restore_dir) = args.restore_dir {
+        private_dir(restore_dir)?;
+    }
 
     let output_disk_path = if let Some(ref restore_dir) = args.restore_dir {
         restore_dir.join("disk.ext4")
@@ -397,4 +418,36 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vm-pull-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_restore_directory_is_created_private_and_reused_by_its_owner() {
+        let dir = scratch("own").join("nested");
+        private_dir(&dir).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(dir.parent().unwrap()), 0o700);
+        private_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_restore_directory_others_can_enter_is_refused() {
+        let dir = scratch("open");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
