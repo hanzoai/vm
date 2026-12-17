@@ -101,8 +101,9 @@ def require_capability(binary, parser):
         capabilities = json.loads(output)
     except (OSError, subprocess.SubprocessError, ValueError):
         capabilities = None
-    if not isinstance(capabilities, dict) or capabilities.get("exclusive_guest_cid") is not True:
-        parser.error("the companion must report exclusive_guest_cid")
+    if not isinstance(capabilities, dict) or not all(
+            capabilities.get(name) is True for name in ("exclusive_guest_cid", "guest_auth")):
+        parser.error("the companion must report exclusive_guest_cid and guest_auth")
 
 
 def main():

@@ -77,6 +77,11 @@ It opens two guests with no mounts, forwards or network, and checks distinct
 boot IDs, private markers at one path, the first guest still answering after
 the second exits, and instance cleanup.
 
+While a guest runs, `python3 scripts/probe-guest-auth.py CID` run as a user that
+does not hold its token checks that neither port answers a peer without it. A
+live guest's CID is the peer address `ss -H -A vsock` shows for a running
+request.
+
 x86_64 drives release binaries of cloud-hypervisor (verified with v53.0) and
 virtiofsd (verified with 1.10.0), looked up on `PATH` and in `~/.local/bin`:
 
