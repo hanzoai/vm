@@ -214,6 +214,20 @@ fn dup_owned(fd: i32) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
+/// Wait until something accepts connections at `path`. The VMM's API socket
+/// appears when it is bound, a moment before it is listening, and a request
+/// sent in between is refused.
+fn wait_for_listener(path: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if UnixStream::connect(path).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    false
+}
+
 fn wait_for_socket(path: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -444,7 +458,7 @@ impl VirtualMachine {
             .spawn()
             .map_err(|e| VzError::new(format!("spawn cloud-hypervisor: {}", e)))?;
 
-        let created = if wait_for_socket(&self.api_socket, Duration::from_secs(5)) {
+        let created = if wait_for_listener(&self.api_socket, Duration::from_secs(5)) {
             let body = boot_config(c, &self.vsock_socket, &fs_sockets, &net_socket, shared);
             api::put(&self.api_socket, "vm.create", Some(&body.to_string()))
                 .and_then(|_| api::put(&self.api_socket, "vm.boot", None))
@@ -596,7 +610,7 @@ impl VirtualMachine {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .map_err(|e| VzError::new(format!("spawn cloud-hypervisor: {}", e)))?;
-            if !wait_for_socket(&self.api_socket, Duration::from_secs(5)) {
+            if !wait_for_listener(&self.api_socket, Duration::from_secs(5)) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(VzError::new("cloud-hypervisor API socket did not appear"));
@@ -794,6 +808,23 @@ mod tests {
         symlink(&file, &link).unwrap();
         remove_stale_socket(link.to_str().unwrap());
         assert!(link.exists() && file.exists(), "a link is not followed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_socket_that_is_bound_but_not_yet_listening_is_not_ready() {
+        let dir = scratch("listener");
+        private_run_dir(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let path_str = path.to_str().unwrap().to_string();
+        assert!(!wait_for_listener(&path_str, Duration::from_millis(20)));
+        // A plain file at the path is not a listener either.
+        std::fs::write(&path, b"").unwrap();
+        assert!(!wait_for_listener(&path_str, Duration::from_millis(20)));
+        std::fs::remove_file(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(wait_for_listener(&path_str, Duration::from_secs(2)));
+        drop(listener);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
