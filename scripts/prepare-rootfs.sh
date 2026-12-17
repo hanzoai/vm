@@ -59,6 +59,14 @@ else
     "${SCRIPT_DIR}/build-kernel.sh"
 fi
 
+# Whatever kernel this is, built just now or kept from before, it must lack the
+# vsock loopback transport (see build-kernel.sh): the rootfs below is stamped
+# as safe to boot, and the stamp must not vouch for a kernel that is not.
+if grep -aqE 'vsock[-_]loopback' "${DATA_DIR}/Image"; then
+    echo "ERROR: ${DATA_DIR}/Image has the vsock loopback transport; delete it and run again"
+    exit 1
+fi
+
 WORK="$(mktemp -d)"
 trap '$SUDO rm -rf "$WORK"' EXIT
 
