@@ -55,6 +55,31 @@ pub struct VirtualMachine {
     paused: Arc<AtomicBool>,
 }
 
+/// Make `dir` exist and be reachable by this user alone. The name is
+/// predictable (pid and sequence), and the sockets inside carry the whole
+/// conversation with the guest, so a directory that someone else created there
+/// is refused rather than used.
+fn private_run_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|e| VzError::new(format!("{}: {}", dir.display(), e)))?;
+            if meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
+            {
+                Ok(())
+            } else {
+                Err(VzError::new(format!(
+                    "{} exists and is not private to this user",
+                    dir.display()
+                )))
+            }
+        }
+        Err(e) => Err(VzError::new(format!("create {}: {}", dir.display(), e))),
+    }
+}
+
 /// Locate a helper binary on PATH or in `~/.local/bin`.
 fn find_binary(name: &str) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PATH") {
@@ -107,7 +132,6 @@ impl VirtualMachine {
         // cloud-hypervisor from starting at all.
         let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
         let run_dir = std::env::temp_dir().join(format!("hanzo-vm-{}-{}", std::process::id(), seq));
-        let _ = std::fs::create_dir_all(&run_dir);
 
         let api_socket = run_dir.join("ch-api.sock").to_string_lossy().into_owned();
         let vsock_socket = run_dir.join("vsock.sock").to_string_lossy().into_owned();
@@ -133,6 +157,7 @@ impl VirtualMachine {
     }
 
     pub fn start(&self) -> Result<()> {
+        private_run_dir(&self.run_dir)?;
         let ch_bin = find_binary("cloud-hypervisor")
             .ok_or_else(|| VzError::new("cloud-hypervisor not found on PATH or in ~/.local/bin"))?;
 
@@ -396,6 +421,7 @@ impl VirtualMachine {
     /// the round trip is symmetric.
     pub fn restore(&self, dir: &Path) -> Result<()> {
         if self.ch_pid.lock().unwrap().is_none() {
+            private_run_dir(&self.run_dir)?;
             let ch_bin = find_binary("cloud-hypervisor")
                 .ok_or_else(|| VzError::new("cloud-hypervisor not found on PATH or in ~/.local/bin"))?;
             let _ = std::fs::remove_file(&self.api_socket);
@@ -520,5 +546,47 @@ impl Drop for VirtualMachine {
             let _ = child.wait();
         }
         let _ = std::fs::remove_dir_all(&self.run_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vm-ch-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn run_dir_is_created_private_and_reused_by_its_owner() {
+        let dir = scratch("own");
+        private_run_dir(&dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        private_run_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_dir_that_others_can_enter_or_that_is_a_link_is_refused() {
+        let open = scratch("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_run_dir(&open).is_err());
+        std::fs::remove_dir_all(&open).unwrap();
+
+        let target = scratch("target");
+        let link = scratch("link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(private_run_dir(&link).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(&target).unwrap();
     }
 }
