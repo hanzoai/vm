@@ -131,7 +131,9 @@ impl SecretConfig {
 /// Network access policy.
 #[derive(Debug, Clone, Default)]
 pub struct NetworkConfig {
-    /// Allowed domain patterns. Empty = allow all.
+    /// Allowed domain patterns, or IPv4 addresses. Empty = every domain, and
+    /// the public internet only: loopback, private, link-local and the host's
+    /// own addresses stay unreachable unless an entry names them (see `reach`).
     /// Supports wildcards: "*.openai.com", "registry.npmjs.org".
     pub allow: Vec<String>,
 }
@@ -141,11 +143,24 @@ impl NetworkConfig {
     pub fn has_allowlist(&self) -> bool {
         !self.allow.is_empty()
     }
+
+    /// True when an entry is exactly `domain`: not `*`, not `*.suffix`.
+    pub(crate) fn names_exactly(&self, domain: &str) -> bool {
+        self.allow.iter().any(|entry| {
+            entry != "*" && !entry.starts_with("*.") && entry.eq_ignore_ascii_case(domain)
+        })
+    }
+
+    /// True when an entry is the IPv4 address `ip`.
+    pub(crate) fn names_address(&self, ip: Ipv4Addr) -> bool {
+        self.allow.iter().any(|entry| entry.parse() == Ok(ip))
+    }
 }
 
 impl ProxyConfig {
     /// Check if a domain is allowed by the network policy.
-    /// Empty allowlist means all domains are allowed.
+    /// Empty allowlist means every domain may be resolved; where the guest may
+    /// then connect is decided by `reach`, not by the name.
     pub fn is_domain_allowed(&self, domain: &str) -> bool {
         if self.network.allow.is_empty() {
             return true;

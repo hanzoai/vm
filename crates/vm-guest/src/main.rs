@@ -5,6 +5,7 @@ mod guest {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    use vm_proto::auth;
     use vm_proto::frame;
     use vm_proto::{
         ChmodRequest, CopyRequest, DirEntry, DiscardRequest, DownloadProgress, DownloadRequest,
@@ -14,6 +15,94 @@ mod guest {
         WriteFileResponse,
     };
     use vm_proto::{VSOCK_PORT, VSOCK_PORT_FORWARD};
+
+    /// The run token the host put on the kernel command line. Without one the
+    /// guest serves nobody.
+    static TOKEN: std::sync::OnceLock<auth::Token> = std::sync::OnceLock::new();
+
+    /// How long a peer gets, in all, to present the token before it is
+    /// dropped. A stranger cannot hold a thread longer by connecting and
+    /// saying nothing, or by saying it slowly.
+    const AUTH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Peers that have connected and not yet proved the token, per port.
+    static PENDING_CONTROL: auth::Pending = auth::Pending::new(auth::MAX_PENDING);
+    static PENDING_FORWARD: auth::Pending = auth::Pending::new(auth::MAX_PENDING);
+
+    /// True once the peer has proved it holds the run token. Every connection
+    /// on both vsock ports goes through here before anything else is read.
+    /// The pre-auth place it holds is given back either way.
+    fn admitted(stream: &mut std::net::TcpStream, _place: auth::Slot) -> bool {
+        auth::serve_within(stream, TOKEN.get(), AUTH_WAIT)
+    }
+
+    /// The address of a vsock peer, as `accept` returns it.
+    #[repr(C)]
+    struct SockaddrVm {
+        svm_family: libc::sa_family_t,
+        svm_reserved1: u16,
+        svm_port: u32,
+        svm_cid: u32,
+        svm_flags: u8,
+        svm_zero: [u8; 3],
+    }
+
+    impl SockaddrVm {
+        fn new(port: u32, cid: u32) -> Self {
+            Self {
+                svm_family: libc::AF_VSOCK as libc::sa_family_t,
+                svm_reserved1: 0,
+                svm_port: port,
+                svm_cid: cid,
+                svm_flags: 0,
+                svm_zero: [0; 3],
+            }
+        }
+
+        /// Whether `len` bytes of this address name the host. An address the
+        /// kernel did not fill in, or of another family, names nobody.
+        fn is_host(&self, len: libc::socklen_t) -> bool {
+            len as usize >= std::mem::size_of::<Self>()
+                && self.svm_family == libc::AF_VSOCK as libc::sa_family_t
+                && auth::peer_is_host(self.svm_cid)
+        }
+    }
+
+    /// Take the next connection off `listener_fd`. Only the host is served: a
+    /// process inside the guest can read the token from `/proc/cmdline`, and
+    /// its connections arrive from the guest's own CID, so they are closed
+    /// here. `None` when nothing was accepted or the peer is not the host.
+    fn accept_host(listener_fd: i32) -> Option<std::net::TcpStream> {
+        let mut peer = SockaddrVm::new(0, 0);
+        let mut len = std::mem::size_of::<SockaddrVm>() as libc::socklen_t;
+        let fd = unsafe {
+            libc::accept(
+                listener_fd,
+                &mut peer as *mut SockaddrVm as *mut libc::sockaddr,
+                &mut len,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: fd is a socket accept() just returned and nothing else owns.
+        let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        peer.is_host(len).then_some(stream)
+    }
+
+    /// Give an accepted peer its own thread, if a pre-auth place and a thread
+    /// are to be had. Otherwise the peer is dropped, which closes it; a thread
+    /// that cannot be started must never take PID 1 down with it.
+    fn dispatch(
+        stream: std::net::TcpStream,
+        pending: &'static auth::Pending,
+        handle: fn(std::net::TcpStream, auth::Slot),
+    ) {
+        let Some(place) = pending.take() else {
+            return;
+        };
+        let _ = std::thread::Builder::new().spawn(move || handle(stream, place));
+    }
 
     fn uptime_ms() -> f64 {
         let mut ts = libc::timespec {
@@ -359,6 +448,9 @@ mod guest {
         }
     }
 
+    /// Connections the kernel queues for an accept loop that is busy.
+    const LISTEN_BACKLOG: i32 = 128;
+
     fn create_vsock_listener(port: u32) -> i32 {
         unsafe {
             let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0);
@@ -369,24 +461,7 @@ mod guest {
                 );
             }
 
-            #[repr(C)]
-            struct SockaddrVm {
-                svm_family: libc::sa_family_t,
-                svm_reserved1: u16,
-                svm_port: u32,
-                svm_cid: u32,
-                svm_flags: u8,
-                svm_zero: [u8; 3],
-            }
-
-            let addr = SockaddrVm {
-                svm_family: libc::AF_VSOCK as libc::sa_family_t,
-                svm_reserved1: 0,
-                svm_port: port,
-                svm_cid: libc::VMADDR_CID_ANY,
-                svm_flags: 0,
-                svm_zero: [0; 3],
-            };
+            let addr = SockaddrVm::new(port, libc::VMADDR_CID_ANY);
 
             let ret = libc::bind(
                 fd,
@@ -401,7 +476,7 @@ mod guest {
                 );
             }
 
-            let ret = libc::listen(fd, 1);
+            let ret = libc::listen(fd, LISTEN_BACKLOG);
             if ret < 0 {
                 panic!(
                     "vm-guest: failed to listen on vsock: {}",
@@ -438,9 +513,10 @@ mod guest {
         }
     }
 
-    fn handle_connection(fd: i32) {
-        // SAFETY: fd is a valid socket from accept()
-        let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    fn handle_connection(mut stream: std::net::TcpStream, place: auth::Slot) {
+        if !admitted(&mut stream, place) {
+            return;
+        }
         let _ = stream.set_nodelay(true);
         let mut reader = stream.try_clone().expect("failed to clone stream");
         let mut writer = stream;
@@ -1630,21 +1706,16 @@ mod guest {
 
     fn forward_accept_loop(listener_fd: i32) {
         loop {
-            let client_fd =
-                unsafe { libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-
-            if client_fd < 0 {
-                continue;
+            if let Some(stream) = accept_host(listener_fd) {
+                dispatch(stream, &PENDING_FORWARD, handle_forward_connection);
             }
-
-            std::thread::spawn(move || {
-                handle_forward_connection(client_fd);
-            });
         }
     }
 
-    fn handle_forward_connection(fd: i32) {
-        let mut stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    fn handle_forward_connection(mut stream: std::net::TcpStream, place: auth::Slot) {
+        if !admitted(&mut stream, place) {
+            return;
+        }
         let _ = stream.set_nodelay(true);
 
         // Read the forward request frame
@@ -1735,6 +1806,16 @@ mod guest {
         ensure_stdio();
         stage("filesystems mounted");
 
+        match std::fs::read_to_string("/proc/cmdline")
+            .ok()
+            .and_then(|cmdline| auth::from_cmdline(&cmdline))
+        {
+            Some(token) => {
+                let _ = TOKEN.set(token);
+            }
+            None => stage("no run token on the kernel command line: refusing every connection"),
+        }
+
         // Fill /dev/vda if the host asked for a bigger disk than the image.
         // Runs off the critical path so the vsock listener opens sooner.
         std::thread::spawn(grow_rootfs);
@@ -1784,21 +1865,38 @@ mod guest {
         });
 
         loop {
-            let client_fd =
-                unsafe { libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-
-            if client_fd < 0 {
-                reap_zombies();
-                continue;
+            if let Some(stream) = accept_host(listener_fd) {
+                dispatch(stream, &PENDING_CONTROL, handle_connection);
             }
-
-            eprintln!("vm-guest: accepted vsock connection");
-
-            std::thread::spawn(move || {
-                handle_connection(client_fd);
-            });
-
             reap_zombies();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const FULL: libc::socklen_t = std::mem::size_of::<SockaddrVm>() as libc::socklen_t;
+
+        #[test]
+        fn the_host_is_served() {
+            assert!(SockaddrVm::new(5000, auth::HOST_CID).is_host(FULL));
+        }
+
+        #[test]
+        fn a_peer_inside_the_guest_is_not() {
+            for cid in [0, 1, 3, 4, u32::MAX] {
+                assert!(!SockaddrVm::new(5000, cid).is_host(FULL), "cid {cid}");
+            }
+        }
+
+        #[test]
+        fn an_address_the_kernel_did_not_fill_in_is_not() {
+            assert!(!SockaddrVm::new(5000, auth::HOST_CID).is_host(0));
+            assert!(!SockaddrVm::new(5000, auth::HOST_CID).is_host(FULL - 1));
+            let mut other = SockaddrVm::new(5000, auth::HOST_CID);
+            other.svm_family = libc::AF_INET as libc::sa_family_t;
+            assert!(!other.is_host(FULL));
         }
     }
 }

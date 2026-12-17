@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::ProxyConfig;
 use crate::dns;
+use crate::reach;
 use crate::secrets::SecretResolver;
 use crate::stack::{ConnectionId, StackCommand, StackEvent, TcpConnection};
 use crate::stream::ChannelStream;
@@ -194,30 +195,27 @@ async fn handle_connection(
         ));
     }
 
-    // When a domain allowlist is active, only allow connections to IPs that
-    // were resolved via the DNS handler. This prevents bypass via hardcoded IPs.
-    // Gateway IP is always allowed so the expose-host fallback path still works;
-    // unexposed gateway ports will fail later at connect().
-    //
-    // Uses write lock + get() so the LRU bumps recency for active IPs, keeping
-    // them warm against eviction when the cache is full.
-    if config.network.has_allowlist() {
-        if let std::net::IpAddr::V4(ipv4) = dst.ip() {
-            const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
-            let is_allowed = ipv4 == GATEWAY
-                || allowed_ips
-                    .write()
-                    .expect("allowed_ips lock poisoned")
-                    .get(&ipv4)
-                    .is_some();
-            if !is_allowed {
-                debug!("IP not in DNS-pinned set, rejecting: {dst}");
-                let _ = cmd_tx.send(StackCommand::Close { id });
-                return Err(anyhow::anyhow!(
-                    "connection to {dst} blocked: IP not resolved via allowed DNS"
-                ));
-            }
-        }
+    // Where the guest may connect is decided by the address it dials, never by
+    // the name it used: with an allowlist, only addresses DNS resolved for an
+    // allowed domain (so a hardcoded IP cannot bypass it); without one, only
+    // the public internet. Loopback, link-local (cloud metadata), private
+    // ranges and the host's own addresses need an allowlist entry that names
+    // them. The gateway is the proxy itself, so an unexposed gateway port is
+    // refused here, not dialed on whatever machine holds that address.
+    let std::net::IpAddr::V4(ipv4) = dst.ip() else {
+        let _ = cmd_tx.send(StackCommand::Close { id });
+        return Err(anyhow::anyhow!("connection to {dst} blocked: not IPv4"));
+    };
+    let own = reach::host_addrs();
+    if !own
+        .as_deref()
+        .is_some_and(|own| reach::may_dial(config, allowed_ips, ipv4, own))
+    {
+        debug!("destination not permitted, rejecting: {dst}");
+        let _ = cmd_tx.send(StackCommand::Close { id });
+        return Err(anyhow::anyhow!(
+            "connection to {dst} blocked: not an allowed destination"
+        ));
     }
 
     let is_tls = dst.port() == 443;
@@ -564,6 +562,92 @@ mod tests {
     fn test_extract_sni_none_for_non_tls() {
         assert_eq!(extract_sni(b"GET / HTTP/1.1\r\n"), None);
         assert_eq!(extract_sni(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn allow_net_without_an_allowlist_refuses_the_host_and_its_neighbours() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let config = Arc::new(ProxyConfig::default());
+
+        let mut blocked = vec![
+            local,
+            "169.254.169.254:80".parse().unwrap(),
+            "10.0.0.1:6443".parse().unwrap(),
+            "192.168.1.1:22".parse().unwrap(),
+        ];
+        let own = reach::host_addrs().unwrap();
+        if let Some(lan) = own.iter().find(|ip| !ip.is_loopback()) {
+            blocked.push(SocketAddr::new((*lan).into(), local.port()));
+        }
+
+        for dst in blocked {
+            let (ca, secrets, ssl, allowed_ips) = test_runtime_parts(config.clone());
+            let (_data_tx, data_rx) = mpsc::unbounded_channel();
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+            let id = ConnectionId::dummy();
+
+            let err = handle_connection(
+                id,
+                dst,
+                data_rx,
+                cmd_tx,
+                &config,
+                ca,
+                secrets,
+                ssl,
+                &allowed_ips,
+            )
+            .await
+            .expect_err(&format!("expected {dst} to be refused"));
+            assert!(
+                err.to_string().contains("not an allowed destination"),
+                "unexpected error for {dst}: {err}"
+            );
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(StackCommand::Close { id: closed }) if closed == id
+            ));
+        }
+
+        let dialed =
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await;
+        assert!(dialed.is_err(), "the proxy dialed a host address");
+    }
+
+    #[tokio::test]
+    async fn an_allowlist_entry_that_names_an_address_opens_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let config = Arc::new(ProxyConfig {
+            network: crate::config::NetworkConfig {
+                allow: vec!["127.0.0.1".into()],
+            },
+            ..Default::default()
+        });
+        let (ca, secrets, ssl, allowed_ips) = test_runtime_parts(config.clone());
+        let (_data_tx, data_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+
+        let proxy = tokio::spawn(async move {
+            handle_connection(
+                ConnectionId::dummy(),
+                local,
+                data_rx,
+                cmd_tx,
+                &config,
+                ca,
+                secrets,
+                ssl,
+                &allowed_ips,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the proxy did not dial an address the allowlist names")
+            .unwrap();
+        proxy.abort();
     }
 
     #[tokio::test]

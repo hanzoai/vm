@@ -103,6 +103,44 @@ access once with:
 sudo setfacl -m u:$USER:rw /dev/vhost-vsock
 ```
 
+Each arm64 guest claims its own vsock address from the kernel before it boots,
+keeps it across device resets, and is dialed only while its device is active.
+A guest that cannot claim one fails to start; no client is ever connected to
+another guest.
+
+`/dev/vsock` is open to every user, so the address alone proves nothing. Each
+run draws a random 256-bit token, hands it to the guest on its kernel command
+line, and presents it as the first frame of every connection on both guest
+ports (exec and port forward). The guest serves nobody who does not, and a
+guest that does not acknowledge the token is refused. The token lives only in
+the `hanzo-vm` process and the guest. It is not part of the measured command
+line, and a snapshot of guest memory carries it.
+
+The guest serves only the host (vsock CID 2). A process inside the guest can
+read the token from `/proc/cmdline`, so a peer from any other CID is closed at
+accept, and the guest kernel is built without the vsock loopback transport.
+Connections that have not yet shown the token are capped at 64 per port and
+get 2 seconds in all; past the cap the guest drops them. Every host user
+arrives as CID 2, so one can still keep the run's own connections waiting. It
+cannot crash the guest or read from it.
+
+`hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only) and
+`guest_auth` (every backend). To check two concurrent guests on a dedicated
+arm64 KVM worker with staged guest assets:
+
+```sh
+python3 scripts/test-arm64-isolation.py target/release/hanzo-vm /path/to/Image /path/to/rootfs.ext4
+```
+
+It opens two guests with no mounts, forwards or network, and checks distinct
+boot IDs, private markers at one path, the first guest still answering after
+the second exits, and instance cleanup.
+
+While a guest runs, `python3 scripts/probe-guest-auth.py CID` run as a user that
+does not hold its token checks that neither port answers a peer without it. A
+live guest's CID is the peer address `ss -H -A vsock` shows for a running
+request.
+
 x86_64 drives release binaries of cloud-hypervisor (verified with v53.0) and
 virtiofsd (verified with 1.10.0), looked up on `PATH` and in `~/.local/bin`:
 
@@ -123,7 +161,8 @@ hanzo-vm run
 # Run a command
 hanzo-vm run -- echo hello
 
-# With network access
+# With network access to the public internet (never the host, its LAN, or
+# cloud metadata)
 hanzo-vm run --allow-net
 
 # Restrict to specific hosts
@@ -312,7 +351,11 @@ that mints the value and is re-run as it expires; see
 }
 ```
 
-`network.allow` restricts which hosts the guest can reach; omit it to allow all.
+`network.allow` restricts which hosts the guest can reach; omit it to allow the
+public internet. Loopback, private and link-local ranges (including the cloud
+metadata address) and the host's own addresses are reachable only when an entry
+names them: an IPv4 address, or a domain written out in full, which may then
+resolve to one. A wildcard entry never opens them.
 
 ## SDK
 

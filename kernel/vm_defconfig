@@ -64,6 +64,8 @@ CONFIG_VIRTIO_INPUT=y
 CONFIG_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS_COMMON=y
+# The in-guest loopback transport would let a guest process dial the guest.
+# CONFIG_VSOCKETS_LOOPBACK is not set
 
 # Block layer
 CONFIG_BLOCK=y

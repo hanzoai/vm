@@ -31,7 +31,7 @@ pub(crate) struct VmArgs {
     #[arg(long, env = "HANZO_VM_INITRD")]
     pub initrd: Option<String>,
 
-    /// Allow network access
+    /// Allow network access to the public internet (not the host or its LAN)
     #[arg(long)]
     pub allow_net: bool,
 
@@ -55,7 +55,8 @@ pub(crate) struct VmArgs {
     #[arg(long = "secret", value_name = "NAME=ENV@HOSTS")]
     pub secret: Vec<String>,
 
-    /// Restrict network to specific hosts (repeatable)
+    /// Restrict network to specific hosts or IPv4 addresses (repeatable); only
+    /// an entry naming a private or loopback address opens one
     #[arg(long = "allow-host", value_name = "PATTERN")]
     pub allow_host: Vec<String>,
 
@@ -101,6 +102,9 @@ pub(crate) struct Cli {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
+    /// Print backend capabilities as JSON without opening a VM or loading a config
+    Capabilities,
+
     /// Boot a VM and run a command inside it
     Run {
         #[command(flatten)]
@@ -299,6 +303,12 @@ mod tests {
     #[test]
     fn cli_command_tree_is_valid_and_parses_units_and_resize() {
         Cli::command().debug_assert();
+        assert!(matches!(
+            Cli::try_parse_from(["hanzo-vm", "capabilities"])
+                .unwrap()
+                .command,
+            Commands::Capabilities
+        ));
 
         let run = Cli::try_parse_from([
             "hanzo-vm", "run", "--cpus", "8", "--memory", "8GiB", "--disk", "32GiB", "uname", "-a",
