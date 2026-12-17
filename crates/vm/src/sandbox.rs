@@ -297,6 +297,40 @@ impl Sandbox {
         VmConfigBuilder::new()
     }
 
+    /// Restore a live memory+device snapshot from `dir` and resume execution.
+    pub fn from_snapshot(dir: &std::path::Path) -> Result<Sandbox> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let cfg_bytes = std::fs::read(dir.join("config.json"))
+                .with_context(|| format!("reading snapshot config.json in {}", dir.display()))?;
+            let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes)
+                .with_context(|| format!("parsing snapshot config.json in {}", dir.display()))?;
+            let cmdline = cfg_json
+                .get("payload")
+                .and_then(|p| p.get("cmdline"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            let token = auth::from_cmdline(cmdline).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "snapshot config.json in {} is missing guest run token (hanzo.token)",
+                    dir.display()
+                )
+            })?;
+            let vm = VirtualMachine::from_snapshot(dir)
+                .map_err(|e| anyhow::anyhow!("Failed to restore snapshot: {}", e))?;
+            Ok(Sandbox {
+                vm: Arc::new(vm),
+                token,
+                mounts: Mutex::new(Vec::new()),
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = dir;
+            bail!("cold snapshot restore is currently supported on linux x86_64")
+        }
+    }
+
     pub fn start(&self) -> Result<()> {
         self.vm
             .start()
@@ -1074,7 +1108,7 @@ impl Sandbox {
             tracing::debug!("vsock connect failed after {waited:?}: {last}");
             // Fine-grained polling while the guest is expected any millisecond
             // now; back off once it is clearly slow.
-            let interval = if waited < Duration::from_millis(100) {
+            let interval = if waited < Duration::from_millis(400) {
                 1
             } else {
                 10

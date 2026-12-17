@@ -1,12 +1,26 @@
 mod backend;
 pub mod cas;
-mod s3;
 mod nbd;
+pub mod portable;
+pub mod quasar;
+mod s3;
 
 pub use backend::FlatFileBackend;
-pub use cas::{CasBackend, ChunkIndex, ChunkStore, LocalChunkStore};
-pub use s3::{S3ChunkStore, S3Config, Tiered};
+pub use cas::{
+    compute_disk_root, configured_upload_concurrency, CasBackend, ChunkIndex, ChunkStore,
+    LocalChunkStore,
+};
 pub use nbd::NbdBackend;
+pub use portable::{
+    publish_portable, restore_portable, seal_manifest, unseal_manifest, CompatSpec,
+    ManifestBindings, PortableManifest, PortableStats, PublishRequest, RestoreRequest,
+    RestoreResult, SealedManifestEnvelope, SealingKey,
+};
+pub use quasar::{
+    CertifiedGeneration, FencingToken, HttpQuasarAuthority, InMemoryQuasarAuthority,
+    QuasarAuthority, S3QuasarAuthority, SuspendKind,
+};
+pub use s3::{S3ChunkStore, S3Config, Tiered};
 
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -15,6 +29,21 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
+
+/// Parse the archive policy even when the caller would otherwise choose a
+/// direct disk. A required archive must never silently become a local clone.
+pub fn archive_required() -> Result<bool> {
+    parse_archive_mode(std::env::var_os("HANZO_VM_S3_WRITE_MODE").as_deref())
+}
+
+fn parse_archive_mode(mode: Option<&std::ffi::OsStr>) -> Result<bool> {
+    match mode {
+        None => Ok(false),
+        Some(v) if v == "best-effort" => Ok(false),
+        Some(v) if v == "required" => Ok(true),
+        _ => anyhow::bail!("HANZO_VM_S3_WRITE_MODE must be best-effort or required"),
+    }
+}
 
 /// Handle to a running NBD server. Dropping it shuts the server down.
 pub struct NbdHandle {
@@ -139,23 +168,30 @@ pub fn start_cas_nbd_server(
     // Local always. An archive in front of it only when this host has one
     // configured — a vm that never archives must not fail to start because
     // nobody set an endpoint, and a chunk is content-addressed either way.
+    let require_archive = archive_required()?;
     let local = Box::new(LocalChunkStore::open(cas_dir)?);
     let store: Box<dyn ChunkStore> = match S3ChunkStore::from_env() {
+        Some(remote) if require_archive => Box::new(Tiered::required(local, Box::new(remote))),
         Some(remote) => {
             info!("chunk archive configured; local cache in front of it");
             Box::new(Tiered::new(local, Box::new(remote)))
         }
+        None if require_archive => anyhow::bail!("required chunk archive has no S3 endpoint"),
         None => local,
     };
 
-    let (index, fallback, source_idx) = if Path::new(index_path).exists() {
+    let (index, fallback, source_idx) = if Path::new(index_path).try_exists()? {
         info!("loading CAS index from {}", index_path);
         let idx = ChunkIndex::load(index_path)?;
         // If the index has a fallback_path, open it and validate disk_size
         let fb = idx
             .fallback_path
             .as_ref()
-            .and_then(|p| FlatFileBackend::open(p).ok());
+            .map(|p| {
+                FlatFileBackend::open(p)
+                    .with_context(|| format!("cannot open checkpoint backing file {p}"))
+            })
+            .transpose()?;
         if let Some(ref fb) = fb {
             anyhow::ensure!(
                 fb.size() <= idx.disk_size(),
@@ -166,6 +202,10 @@ pub fn start_cas_nbd_server(
         }
         (idx, fb, Some(index_path.to_string()))
     } else {
+        anyhow::ensure!(
+            rootfs_path != index_path,
+            "checkpoint index missing: {index_path}"
+        );
         // No index yet — create empty index with fallback to flat file for lazy ingestion
         let fb = FlatFileBackend::open(rootfs_path).with_context(|| {
             format!("failed to open rootfs for lazy ingestion: {}", rootfs_path)
@@ -180,10 +220,39 @@ pub fn start_cas_nbd_server(
     } else {
         CasBackend::new(store, index)
     };
+    backend.parents()?;
     backend.source_index_path = source_idx;
     if disk_size > 0 {
         backend.set_disk_size(disk_size);
     }
     let cas = Arc::new(backend);
     start_nbd_with_backend(cas.clone(), socket_path, Some(cas))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_policy_is_explicit_and_rejects_invalid_modes() {
+        use std::ffi::OsStr;
+        assert!(!parse_archive_mode(None).unwrap());
+        assert!(!parse_archive_mode(Some(OsStr::new("best-effort"))).unwrap());
+        assert!(parse_archive_mode(Some(OsStr::new("required"))).unwrap());
+        assert!(parse_archive_mode(Some(OsStr::new("require"))).is_err());
+    }
+
+    #[test]
+    fn missing_backing_file_fails_before_serving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let path = format!("{dir}/missing.idx");
+        let socket = format!("{dir}/nbd.sock");
+        let mut index = ChunkIndex::new(4096);
+        index.fallback_path = Some(format!("{dir}/missing.ext4"));
+        index.save(&path).unwrap();
+        let result = start_cas_nbd_server(&path, dir, &path, &socket, 0);
+        assert!(result.is_err());
+        assert!(!Path::new(&socket).exists());
+    }
 }

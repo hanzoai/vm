@@ -82,6 +82,8 @@ pub(crate) struct PreparedVm {
     pub discard_disk: bool,
     /// Persistent named disk kept on disk after exit (never deleted on stop).
     pub persist: bool,
+    /// Resolve the disk backend once, before touching a persistent disk.
+    pub use_cas: bool,
 }
 
 /// A prepared VM answers for its plan: `prepared.cpus` is the plan's, and
@@ -237,6 +239,12 @@ pub(crate) fn prepare_vm_with_persist(
     discard: bool,
     persist_name: Option<&str>,
 ) -> Result<PreparedVm> {
+    let use_cas = disk_backend(
+        plan.cas_index.is_some(),
+        &std::env::var("HANZO_VM_STORAGE").unwrap_or_default(),
+        persist_name.is_some(),
+        vm_store::archive_required()?,
+    )?;
     let (verbose, disk_size) = (plan.verbose, plan.disk_size);
     let data_dir = vm::default_data_dir();
     // Create per-instance working copy (clean any stale dir from PID reuse)
@@ -254,24 +262,30 @@ pub(crate) fn prepare_vm_with_persist(
     };
     trace_boot("prepare: instance dir ready");
 
+    let target = disk_size * 1024 * 1024;
+    let mut skip_resize = false;
+
     // CAS checkpoints don't need a file copy — the NBD server reads from the chunk store.
     // Persistent disks clone once on first creation and boot in-place on subsequent starts.
+    // Ephemeral Linux runs avoid copying the entire rootfs into /dev/shm:
+    //   - aarch64 (vm-linux): mounts source_rootfs directly with in-memory 4 KiB CoW overlay
+    //   - x86_64 (vm-ch): creates a 256 KiB qcow2 v3 thin overlay backed by source_rootfs
     if plan.cas_index.is_none() {
         if persist && std::path::Path::new(&work_rootfs).exists() {
             stamp::require(&work_rootfs, &format!("persistent disk {}", work_rootfs))?;
             if verbose {
                 eprintln!("hanzo-vm: reusing persistent disk {}", work_rootfs);
             }
+        } else if discard
+            && !persist
+            && try_ephemeral_cow(&plan.source_rootfs, &instance_dir, &mut work_rootfs, target)?
+        {
+            skip_resize = true;
         } else {
             if verbose {
                 eprintln!("hanzo-vm: creating working copy...");
             }
-            clone_rootfs(
-                &plan.source_rootfs,
-                &mut work_rootfs,
-                discard && !persist,
-                disk_size * 1024 * 1024,
-            )?;
+            clone_rootfs(&plan.source_rootfs, &mut work_rootfs, !persist, target)?;
             if persist {
                 stamp::grant(&work_rootfs)?;
             }
@@ -293,21 +307,23 @@ pub(crate) fn prepare_vm_with_persist(
     }
     trace_boot("prepare: rootfs cloned");
 
-    // Extend to requested disk size
-    let f = std::fs::OpenOptions::new().write(true).open(&work_rootfs)?;
-    let target = disk_size * 1024 * 1024;
-    let current = f.metadata()?.len();
-    if target < current {
-        bail!(
-            "--disk-size {}MB is smaller than the base image ({}MB)",
-            disk_size,
-            current / 1024 / 1024
-        );
+    // Extend raw working copies to requested disk size (in-memory CoW and qcow2 overlays
+    // carry their virtual size without modifying or copying the backing file).
+    if !skip_resize {
+        let f = std::fs::OpenOptions::new().write(true).open(&work_rootfs)?;
+        let current = f.metadata()?.len();
+        if target < current {
+            bail!(
+                "--disk-size {}MB is smaller than the base image ({}MB)",
+                disk_size,
+                current / 1024 / 1024
+            );
+        }
+        if target > current {
+            f.set_len(target)?;
+        }
+        drop(f);
     }
-    if target > current {
-        f.set_len(target)?;
-    }
-    drop(f);
 
     trace_boot("prepare_vm done (disk cloned + extended)");
     Ok(PreparedVm {
@@ -317,7 +333,105 @@ pub(crate) fn prepare_vm_with_persist(
         sync_before_stop: persist,
         discard_disk: discard && !persist,
         persist,
+        use_cas,
     })
+}
+
+/// Zero-copy ephemeral disk setup on Linux.
+/// Returns `Ok(true)` when `work_rootfs` is ready without cloning `source`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn try_ephemeral_cow(
+    source: &str,
+    _instance_dir: &str,
+    work_rootfs: &mut String,
+    target_bytes: u64,
+) -> Result<bool> {
+    let current = std::fs::metadata(source)?.len();
+    if target_bytes < current {
+        bail!(
+            "--disk-size {}MB is smaller than the base image ({}MB)",
+            target_bytes / 1024 / 1024,
+            current / 1024 / 1024
+        );
+    }
+    if target_bytes == current {
+        *work_rootfs = source.to_string();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Write a minimal valid 256 KiB qcow2 v3 thin overlay pointing at `source` so
+/// Cloud Hypervisor boots directly from the shared backing image page cache in
+/// ~0.2 ms without copying 150+ MiB into `/dev/shm`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn try_ephemeral_cow(
+    source: &str,
+    instance_dir: &str,
+    work_rootfs: &mut String,
+    target_bytes: u64,
+) -> Result<bool> {
+    let current = std::fs::metadata(source)?.len();
+    if target_bytes < current {
+        bail!(
+            "--disk-size {}MB is smaller than the base image ({}MB)",
+            target_bytes / 1024 / 1024,
+            current / 1024 / 1024
+        );
+    }
+    let backing =
+        std::fs::canonicalize(source).unwrap_or_else(|_| std::path::PathBuf::from(source));
+    let backing_bytes = backing.to_string_lossy().into_owned().into_bytes();
+    const CLUSTER_BITS: u32 = 16;
+    const CLUSTER_SIZE: usize = 1 << CLUSTER_BITS; // 64 KiB
+    const HEADER_LEN: u32 = 104;
+    if HEADER_LEN as usize + backing_bytes.len() > CLUSTER_SIZE {
+        return Ok(false);
+    }
+    let l2_entries = (CLUSTER_SIZE / 8) as u64;
+    let l1_size = target_bytes.div_ceil(l2_entries * CLUSTER_SIZE as u64) as u32;
+    let refcount_table_off = CLUSTER_SIZE as u64;
+    let refcount_block_off = (CLUSTER_SIZE * 2) as u64;
+    let l1_table_off = (CLUSTER_SIZE * 3) as u64;
+    let mut buf = vec![0u8; CLUSTER_SIZE * 4];
+
+    buf[0..4].copy_from_slice(b"QFI\xfb");
+    buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+    buf[8..16].copy_from_slice(&(HEADER_LEN as u64).to_be_bytes());
+    buf[16..20].copy_from_slice(&(backing_bytes.len() as u32).to_be_bytes());
+    buf[20..24].copy_from_slice(&CLUSTER_BITS.to_be_bytes());
+    buf[24..32].copy_from_slice(&target_bytes.to_be_bytes());
+    buf[32..36].copy_from_slice(&0u32.to_be_bytes()); // crypt_method = none
+    buf[36..40].copy_from_slice(&l1_size.to_be_bytes());
+    buf[40..48].copy_from_slice(&l1_table_off.to_be_bytes());
+    buf[48..56].copy_from_slice(&refcount_table_off.to_be_bytes());
+    buf[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters
+    buf[96..100].copy_from_slice(&4u32.to_be_bytes()); // refcount_order (16-bit)
+    buf[100..104].copy_from_slice(&HEADER_LEN.to_be_bytes());
+    buf[HEADER_LEN as usize..HEADER_LEN as usize + backing_bytes.len()]
+        .copy_from_slice(&backing_bytes);
+    // refcount_table[0] -> refcount_block_off
+    buf[CLUSTER_SIZE..CLUSTER_SIZE + 8].copy_from_slice(&refcount_block_off.to_be_bytes());
+    // Mark clusters 0..4 (header, ref_table, ref_block, l1_table) allocated (refcount = 1).
+    for i in 0..4usize {
+        let off = CLUSTER_SIZE * 2 + i * 2;
+        buf[off..off + 2].copy_from_slice(&1u16.to_be_bytes());
+    }
+
+    let overlay_path = format!("{}/overlay.qcow2", instance_dir);
+    std::fs::write(&overlay_path, &buf)?;
+    *work_rootfs = overlay_path;
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_ephemeral_cow(
+    _source: &str,
+    _instance_dir: &str,
+    _work_rootfs: &mut String,
+    _target_bytes: u64,
+) -> Result<bool> {
+    Ok(false)
 }
 
 /// Clone the base image to the working copy. macOS: APFS clonefile,
@@ -417,9 +531,7 @@ pub(crate) fn build_sandbox(
 /// checkpoint always uses NBD since the chunk store is the only place its
 /// content exists.
 pub(crate) fn start_nbd(prepared: &PreparedVm) -> Result<Option<vm_store::NbdHandle>> {
-    let storage = std::env::var("HANZO_VM_STORAGE").unwrap_or_default();
-    let want_cas = storage == "cas" || storage == "nbd";
-    if prepared.cas_index.is_none() && !want_cas {
+    if !prepared.use_cas {
         return Ok(None);
     }
     let socket_path = format!("{}/nbd.sock", prepared.instance_dir);
@@ -502,14 +614,17 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
     if prepared.verbose {
         eprintln!("hanzo-vm: VM started, waiting for guest...");
     }
-    // VZ holds the disk open; unlinking now means teardown deletes nothing
-    // and the space is reclaimed by the kernel after the process exits.
-    if prepared.discard_disk {
+    // On macOS / raw Linux clones, the VMM already holds the file open so
+    // unlinking now skips teardown deletion. Never unlink the shared source
+    // image or a qcow2 overlay still being opened by Cloud Hypervisor.
+    if prepared.discard_disk
+        && prepared.work_rootfs != prepared.plan.source_rootfs
+        && !prepared.work_rootfs.ends_with(".qcow2")
+    {
         let _ = std::fs::remove_file(&prepared.work_rootfs);
     }
     trace_boot("vm running");
-    if std::env::var("HANZO_VM_BOOT_TRACE").is_ok() {
-        let _ = sandbox.wait_ready();
+    if std::env::var("HANZO_VM_BOOT_TRACE").is_ok() && sandbox.wait_ready().is_ok() {
         trace_boot("guest vsock ready");
     }
 
@@ -554,11 +669,13 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
     trace_boot("command done");
 
     if prepared.sync_before_stop {
-        let _ = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
+        let sync = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
+        drop(proxy_handle);
+        finish_checkpoint(sync, sandbox.stop())?;
+    } else {
+        drop(proxy_handle);
+        let _ = sandbox.stop();
     }
-
-    drop(proxy_handle);
-    let _ = sandbox.stop();
     drop(_zt_guard);
     trace_boot("vm stopped");
     Ok(RunResult {
@@ -657,6 +774,33 @@ fn build_network_plan(
     };
 
     Ok((Some(proxy), zt_plan))
+}
+
+// Both operations run before checking either result. A failed sync must
+// still stop the guest, and neither failure permits checkpoint publication.
+fn finish_checkpoint(sync: Result<i32>, stop: Result<()>) -> Result<()> {
+    stop.context("failed to stop VM before saving disk state")?;
+    let status = sync.context("guest sync failed before saving disk state")?;
+    anyhow::ensure!(
+        status == 0,
+        "guest sync exited with {status} before saving disk state"
+    );
+    Ok(())
+}
+
+// A CAS checkpoint uses a throwaway placeholder. Never create that
+// placeholder at a named disk path, which would truncate an existing disk.
+fn disk_backend(indexed: bool, storage: &str, persist: bool, archive: bool) -> Result<bool> {
+    let cas = indexed || matches!(storage, "cas" | "nbd");
+    anyhow::ensure!(
+        !(persist && cas),
+        "--persist requires a direct disk and cannot use a CAS checkpoint"
+    );
+    anyhow::ensure!(
+        !archive || cas,
+        "a required S3 archive needs HANZO_VM_STORAGE=cas on a supported backend"
+    );
+    Ok(cas)
 }
 
 /// Pure string validation — no filesystem access. Separated from `parse_mount_spec`
@@ -777,6 +921,27 @@ fn parse_port_mapping(s: &str) -> Result<PortMapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_requires_sync_and_stop() {
+        assert!(finish_checkpoint(Ok(0), Ok(())).is_ok());
+        assert!(finish_checkpoint(Ok(1), Ok(())).is_err());
+        assert!(finish_checkpoint(Err(anyhow::anyhow!("guest disconnected")), Ok(())).is_err());
+        assert!(finish_checkpoint(Ok(0), Err(anyhow::anyhow!("stop failed"))).is_err());
+    }
+
+    #[test]
+    fn named_disks_and_required_archives_cannot_change_backends() {
+        assert!(!disk_backend(false, "", true, false).unwrap());
+        assert!(disk_backend(true, "direct", true, false).is_err());
+        for mode in ["cas", "nbd"] {
+            assert!(disk_backend(false, mode, true, false).is_err());
+            assert!(disk_backend(false, mode, false, true).unwrap());
+        }
+        assert!(disk_backend(true, "", false, true).unwrap());
+        assert!(disk_backend(false, "direct", false, true).is_err());
+        assert!(disk_backend(false, "", true, true).is_err());
+    }
 
     #[test]
     fn mount_defaults_to_read_only() {

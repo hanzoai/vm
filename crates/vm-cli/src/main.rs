@@ -54,10 +54,34 @@ fn main() -> Result<()> {
             vm,
             from,
             persist,
+            restore,
             console,
             stdio,
             command,
         } => {
+            if let Some(ref snap_dir) = restore {
+                let code = if stdio {
+                    stdio::run_stdio_restored(snap_dir)?
+                } else {
+                    let cmd = if !command.is_empty() {
+                        command
+                    } else {
+                        vec!["/bin/sh".to_string()]
+                    };
+                    boot::trace_boot("restore start");
+                    let sb = vm::Sandbox::from_snapshot(snap_dir)?;
+                    sb.wait_ready()?;
+                    boot::trace_boot("guest vsock ready");
+                    let mut out = std::io::stdout();
+                    let mut err = std::io::stderr();
+                    let code = sb.exec(&cmd, &mut out, &mut err)?;
+                    boot::trace_boot("command done");
+                    let _ = sb.stop();
+                    boot::trace_boot("vm stopped");
+                    code
+                };
+                process::exit(code);
+            }
             let cfg = load_config(vm.config.as_deref())?;
 
             // Command resolution: CLI args > config > default /bin/sh
@@ -91,8 +115,9 @@ fn main() -> Result<()> {
                 boot::run_command(&prepared, &command).map(|r| r.exit_code)
             };
 
-            // Never delete a persistent named disk; only clean ephemeral work copies.
-            if !prepared.persist {
+            // Never delete a persistent named disk or the shared source image;
+            // only clean ephemeral per-run working copies.
+            if !prepared.persist && prepared.work_rootfs != prepared.plan.source_rootfs {
                 let _ = std::fs::remove_file(&prepared.work_rootfs);
             }
             let _ = std::fs::remove_dir_all(&prepared.instance_dir);
@@ -191,12 +216,50 @@ fn main() -> Result<()> {
             }
             CheckpointCommands::List => checkpoint::list()?,
             CheckpointCommands::Delete { name } => checkpoint::delete(&name)?,
-            CheckpointCommands::Push { name: _ } => {
-                anyhow::bail!("checkpoint push is not yet implemented")
-            }
-            CheckpointCommands::Pull { name: _ } => {
-                anyhow::bail!("checkpoint pull is not yet implemented")
-            }
+            CheckpointCommands::Push {
+                name,
+                owner,
+                workload,
+                disk,
+                snapshot_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            } => checkpoint::push(checkpoint::PushArgs {
+                name,
+                owner,
+                workload,
+                disk,
+                snapshot_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            })?,
+            CheckpointCommands::Pull {
+                name,
+                owner,
+                workload,
+                restore_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            } => checkpoint::pull(checkpoint::PullArgs {
+                name,
+                owner,
+                workload,
+                restore_dir,
+                image_digest,
+                holder,
+                credential_epoch,
+                concurrency,
+                json,
+            })?,
         },
         Commands::Resize {
             checkpoint,
@@ -212,6 +275,7 @@ fn main() -> Result<()> {
 
 /// Run the VM in raw serial console mode (for debugging).
 fn run_console(prepared: &boot::PreparedVm) -> Result<i32> {
+    anyhow::ensure!(!prepared.use_cas, "console mode requires a direct disk");
     eprintln!("hanzo-vm: kernel={}", prepared.kernel_path);
     eprintln!("hanzo-vm: rootfs={} (work copy)", prepared.work_rootfs);
     eprintln!(

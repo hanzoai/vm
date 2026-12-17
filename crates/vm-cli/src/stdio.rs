@@ -376,20 +376,36 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
         None
     };
 
+    serve_stdio_loop(sandbox, out, Some(prepared), secret_env, Some(launch))
+}
+
+pub(crate) fn run_stdio_restored(snap_dir: &std::path::Path) -> Result<i32> {
+    let out: SharedWriter = Arc::new(Mutex::new(io::stdout()));
+    let sandbox = Arc::new(Sandbox::from_snapshot(snap_dir)?);
+    serve_stdio_loop(sandbox, out, None, HashMap::new(), None)
+}
+
+fn serve_stdio_loop(
+    sandbox: Arc<Sandbox>,
+    out: SharedWriter,
+    prepared: Option<&PreparedVm>,
+    secret_env: HashMap<String, String>,
+    launch: Option<&vm_measure::Log>,
+) -> Result<i32> {
     // Event channel: background threads -> main loop
     let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
 
-    // What was booted, before anything is said about it running. The driver of
-    // this stdio wire is the one that knows what it then deploys, so it gets
-    // the launch half of the measurement and extends the rest itself.
-    send_json_shared(
-        &out,
-        &JsonRpcNotification {
-            jsonrpc: "2.0",
-            method: "measurement",
-            params: Some(launch),
-        },
-    )?;
+    // What was booted, before anything is said about it running.
+    if let Some(launch) = launch {
+        send_json_shared(
+            &out,
+            &JsonRpcNotification {
+                jsonrpc: "2.0",
+                method: "measurement",
+                params: Some(launch),
+            },
+        )?;
+    }
 
     // `ready` says the guest answers, not that the VMM started. The two are
     // the same on an idle host and seconds apart on a busy one, and a driver
@@ -741,7 +757,16 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
                         continue;
                     }
                 };
-                handle_checkpoint(&sandbox, prepared, req.id, &params.name, &out)?;
+                match prepared {
+                    Some(p) => handle_checkpoint(&sandbox, p, req.id, &params.name, &out)?,
+                    None => send_error_shared(
+                        &out,
+                        req.id,
+                        SERVER_ERROR,
+                        "disk checkpoint requires a booted rootfs (use snapshot for restored VMs)"
+                            .into(),
+                    )?,
+                }
                 return Ok(stop(&sandbox, event_tx));
             }
 
@@ -979,7 +1004,7 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
         }
     }
 
-    if prepared.sync_before_stop && sandbox.state() == vm::VmState::Running {
+    if prepared.is_some_and(|p| p.sync_before_stop) && sandbox.state() == vm::VmState::Running {
         let _ = sandbox.exec(&["sync"], &mut io::sink(), &mut io::sink());
     }
     Ok(stop(&sandbox, event_tx))

@@ -184,6 +184,7 @@ impl Pending {
 
     /// A place for one more unproven peer, or `None` when they are all taken.
     pub fn take(&'static self) -> Option<Slot> {
+        #[allow(deprecated)]
         self.open
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.limit).then_some(n + 1)

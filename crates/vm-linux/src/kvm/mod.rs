@@ -59,6 +59,7 @@ pub struct VmCreateConfig {
     pub serial_read_fd: Option<i32>,
     pub disk_path: Option<String>,
     pub disk_read_only: bool,
+    pub disk_ephemeral: bool,
     pub network_fd: Option<i32>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
@@ -144,8 +145,12 @@ impl KvmVm {
 
         // Virtio block
         if let Some(ref disk_path) = config.disk_path {
-            let blk = BlockBackend::new(disk_path, config.disk_read_only)
-                .map_err(|e| VzError::new(format!("failed to open disk: {}", e)))?;
+            let blk = BlockBackend::new_with_mode(
+                disk_path,
+                config.disk_read_only,
+                config.disk_ephemeral,
+            )
+            .map_err(|e| VzError::new(format!("failed to open disk: {}", e)))?;
             let spi = VIRTIO_SPI_BASE + virtio_idx;
             let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
             bus.add(

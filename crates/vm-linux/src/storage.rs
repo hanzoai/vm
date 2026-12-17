@@ -22,11 +22,15 @@ pub trait StorageAttachment {
     fn disk_path(&self) -> Option<&str>;
     fn nbd_uri(&self) -> Option<&str>;
     fn is_read_only(&self) -> bool;
+    fn is_ephemeral(&self) -> bool {
+        false
+    }
 }
 
 pub struct DiskImageAttachment {
     pub(crate) path: String,
     pub(crate) read_only: bool,
+    pub(crate) ephemeral: bool,
 }
 
 impl DiskImageAttachment {
@@ -34,6 +38,7 @@ impl DiskImageAttachment {
         Ok(DiskImageAttachment {
             path: path.to_string(),
             read_only,
+            ephemeral: false,
         })
     }
 
@@ -41,9 +46,13 @@ impl DiskImageAttachment {
         path: &str,
         read_only: bool,
         _caching_mode: DiskImageCachingMode,
-        _sync_mode: DiskImageSynchronizationMode,
+        sync_mode: DiskImageSynchronizationMode,
     ) -> Result<Self> {
-        Self::new(path, read_only)
+        Ok(DiskImageAttachment {
+            path: path.to_string(),
+            read_only,
+            ephemeral: !read_only && matches!(sync_mode, DiskImageSynchronizationMode::None),
+        })
     }
 }
 
@@ -56,6 +65,9 @@ impl StorageAttachment for DiskImageAttachment {
     }
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+    fn is_ephemeral(&self) -> bool {
+        self.ephemeral
     }
 }
 
@@ -94,11 +106,15 @@ impl StorageAttachment for NbdAttachment {
 pub trait StorageDevice {
     fn get_disk_path(&self) -> Option<&str>;
     fn get_read_only(&self) -> bool;
+    fn get_ephemeral(&self) -> bool {
+        false
+    }
 }
 
 pub struct VirtioBlockDevice {
     pub(crate) path: Option<String>,
     pub(crate) read_only: bool,
+    pub(crate) ephemeral: bool,
 }
 
 impl VirtioBlockDevice {
@@ -106,6 +122,7 @@ impl VirtioBlockDevice {
         VirtioBlockDevice {
             path: attachment.disk_path().map(|s| s.to_string()),
             read_only: attachment.is_read_only(),
+            ephemeral: attachment.is_ephemeral(),
         }
     }
 }
@@ -116,5 +133,8 @@ impl StorageDevice for VirtioBlockDevice {
     }
     fn get_read_only(&self) -> bool {
         self.read_only
+    }
+    fn get_ephemeral(&self) -> bool {
+        self.ephemeral
     }
 }

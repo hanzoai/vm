@@ -40,6 +40,57 @@ The first `hanzo-vm run` downloads the
 guest image (kernel, initramfs, root filesystem) from the matching GitHub
 release into `~/.hanzo/vm`; set `HANZO_VM_HOME` to put it elsewhere.
 
+## Local disk checkpoints and S3
+
+On macOS, set `HANZO_VM_STORAGE=cas` to enable chunk storage over NBD.
+Both Linux backends currently reject NBD attachments and require direct
+disk mode. The named disk option `--persist` and console mode also
+require direct disks. Combining either with a CAS checkpoint or the
+CAS backend fails before guest startup. The optional `HANZO_VM_S3_ENDPOINT` and
+`HANZO_VM_S3_BUCKET` configure an archive for changed chunks.
+`HANZO_VM_S3_WRITE_MODE=best-effort` is the default. With
+`HANZO_VM_S3_WRITE_MODE=required`, direct disk mode is refused,
+CAS startup requires an endpoint,
+and a flush or checkpoint fails if an updated chunk lacks an archive
+acknowledgement. Backing reads use the host page cache and write no
+chunks. An aligned full-chunk overwrite skips the read of old data.
+
+Keep the index, parent indexes and backing image locally. Even in
+required mode the archive contains only chunks. It does not publish a
+portable checkpoint or capture RAM or device state.
+
+## Portable encrypted S3 suspend and fenced second-host restore
+
+To publish a portable, AES-256-GCM encrypted checkpoint (or full x86_64
+Cloud Hypervisor memory+device+disk suspend) to native S3 with Quasar
+fencing and generation certification, set `HANZO_VM_S3_ENDPOINT`,
+`HANZO_VM_S3_BUCKET`, S3 credentials, and `HANZO_VM_SEAL_KEY` (plus
+optional `HANZO_VM_QUASAR_ENDPOINT` to use an external Quasar service
+instead of native S3 `If-None-Match: *` fencing):
+
+```sh
+# Push a portable disk-only checkpoint (certified in Quasar)
+hanzo-vm checkpoint push myenv --owner org1 --json
+
+# Push a full live memory+device+disk snapshot captured on x86_64
+hanzo-vm checkpoint push myenv --owner org1 --disk ~/.hanzo/vm/disks/myenv.ext4 --snapshot-dir /tmp/snap --json
+
+# Pull on a second host: fences the previous writer at round+1, verifies bindings & lineage
+hanzo-vm checkpoint pull myenv --owner org1 --json
+hanzo-vm run --from myenv -- uname -a
+
+# Full-suspend restore on a compatible x86_64 second host
+hanzo-vm checkpoint pull myenv --owner org1 --restore-dir /tmp/restored-snap --json
+hanzo-vm run --restore /tmp/restored-snap -- uname -a
+```
+
+Dirty chunks upload with bounded concurrency (`HANZO_VM_S3_CONCURRENCY`,
+default `8`) without holding global write locks across remote I/O. The
+sealed manifest is published last after all chunks are acknowledged, and
+the generation is certified in Quasar only after manifest publication.
+Disk-only checkpoints and full memory+device suspends are explicitly
+labeled in both manifest metadata and CLI output.
+
 ## Linux hosts
 
 Both Linux backends need read/write access to `/dev/kvm` (membership in the
@@ -197,6 +248,35 @@ hanzo-vm checkpoint create myenv2 --from myenv --allow-net -- sh -c 'pip install
 # List and delete
 hanzo-vm checkpoint list
 hanzo-vm checkpoint delete myenv
+```
+
+### Boot benchmark
+
+Run this on a Linux host with read/write access to `/dev/kvm` or on Apple
+Silicon macOS. Install Python 3 and `/usr/bin/time` (GNU time on Linux).
+A source build also needs CMake, a C/C++ compiler, and libclang with its headers.
+
+```sh
+cargo build --release --locked
+cargo test --locked
+python3 scripts/benchmark-boot.py --binary ./target/release/hanzo-vm --warmups 10 --runs 100 --pause-resume-runs 20 > boot.csv
+```
+
+The harness records each lifecycle mode separately so disk-backed reboots are
+never conflated with live memory restore:
+
+- `cold`: fresh cold-boot from the base rootfs image.
+- `disk_checkpoint_reboot`: fresh cold-boot from a saved `--from` disk checkpoint (verified by a rootfs marker file).
+- `memory_snapshot_restore`: live memory+device snapshot restore via `hanzo-vm run --restore <dir>` (supported on Linux x86_64 Cloud Hypervisor; explicitly reported as `unavailable` elsewhere).
+- `in_place_pause_resume`: live VM `pause` -> `resume` -> `exec` latency over `--stdio` JSON-RPC (when `--pause-resume-runs > 0`).
+
+Raw per-iteration samples go to stdout as CSV (`guest_ready_ms`, `command_done_ms`,
+`stop_reclaim_ms`, `wall_ms`, `peak_child_rss_bytes`). Per-mode `p50`/`p95`/`p99`,
+failed run counts, and host metadata go to stderr (and optionally `--json-out`).
+The harness unit tests run without `/dev/kvm`:
+
+```sh
+python3 -m unittest scripts/test_benchmark_boot.py
 ```
 
 ### Measurement

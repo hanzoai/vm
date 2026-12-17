@@ -1,7 +1,7 @@
 use std::net::TcpStream;
 use std::os::unix::io::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 
@@ -24,6 +24,7 @@ pub struct VirtualMachine {
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl VirtualMachine {
@@ -35,6 +36,7 @@ impl VirtualMachine {
         let (state_tx, state_rx) = bounded(4);
         let running = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
         let create_config = kvm::VmCreateConfig {
             cpu_count: inner.cpu_count,
@@ -46,6 +48,7 @@ impl VirtualMachine {
             serial_read_fd: inner.serial_read_fd,
             disk_path: inner.disk_path.clone(),
             disk_read_only: inner.disk_read_only,
+            disk_ephemeral: inner.disk_ephemeral,
             network_fd: inner.network_fd,
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,
@@ -58,6 +61,7 @@ impl VirtualMachine {
             state_rx,
             running,
             paused,
+            stop_signal,
         }
     }
 
@@ -79,16 +83,23 @@ impl VirtualMachine {
         // Notify state change
         let _ = self.state_tx.try_send(VmState::Running);
 
-        // Spawn a monitor thread that watches the running flag
+        // Spawn a monitor thread woken immediately via Condvar on stop(),
+        // with a lightweight fallback wait for guest-initiated poweroff.
         let running = kvm_vm.running.clone();
         let state_tx = self.state_tx.clone();
         let vm_running = self.running.clone();
+        let stop_signal = self.stop_signal.clone();
+        *stop_signal.0.lock().unwrap() = false;
         std::thread::Builder::new()
             .name("hanzo-vm-monitor".into())
             .spawn(move || {
-                // Poll until vCPUs stop
-                while running.load(Ordering::Acquire) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                let (lock, cvar) = &*stop_signal;
+                let mut stopped = lock.lock().unwrap();
+                while running.load(Ordering::Acquire) && !*stopped {
+                    let (next, _) = cvar
+                        .wait_timeout(stopped, std::time::Duration::from_millis(10))
+                        .unwrap();
+                    stopped = next;
                 }
                 vm_running.store(false, Ordering::Release);
                 let _ = state_tx.try_send(VmState::Stopped);
@@ -105,6 +116,11 @@ impl VirtualMachine {
         }
         self.running.store(false, Ordering::Release);
         self.paused.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
         let _ = self.state_tx.try_send(VmState::Stopped);
         Ok(())
     }
@@ -211,13 +227,16 @@ impl VirtualMachine {
                 return Err(VzError::new(format!("vsock connect failed: {}", errno)));
             }
 
-            // Wait for connect to complete with 2s timeout
+            // Wait for connect to complete with a 100ms timeout per probe.
+            // Local KVM vhost-vsock SYN/ACK completes in <1ms; a 2000ms wait
+            // turns a single dropped probe during guest kernel init into a 2-4.6s
+            // boot outlier.
             let mut pfd = libc::pollfd {
                 fd: sock,
                 events: libc::POLLOUT,
                 revents: 0,
             };
-            let poll_ret = unsafe { libc::poll(&mut pfd, 1, 2000) };
+            let poll_ret = unsafe { libc::poll(&mut pfd, 1, 100) };
             if poll_ret <= 0 {
                 unsafe { libc::close(sock) };
                 return Err(VzError::new("vsock connect timed out"));
@@ -282,6 +301,7 @@ mod tests {
             state_rx,
             running: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
         };
         assert!(!vm.can_start());
         assert_eq!(vm.state(), VmState::Error);
