@@ -10,7 +10,7 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::error::{Result, VzError};
 use crate::net_backend;
 
 const GUEST_CID: u32 = 3;
+static VM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmState {
@@ -51,6 +52,7 @@ pub struct VirtualMachine {
     state_tx: Sender<VmState>,
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 /// Locate a helper binary on PATH or in `~/.local/bin`.
@@ -97,13 +99,14 @@ impl VirtualMachine {
         let inner = config.inner.borrow().clone();
         let serial_in = inner.serial_read_fd.and_then(dup_owned);
         let serial_out = inner.serial_write_fd.and_then(dup_owned);
-        let (state_tx, state_rx) = bounded(1);
+        let (state_tx, state_rx) = bounded(4);
 
-        // Sockets live in a private per-pid directory, removed on drop.
+        // Sockets live in a private per-instance directory, removed on drop.
         // Never next to the disk: a throwaway disk may sit in a directory
         // shared between instances (tmpfs), and colliding API sockets stop
         // cloud-hypervisor from starting at all.
-        let run_dir = std::env::temp_dir().join(format!("hanzo-vm-{}", std::process::id()));
+        let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_dir = std::env::temp_dir().join(format!("hanzo-vm-{}-{}", std::process::id(), seq));
         let _ = std::fs::create_dir_all(&run_dir);
 
         let api_socket = run_dir.join("ch-api.sock").to_string_lossy().into_owned();
@@ -121,6 +124,7 @@ impl VirtualMachine {
             state_tx,
             state_rx,
             running: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -326,6 +330,7 @@ impl VirtualMachine {
         }
 
         self.running.store(false, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Stopped);
         Ok(())
     }
@@ -349,12 +354,14 @@ impl VirtualMachine {
     /// suspend that costs nothing: nothing is written and nothing is freed.
     pub fn pause(&self) -> Result<()> {
         api::put(&self.api_socket, "vm.pause", None)?;
+        self.paused.store(true, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Paused);
         Ok(())
     }
 
     pub fn resume(&self) -> Result<()> {
         api::put(&self.api_socket, "vm.resume", None)?;
+        self.paused.store(false, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Running);
         Ok(())
     }
@@ -370,7 +377,9 @@ impl VirtualMachine {
     pub fn snapshot(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)
             .map_err(|e| VzError::new(format!("snapshot dir {}: {}", dir.display(), e)))?;
-        self.pause()?;
+        if !self.paused.load(Ordering::Acquire) {
+            self.pause()?;
+        }
         api::put(
             &self.api_socket,
             "vm.snapshot",
@@ -386,21 +395,53 @@ impl VirtualMachine {
     /// the same state snapshot left it in, so resuming is the caller's move and
     /// the round trip is symmetric.
     pub fn restore(&self, dir: &Path) -> Result<()> {
+        if self.ch_pid.lock().unwrap().is_none() {
+            let ch_bin = find_binary("cloud-hypervisor")
+                .ok_or_else(|| VzError::new("cloud-hypervisor not found on PATH or in ~/.local/bin"))?;
+            let _ = std::fs::remove_file(&self.api_socket);
+            let mut child = Command::new(&ch_bin)
+                .arg("--api-socket")
+                .arg(format!("path={}", self.api_socket))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| VzError::new(format!("spawn cloud-hypervisor: {}", e)))?;
+            if !wait_for_socket(&self.api_socket, Duration::from_secs(5)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VzError::new("cloud-hypervisor API socket did not appear"));
+            }
+            *self.ch_pid.lock().unwrap() = Some(child.id() as i32);
+            let running = self.running.clone();
+            let paused = self.paused.clone();
+            let state_tx = self.state_tx.clone();
+            std::thread::Builder::new()
+                .name("hanzo-vm-monitor".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                    running.store(false, Ordering::Release);
+                    paused.store(false, Ordering::Release);
+                    let _ = state_tx.try_send(VmState::Stopped);
+                })
+                .map_err(|e| VzError::new(format!("spawn monitor thread: {}", e)))?;
+        }
         api::put(
             &self.api_socket,
             "vm.restore",
             Some(&serde_json::json!({ "source_url": format!("file://{}", dir.display()) }).to_string()),
         )?;
         self.running.store(true, Ordering::Release);
+        self.paused.store(true, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Paused);
         Ok(())
     }
 
     pub fn can_pause(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running.load(Ordering::Acquire) && !self.paused.load(Ordering::Acquire)
     }
     pub fn can_resume(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running.load(Ordering::Acquire) && self.paused.load(Ordering::Acquire)
     }
 
     pub fn can_request_stop(&self) -> bool {
@@ -455,7 +496,11 @@ impl VirtualMachine {
 
     pub fn state(&self) -> VmState {
         if self.running.load(Ordering::Acquire) {
-            VmState::Running
+            if self.paused.load(Ordering::Acquire) {
+                VmState::Paused
+            } else {
+                VmState::Running
+            }
         } else {
             VmState::Stopped
         }

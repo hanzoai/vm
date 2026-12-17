@@ -30,6 +30,10 @@ mod method {
     pub const COPY: &str = "copy";
     pub const CHMOD: &str = "chmod";
     pub const ATTEST: &str = "attest";
+    pub const PAUSE: &str = "pause";
+    pub const RESUME: &str = "resume";
+    pub const SNAPSHOT: &str = "snapshot";
+    pub const STATE: &str = "state";
 }
 
 // JSON-RPC 2.0 error codes
@@ -171,6 +175,18 @@ struct WriteFileParams {
 #[derive(Deserialize)]
 struct CheckpointParams {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotParams {
+    dir: String,
+}
+
+#[derive(Serialize)]
+struct StateResultPayload {
+    state: &'static str,
+    can_pause: bool,
+    can_resume: bool,
 }
 
 /// The 64 bytes a hardware report is taken over, in the hex a measurement
@@ -904,6 +920,54 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
                 }
             }
 
+            method::PAUSE => match sandbox.pause() {
+                Ok(()) => send_result_shared(&out, req.id, EmptyResult {})?,
+                Err(e) => send_error_shared(&out, req.id, SERVER_ERROR, format!("{}", e))?,
+            },
+
+            method::RESUME => match sandbox.resume() {
+                Ok(()) => send_result_shared(&out, req.id, EmptyResult {})?,
+                Err(e) => send_error_shared(&out, req.id, SERVER_ERROR, format!("{}", e))?,
+            },
+
+            method::SNAPSHOT => {
+                let params: SnapshotParams = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error_shared(
+                            &out,
+                            req.id,
+                            INVALID_PARAMS,
+                            format!("invalid params: {}", e),
+                        )?;
+                        continue;
+                    }
+                };
+                match sandbox.snapshot(std::path::Path::new(&params.dir)) {
+                    Ok(()) => send_result_shared(&out, req.id, EmptyResult {})?,
+                    Err(e) => send_error_shared(&out, req.id, SERVER_ERROR, format!("{}", e))?,
+                }
+            }
+
+            method::STATE => {
+                let st = match sandbox.state() {
+                    vm::VmState::Running => "running",
+                    vm::VmState::Paused => "paused",
+                    vm::VmState::Stopped => "stopped",
+                    vm::VmState::Error => "error",
+                    _ => "unknown",
+                };
+                send_result_shared(
+                    &out,
+                    req.id,
+                    StateResultPayload {
+                        state: st,
+                        can_pause: sandbox.can_pause(),
+                        can_resume: sandbox.can_resume(),
+                    },
+                )?;
+            }
+
             _ => {
                 send_error_shared(
                     &out,
@@ -915,6 +979,9 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
         }
     }
 
+    if prepared.sync_before_stop && sandbox.state() == vm::VmState::Running {
+        let _ = sandbox.exec(&["sync"], &mut io::sink(), &mut io::sink());
+    }
     Ok(stop(&sandbox, event_tx))
 }
 

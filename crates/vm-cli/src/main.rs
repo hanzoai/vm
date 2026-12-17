@@ -32,6 +32,7 @@ fn main() -> Result<()> {
         Commands::Run {
             vm,
             from,
+            persist,
             console,
             stdio,
             command,
@@ -58,7 +59,8 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let prepared = boot::prepare_vm(plan, !stdio && !console)?;
+            let prepared =
+                boot::prepare_vm_with_persist(plan, !stdio && !console, persist.as_deref())?;
 
             let result = if let Some(launch) = &launch {
                 stdio::run_stdio(&prepared, launch)
@@ -68,9 +70,10 @@ fn main() -> Result<()> {
                 boot::run_command(&prepared, &command).map(|r| r.exit_code)
             };
 
-            // The work rootfs may live outside the instance dir (tmpfs);
-            // a no-op when the discard path already unlinked it.
-            let _ = std::fs::remove_file(&prepared.work_rootfs);
+            // Never delete a persistent named disk; only clean ephemeral work copies.
+            if !prepared.persist {
+                let _ = std::fs::remove_file(&prepared.work_rootfs);
+            }
             let _ = std::fs::remove_dir_all(&prepared.instance_dir);
             boot::trace_boot("instance dir removed");
             process::exit(result?);

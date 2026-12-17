@@ -5,7 +5,7 @@ pub mod virtio_fs;
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use std::os::unix::thread::JoinHandleExt;
 
@@ -25,6 +25,11 @@ use kvm_bindings::{KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CTRL};
 // VM creation
 // ===========================================================================
 
+struct PauseState {
+    requested: bool,
+    parked: usize,
+}
+
 pub struct KvmVm {
     #[allow(dead_code)]
     pub kvm: Kvm,
@@ -36,6 +41,8 @@ pub struct KvmVm {
     pub vcpus: Vec<VcpuFd>,
     pub vcpu_threads: Vec<std::thread::JoinHandle<()>>,
     pub running: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    pause_sync: Arc<(Mutex<PauseState>, Condvar)>,
     pub guest_cid: u64,
     #[allow(dead_code)]
     _gic: DeviceFd,
@@ -259,6 +266,14 @@ impl KvmVm {
             vcpus,
             vcpu_threads: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
+            pause_flag: Arc::new(AtomicBool::new(false)),
+            pause_sync: Arc::new((
+                Mutex::new(PauseState {
+                    requested: false,
+                    parked: 0,
+                }),
+                Condvar::new(),
+            )),
             guest_cid,
             _gic: gic,
         })
@@ -271,19 +286,75 @@ impl KvmVm {
         for vcpu in vcpus {
             let bus = self.bus.clone();
             let running = self.running.clone();
+            let pause_flag = self.pause_flag.clone();
+            let pause_sync = self.pause_sync.clone();
 
             self.vcpu_threads.push(
                 std::thread::Builder::new()
                     .name("vm-vcpu".into())
-                    .spawn(move || vcpu_run_loop(vcpu, bus, running))
+                    .spawn(move || vcpu_run_loop(vcpu, bus, running, pause_flag, pause_sync))
                     .map_err(|e| VzError::new(format!("failed to spawn vCPU: {}", e)))?,
             );
         }
         Ok(())
     }
 
+    /// Park every vCPU thread out of KVM_RUN without tearing down memory or devices.
+    pub fn pause(&mut self) -> Result<(), VzError> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(VzError::new("VM is not running"));
+        }
+        let total = self.vcpu_threads.len();
+        {
+            let (lock, _) = &*self.pause_sync;
+            let mut st = lock.lock().unwrap();
+            if st.requested && st.parked == total {
+                return Ok(());
+            }
+            st.requested = true;
+        }
+        self.pause_flag.store(true, Ordering::Release);
+        for handle in &self.vcpu_threads {
+            unsafe {
+                libc::pthread_kill(handle.as_pthread_t() as libc::pthread_t, libc::SIGRTMIN());
+            }
+        }
+        let (lock, cvar) = &*self.pause_sync;
+        let mut st = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while st.parked < total && self.running.load(Ordering::Acquire) {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(VzError::new("timed out waiting for vCPUs to pause"));
+            }
+            let (next, _) = cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+        Ok(())
+    }
+
+    /// Unpark paused vCPU threads so guest execution continues immediately.
+    pub fn resume(&mut self) -> Result<(), VzError> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(VzError::new("VM is not running"));
+        }
+        self.pause_flag.store(false, Ordering::Release);
+        let (lock, cvar) = &*self.pause_sync;
+        let mut st = lock.lock().unwrap();
+        st.requested = false;
+        cvar.notify_all();
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.pause_flag.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.pause_sync;
+            let mut st = lock.lock().unwrap();
+            st.requested = false;
+            cvar.notify_all();
+        }
         // Send a signal to unblock KVM_RUN on each vCPU thread
         for handle in &self.vcpu_threads {
             unsafe {
@@ -549,8 +620,14 @@ fn generate_fdt(
 // vCPU run loop
 // ===========================================================================
 
-fn vcpu_run_loop(mut vcpu: VcpuFd, bus: Arc<Mutex<MmioBus>>, running: Arc<AtomicBool>) {
-    // Install empty handler for SIGRTMIN so KVM_RUN returns EINTR on stop
+fn vcpu_run_loop(
+    mut vcpu: VcpuFd,
+    bus: Arc<Mutex<MmioBus>>,
+    running: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    pause_sync: Arc<(Mutex<PauseState>, Condvar)>,
+) {
+    // Install empty handler for SIGRTMIN so KVM_RUN returns EINTR on pause/stop
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = empty_signal_handler as *const () as usize;
@@ -559,6 +636,19 @@ fn vcpu_run_loop(mut vcpu: VcpuFd, bus: Arc<Mutex<MmioBus>>, running: Arc<Atomic
     }
 
     while running.load(Ordering::Acquire) {
+        if pause_flag.load(Ordering::Acquire) {
+            let (lock, cvar) = &*pause_sync;
+            let mut st = lock.lock().unwrap();
+            if st.requested && running.load(Ordering::Acquire) {
+                st.parked += 1;
+                cvar.notify_all();
+                while st.requested && running.load(Ordering::Acquire) {
+                    st = cvar.wait(st).unwrap();
+                }
+                st.parked -= 1;
+                continue;
+            }
+        }
         match vcpu.run() {
             Ok(exit_reason) => {
                 use kvm_ioctls::VcpuExit;

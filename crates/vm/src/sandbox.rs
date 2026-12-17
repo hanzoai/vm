@@ -274,6 +274,58 @@ impl Sandbox {
             .map_err(|e| anyhow::anyhow!("Failed to stop VM: {}", e))
     }
 
+    pub fn pause(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.vm
+                .pause()
+                .map_err(|e| anyhow::anyhow!("Failed to pause VM: {}", e))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("pause is not implemented on this backend")
+        }
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.vm
+                .resume()
+                .map_err(|e| anyhow::anyhow!("Failed to resume VM: {}", e))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("resume is not implemented on this backend")
+        }
+    }
+
+    pub fn can_pause(&self) -> bool {
+        self.vm.can_pause()
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.vm.can_resume()
+    }
+
+    pub fn state(&self) -> VmState {
+        self.vm.state()
+    }
+
+    pub fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.vm
+                .snapshot(dir)
+                .map_err(|e| anyhow::anyhow!("Failed to snapshot VM: {}", e))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = dir;
+            bail!("live memory snapshot is currently supported on linux x86_64 (use checkpoint for disk snapshots)")
+        }
+    }
+
     /// Block until the guest control server accepts vsock connections.
     /// Block until the guest's vsock server answers.
     ///

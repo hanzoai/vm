@@ -77,8 +77,10 @@ pub(crate) struct PreparedVm {
     /// The work rootfs is thrown away when the VM stops: attach it without
     /// host durability and unlink it while the VM holds it open, so teardown
     /// deletes nothing. Set only by plain `run` — never for checkpoint
-    /// creation or stdio mode, which read the disk back after the VM stops.
+    /// creation, persistent disks, or stdio mode.
     pub discard_disk: bool,
+    /// Persistent named disk kept on disk after exit (never deleted on stop).
+    pub persist: bool,
 }
 
 /// A prepared VM answers for its plan: `prepared.cpus` is the plan's, and
@@ -223,39 +225,60 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
 /// `run`): it is unlinked while the VM holds it open, never read back, and on
 /// Linux may live on tmpfs when the data dir cannot reflink.
 pub(crate) fn prepare_vm(plan: Plan, discard: bool) -> Result<PreparedVm> {
+    prepare_vm_with_persist(plan, discard, None)
+}
+
+pub(crate) fn prepare_vm_with_persist(
+    plan: Plan,
+    discard: bool,
+    persist_name: Option<&str>,
+) -> Result<PreparedVm> {
     let (verbose, disk_size) = (plan.verbose, plan.disk_size);
     let data_dir = vm::default_data_dir();
     // Create per-instance working copy (clean any stale dir from PID reuse)
     let instance_dir = format!("{}/instances/{}", data_dir, std::process::id());
     let _ = std::fs::remove_dir_all(&instance_dir);
     std::fs::create_dir_all(&instance_dir)?;
-    let mut work_rootfs = format!("{}/rootfs.ext4", instance_dir);
+
+    let (mut work_rootfs, persist) = if let Some(name) = persist_name {
+        vm::validate_checkpoint_name(name).map_err(|e| anyhow::anyhow!(e))?;
+        let disks_dir = format!("{}/disks", data_dir);
+        std::fs::create_dir_all(&disks_dir)?;
+        (format!("{}/{}.ext4", disks_dir, name), true)
+    } else {
+        (format!("{}/rootfs.ext4", instance_dir), false)
+    };
     trace_boot("prepare: instance dir ready");
 
     // CAS checkpoints don't need a file copy — the NBD server reads from the chunk store.
-    // We still need a rootfs file for the VM builder (kernel cmdline root=), but it can be
-    // a dummy for CAS mode since I/O goes through NBD.
+    // Persistent disks clone once on first creation and boot in-place on subsequent starts.
     if plan.cas_index.is_none() {
-        if verbose {
-            eprintln!("hanzo-vm: creating working copy...");
-        }
-        clone_rootfs(
-            &plan.source_rootfs,
-            &mut work_rootfs,
-            discard,
-            disk_size * 1024 * 1024,
-        )?;
-        // The clone is a fresh vnode: its pages are cold even when the source
-        // is cached, and the guest's root mount pays for that in disk reads.
-        // Warm it sequentially while the VM is being configured and started.
-        let warm_path = work_rootfs.clone();
-        std::thread::spawn(move || {
-            if let Ok(f) = std::fs::File::open(&warm_path) {
-                let mut reader = std::io::BufReader::with_capacity(1 << 20, f);
-                let mut sink = std::io::sink();
-                let _ = std::io::copy(&mut reader, &mut sink);
+        if persist && std::path::Path::new(&work_rootfs).exists() {
+            if verbose {
+                eprintln!("hanzo-vm: reusing persistent disk {}", work_rootfs);
             }
-        });
+        } else {
+            if verbose {
+                eprintln!("hanzo-vm: creating working copy...");
+            }
+            clone_rootfs(
+                &plan.source_rootfs,
+                &mut work_rootfs,
+                discard && !persist,
+                disk_size * 1024 * 1024,
+            )?;
+            // The clone is a fresh vnode: its pages are cold even when the source
+            // is cached, and the guest's root mount pays for that in disk reads.
+            // Warm it sequentially while the VM is being configured and started.
+            let warm_path = work_rootfs.clone();
+            std::thread::spawn(move || {
+                if let Ok(f) = std::fs::File::open(&warm_path) {
+                    let mut reader = std::io::BufReader::with_capacity(1 << 20, f);
+                    let mut sink = std::io::sink();
+                    let _ = std::io::copy(&mut reader, &mut sink);
+                }
+            });
+        }
     } else {
         // Create a minimal placeholder so the VM builder doesn't fail
         std::fs::File::create(&work_rootfs)?;
@@ -283,8 +306,9 @@ pub(crate) fn prepare_vm(plan: Plan, discard: bool) -> Result<PreparedVm> {
         plan,
         instance_dir,
         work_rootfs,
-        sync_before_stop: false,
-        discard_disk: discard,
+        sync_before_stop: persist,
+        discard_disk: discard && !persist,
+        persist,
     })
 }
 

@@ -110,6 +110,10 @@ pub(crate) enum Commands {
         #[arg(long)]
         from: Option<String>,
 
+        /// Use a persistent named disk under `~/.hanzo/vm/disks/<NAME>.ext4` (created once, kept across restarts)
+        #[arg(long)]
+        persist: Option<String>,
+
         /// Attach to raw serial console instead of running a command
         #[arg(long)]
         console: bool,

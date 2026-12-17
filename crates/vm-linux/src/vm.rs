@@ -1,6 +1,6 @@
 use std::net::TcpStream;
 use std::os::unix::io::FromRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -9,13 +9,23 @@ use crate::configuration::VirtualMachineConfiguration;
 use crate::error::{Result, VzError};
 use crate::kvm::{self, layout};
 
+static CID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate a collision-free host-wide guest vsock CID (>= 3, < u32::MAX) so
+/// parallel VMs across processes and within one process never collide on
+/// VHOST_VSOCK_SET_GUEST_CID.
+fn allocate_guest_cid() -> u64 {
+    let pid = (std::process::id() as u64) & 0x1F_FFFF;
+    let seq = CID_SEQ.fetch_add(1, Ordering::Relaxed) & 0x3FF;
+    layout::GUEST_CID + (pid << 10) + seq
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmState {
     Stopped = 0,
     Running = 1,
+    Paused = 2,
     Error = 3,
-    // Paused/Starting/etc. kept as discriminants for Darwin compatibility
-    // but not constructed on Linux until pause/resume is implemented.
     Unknown = -1,
 }
 
@@ -25,13 +35,16 @@ pub struct VirtualMachine {
     state_tx: Sender<VmState>,
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl VirtualMachine {
     pub fn new(config: &VirtualMachineConfiguration) -> Self {
         let inner = config.inner.borrow();
-        let (state_tx, state_rx) = bounded(1);
+        let (state_tx, state_rx) = bounded(4);
         let running = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let guest_cid = allocate_guest_cid();
 
         let create_config = kvm::VmCreateConfig {
             cpu_count: inner.cpu_count,
@@ -46,7 +59,7 @@ impl VirtualMachine {
             network_fd: inner.network_fd,
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,
-            guest_cid: layout::GUEST_CID,
+            guest_cid,
             mounts: inner.mounts.clone(),
         };
 
@@ -59,16 +72,18 @@ impl VirtualMachine {
                     state_tx,
                     state_rx,
                     running,
+                    paused,
                 }
             }
             Err(e) => {
                 eprintln!("hanzo-vm: failed to create KVM VM: {}", e);
                 VirtualMachine {
                     vm: Mutex::new(None),
-                    guest_cid: layout::GUEST_CID,
+                    guest_cid,
                     state_tx,
                     state_rx,
                     running,
+                    paused,
                 }
             }
         }
@@ -119,7 +134,30 @@ impl VirtualMachine {
             kvm_vm.stop();
         }
         self.running.store(false, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Stopped);
+        Ok(())
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        let mut vm = self.vm.lock().unwrap();
+        let kvm_vm = vm
+            .as_mut()
+            .ok_or_else(|| VzError::new("VM was not created successfully"))?;
+        kvm_vm.pause()?;
+        self.paused.store(true, Ordering::Release);
+        let _ = self.state_tx.try_send(VmState::Paused);
+        Ok(())
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        let mut vm = self.vm.lock().unwrap();
+        let kvm_vm = vm
+            .as_mut()
+            .ok_or_else(|| VzError::new("VM was not created successfully"))?;
+        kvm_vm.resume()?;
+        self.paused.store(false, Ordering::Release);
+        let _ = self.state_tx.try_send(VmState::Running);
         Ok(())
     }
 
@@ -136,10 +174,10 @@ impl VirtualMachine {
     }
 
     pub fn can_pause(&self) -> bool {
-        false
+        self.running.load(Ordering::Acquire) && !self.paused.load(Ordering::Acquire)
     }
     pub fn can_resume(&self) -> bool {
-        false
+        self.running.load(Ordering::Acquire) && self.paused.load(Ordering::Acquire)
     }
 
     pub fn can_request_stop(&self) -> bool {
@@ -233,9 +271,29 @@ impl VirtualMachine {
             return VmState::Error;
         }
         if self.running.load(Ordering::Acquire) {
-            VmState::Running
+            if self.paused.load(Ordering::Acquire) {
+                VmState::Paused
+            } else {
+                VmState::Running
+            }
         } else {
             VmState::Stopped
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_cid_is_unique_and_valid_u32() {
+        let c1 = allocate_guest_cid();
+        let c2 = allocate_guest_cid();
+        assert_ne!(c1, c2);
+        assert!(c1 >= layout::GUEST_CID);
+        assert!(c2 >= layout::GUEST_CID);
+        assert!(c1 < u32::MAX as u64);
+        assert!(c2 < u32::MAX as u64);
     }
 }
