@@ -13,6 +13,7 @@ use crate::backend::network::FileHandleNetworkAttachment;
 use crate::backend::terminal;
 use crate::backend::*;
 
+use vm_proto::auth::{self, Token};
 use vm_proto::{
     frame, ChmodRequest, CopyRequest, DiscardRequest, ExecRequest, ForwardRequest, ForwardResponse,
     FsOkResponse, MkdirRequest, MountRequest, MountResponse, PortMapping, ReadDirRequest,
@@ -21,6 +22,10 @@ use vm_proto::{
 };
 
 /// What the kernel is told at boot, and the only place it is decided.
+///
+/// The per-run guest token is appended to this at launch and is not part of it:
+/// it is a secret that differs on every boot, and a measurement is the same for
+/// every boot of the same guest.
 ///
 /// mitigations=off: the guest is disposable and holds no secrets (the proxy
 /// substitutes secret placeholders host-side), so CPU vulnerability
@@ -165,7 +170,12 @@ impl VmConfigBuilder {
             boot_loader.set_initrd(initrd);
         }
 
-        boot_loader.set_command_line(&command_line(self.verbose, self.console));
+        let token = new_token()?;
+        boot_loader.set_command_line(&format!(
+            "{} {}",
+            command_line(self.verbose, self.console),
+            auth::cmdline_arg(&token)
+        ));
 
         let memory_bytes = self.memory_mb * 1024 * 1024;
         let config = VirtualMachineConfiguration::new(&boot_loader, self.cpus, memory_bytes);
@@ -245,15 +255,40 @@ impl VmConfigBuilder {
 
         Ok(Sandbox {
             vm: Arc::new(VirtualMachine::new(&config)),
+            token,
             mounts: Mutex::new(mount_requests),
         })
     }
+}
+
+/// A fresh secret for one run. Failing to read entropy fails the build: a guest
+/// is never started with a token anyone could guess.
+fn new_token() -> Result<Token> {
+    let mut token = [0u8; auth::TOKEN_LEN];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut urandom| urandom.read_exact(&mut token))
+        .context("reading /dev/urandom for the guest token")?;
+    Ok(token)
+}
+
+/// Present the run token on a fresh connection and wait for the guest to
+/// accept it. Every connection to a guest goes through here, so a guest that
+/// does not check the token is an error, not an open door.
+fn admit(mut stream: TcpStream, token: &Token) -> Result<TcpStream> {
+    const ANSWER: Duration = Duration::from_secs(10);
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(ANSWER))?;
+    auth::authenticate(&mut stream, token).context("guest authentication")?;
+    stream.set_read_timeout(None)?;
+    Ok(stream)
 }
 
 // --- Sandbox ---
 
 pub struct Sandbox {
     vm: Arc<VirtualMachine>,
+    /// This run's secret. It lives in this process and in the guest, nowhere else.
+    token: Token,
     mounts: Mutex<Vec<MountRequest>>,
 }
 
@@ -940,6 +975,7 @@ impl Sandbox {
 
             let guest_port = mapping.guest_port;
             let vm = Arc::clone(&self.vm);
+            let token = self.token;
             let stop_flag = stop.clone();
 
             eprintln!(
@@ -957,7 +993,7 @@ impl Sandbox {
                             let vm = Arc::clone(&vm);
                             std::thread::spawn(move || {
                                 if let Err(e) =
-                                    handle_forward_connection(tcp_stream, &vm, guest_port)
+                                    handle_forward_connection(tcp_stream, &vm, &token, guest_port)
                                 {
                                     tracing::debug!("port forward error: {}", e);
                                 }
@@ -994,7 +1030,7 @@ impl Sandbox {
     /// The returned stream talks to `127.0.0.1:guest_port` inside the guest and
     /// works whether or not networking (`--allow-net`) is enabled.
     pub fn connect_forward(&self, guest_port: u16) -> Result<TcpStream> {
-        open_forward_stream(&self.vm, guest_port)
+        open_forward_stream(&self.vm, &self.token, guest_port)
     }
 
     /// How long a guest gets to answer its first connection.
@@ -1025,10 +1061,7 @@ impl Sandbox {
                 }
             }
             match self.vm.connect_to_vsock_port(VSOCK_PORT) {
-                Ok(s) => {
-                    let _ = s.set_nodelay(true);
-                    return Ok(s);
-                }
+                Ok(s) => return admit(s, &self.token),
                 Err(e) => last = e,
             }
             let waited = start.elapsed();
@@ -1072,9 +1105,10 @@ impl Drop for PortForwardHandle {
 fn handle_forward_connection(
     tcp_stream: TcpStream,
     vm: &VirtualMachine,
+    token: &Token,
     guest_port: u16,
 ) -> Result<()> {
-    let vsock_stream = open_forward_stream(vm, guest_port)?;
+    let vsock_stream = open_forward_stream(vm, token, guest_port)?;
     // Bidirectional relay between TCP and vsock
     relay(tcp_stream, vsock_stream);
     Ok(())
@@ -1083,11 +1117,11 @@ fn handle_forward_connection(
 /// Open a vsock forward channel to a TCP port inside the guest and complete
 /// the forward handshake, returning the connected stream. The stream is a raw
 /// bidirectional pipe to `127.0.0.1:guest_port` inside the guest.
-fn open_forward_stream(vm: &VirtualMachine, guest_port: u16) -> Result<TcpStream> {
-    let mut vsock_stream = vm
+fn open_forward_stream(vm: &VirtualMachine, token: &Token, guest_port: u16) -> Result<TcpStream> {
+    let vsock_stream = vm
         .connect_to_vsock_port(VSOCK_PORT_FORWARD)
         .map_err(|e| anyhow::anyhow!("vsock connect for port forward: {}", e))?;
-    let _ = vsock_stream.set_nodelay(true);
+    let mut vsock_stream = admit(vsock_stream, token)?;
 
     // Send forward request
     let req = ForwardRequest { port: guest_port };

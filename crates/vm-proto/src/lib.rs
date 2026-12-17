@@ -8,6 +8,9 @@ use std::collections::HashMap;
 /// Max frame size: 1 MB.
 pub mod frame;
 
+/// The per-run token that gates every connection to a guest.
+pub mod auth;
+
 // --- Exec protocol ---
 
 #[derive(Serialize, Deserialize)]

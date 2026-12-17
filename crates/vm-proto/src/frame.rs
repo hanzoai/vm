@@ -60,6 +60,12 @@ pub const DOWNLOAD_PROGRESS: u8 = 0x51;
 pub const ATTEST_REQ: u8 = 0x60;
 pub const ATTEST_RESP: u8 = 0x61;
 
+// Authentication. The first frame on every connection to the guest carries the
+// run token (32 raw bytes); the guest acknowledges it with an empty AUTH_RESP.
+// See `auth`.
+pub const AUTH_REQ: u8 = 0x70;
+pub const AUTH_RESP: u8 = 0x71;
+
 const MAX_FRAME: u32 = 1 << 20; // 1 MB
 
 /// Write a binary frame: `[u32 BE length][u8 type][payload]`.

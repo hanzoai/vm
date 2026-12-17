@@ -5,6 +5,7 @@ mod guest {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    use vm_proto::auth;
     use vm_proto::frame;
     use vm_proto::{
         ChmodRequest, CopyRequest, DirEntry, DiscardRequest, DownloadProgress, DownloadRequest,
@@ -14,6 +15,23 @@ mod guest {
         WriteFileResponse,
     };
     use vm_proto::{VSOCK_PORT, VSOCK_PORT_FORWARD};
+
+    /// The run token the host put on the kernel command line. Without one the
+    /// guest serves nobody.
+    static TOKEN: std::sync::OnceLock<auth::Token> = std::sync::OnceLock::new();
+
+    /// How long a peer gets to present the token before it is dropped, so a
+    /// stranger cannot hold a thread by connecting and saying nothing.
+    const AUTH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// True once the peer has proved it holds the run token. Every connection
+    /// on both vsock ports goes through here before anything else is read.
+    fn admitted(stream: &mut std::net::TcpStream) -> bool {
+        let _ = stream.set_read_timeout(Some(AUTH_WAIT));
+        let ok = auth::serve(stream, TOKEN.get());
+        let _ = stream.set_read_timeout(None);
+        ok
+    }
 
     fn uptime_ms() -> f64 {
         let mut ts = libc::timespec {
@@ -440,7 +458,10 @@ mod guest {
 
     fn handle_connection(fd: i32) {
         // SAFETY: fd is a valid socket from accept()
-        let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        let mut stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        if !admitted(&mut stream) {
+            return;
+        }
         let _ = stream.set_nodelay(true);
         let mut reader = stream.try_clone().expect("failed to clone stream");
         let mut writer = stream;
@@ -1645,6 +1666,9 @@ mod guest {
 
     fn handle_forward_connection(fd: i32) {
         let mut stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        if !admitted(&mut stream) {
+            return;
+        }
         let _ = stream.set_nodelay(true);
 
         // Read the forward request frame
@@ -1734,6 +1758,16 @@ mod guest {
         mount_filesystems();
         ensure_stdio();
         stage("filesystems mounted");
+
+        match std::fs::read_to_string("/proc/cmdline")
+            .ok()
+            .and_then(|cmdline| auth::from_cmdline(&cmdline))
+        {
+            Some(token) => {
+                let _ = TOKEN.set(token);
+            }
+            None => stage("no run token on the kernel command line: refusing every connection"),
+        }
 
         // Fill /dev/vda if the host asked for a bigger disk than the image.
         // Runs off the critical path so the vsock listener opens sooner.

@@ -55,8 +55,18 @@ sudo setfacl -m u:$USER:rw /dev/vhost-vsock
 Each arm64 guest claims its own vsock address from the kernel before it boots,
 keeps it across device resets, and is dialed only while its device is active.
 A guest that cannot claim one fails to start; no client is ever connected to
-another guest. `hanzo-vm capabilities` prints `{"exclusive_guest_cid": true}`
-for a binary that does this. To check two concurrent guests on a dedicated
+another guest.
+
+`/dev/vsock` is open to every user, so the address alone proves nothing. Each
+run draws a random 256-bit token, hands it to the guest on its kernel command
+line, and presents it as the first frame of every connection on both guest
+ports (exec and port forward). The guest serves nobody who does not, and a
+guest that does not acknowledge the token is refused. The token lives only in
+the `hanzo-vm` process and the guest. It is not part of the measured command
+line, and a snapshot of guest memory carries it.
+
+`hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only) and
+`guest_auth` (every backend). To check two concurrent guests on a dedicated
 arm64 KVM worker with staged guest assets:
 
 ```sh

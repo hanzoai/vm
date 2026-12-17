@@ -34,9 +34,15 @@ fn main() -> Result<()> {
             let exclusive_guest_cid = vm::VirtualMachine::EXCLUSIVE_GUEST_CID;
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let exclusive_guest_cid = false;
+            // Every connection to a guest, on every backend and both vsock
+            // ports, opens with the per-run token and a guest that does not
+            // acknowledge it is refused (vm_proto::auth).
             println!(
                 "{}",
-                serde_json::json!({ "exclusive_guest_cid": exclusive_guest_cid })
+                serde_json::json!({
+                    "exclusive_guest_cid": exclusive_guest_cid,
+                    "guest_auth": true,
+                })
             );
         }
         Commands::Run {
