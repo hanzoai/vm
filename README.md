@@ -277,6 +277,14 @@ metadata address) and the host's own addresses are reachable only when an entry
 names them: an IPv4 address, or a domain written out in full, which may then
 resolve to one. A wildcard entry never opens them.
 
+An entry opens every port of the addresses it covers; entries carry no port.
+The host's own addresses are the ones on its interfaces. A public address that
+reaches the host by NAT (an elastic IP, a port forward on a router) is on no
+interface, so no check on the host can tell it from the internet: a guest can
+dial it and reach the host's services that listen on all addresses. On such a
+host give the guest an allowlist, which admits only the addresses of the names
+it lists, or bind those services to a private address.
+
 ## SDK
 
 `crates/vm-sdk` is the async Rust API over the same vm. `packages/sdk` is the

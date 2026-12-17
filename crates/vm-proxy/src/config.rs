@@ -134,7 +134,8 @@ pub struct NetworkConfig {
     /// Allowed domain patterns, or IPv4 addresses. Empty = every domain, and
     /// the public internet only: loopback, private, link-local and the host's
     /// own addresses stay unreachable unless an entry names them (see `reach`).
-    /// Supports wildcards: "*.openai.com", "registry.npmjs.org".
+    /// Supports wildcards: "*.openai.com", "registry.npmjs.org". An entry
+    /// opens every port of the addresses it covers.
     pub allow: Vec<String>,
 }
 
