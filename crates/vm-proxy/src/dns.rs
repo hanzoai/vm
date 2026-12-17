@@ -1,6 +1,7 @@
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
 
-use simple_dns::Packet;
+use simple_dns::{Packet, PacketFlag};
 use smoltcp::wire::IpEndpoint;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -161,12 +162,55 @@ fn pin_resolved_ips(response: &[u8], domain: &str, config: &ProxyConfig, allowed
 /// The name is intentional: using the host's resolver configuration remains
 /// the desired long-term behavior for this operation.
 fn forward_to_system_resolver(query: &[u8], resolver: Ipv4Addr) -> anyhow::Result<Vec<u8>> {
+    forward(query, (resolver, 53).into(), Duration::from_secs(5))
+}
+
+/// Ask `resolver` and return the datagram that answers `query`. The socket is
+/// connected, so the kernel drops datagrams from any other address or port, and
+/// the answer must carry the query's transaction id and question, so a packet
+/// aimed at the socket's random port by someone else is not taken for it. The
+/// time limit covers the whole wait, not each datagram.
+fn forward(query: &[u8], resolver: SocketAddr, wait: Duration) -> anyhow::Result<Vec<u8>> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    sock.send_to(query, (resolver, 53))?;
+    sock.connect(resolver)?;
+    sock.send(query)?;
+    let until = Instant::now() + wait;
     let mut buf = [0u8; 4096];
-    let n = sock.recv(&mut buf)?;
-    Ok(buf[..n].to_vec())
+    loop {
+        let left = until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| anyhow::anyhow!("DNS resolver {resolver} did not answer"))?;
+        sock.set_read_timeout(Some(left))?;
+        let n = sock.recv(&mut buf)?;
+        if answers(query, &buf[..n]) {
+            return Ok(buf[..n].to_vec());
+        }
+        debug!("DNS datagram that does not answer the query ignored");
+    }
+}
+
+/// Whether `response` is a response to `query`: same transaction id, same
+/// question.
+fn answers(query: &[u8], response: &[u8]) -> bool {
+    let (Ok(query), Ok(response)) = (Packet::parse(query), Packet::parse(response)) else {
+        return false;
+    };
+    query.id() == response.id()
+        && response.has_flags(PacketFlag::RESPONSE)
+        && query.questions.len() == response.questions.len()
+        && query
+            .questions
+            .iter()
+            .zip(&response.questions)
+            .all(|(asked, echoed)| {
+                asked.qtype == echoed.qtype
+                    && asked.qclass == echoed.qclass
+                    && asked
+                        .qname
+                        .to_string()
+                        .eq_ignore_ascii_case(&echoed.qname.to_string())
+            })
 }
 
 /// Build a DNS response with the given RCODE and no answer records.
@@ -239,6 +283,83 @@ mod tests {
     /// Build a minimal DNS A query for testing.
     fn build_a_query(domain: &str) -> Vec<u8> {
         build_query(domain, simple_dns::TYPE::A)
+    }
+
+    fn query_with_id(domain: &str, id: u16) -> Vec<u8> {
+        let mut bytes = build_a_query(domain);
+        bytes[..2].copy_from_slice(&id.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn only_a_response_with_the_same_id_and_question_answers() {
+        let query = query_with_id("example.com", 0x1234);
+        let reply = build_a_response(&query, Ipv4Addr::new(93, 184, 216, 34)).unwrap();
+        assert!(answers(&query, &reply));
+
+        let mut other_id = reply.clone();
+        other_id[..2].copy_from_slice(&0x1235u16.to_be_bytes());
+        assert!(!answers(&query, &other_id));
+
+        let other_name = build_a_response(
+            &query_with_id("example.org", 0x1234),
+            Ipv4Addr::new(93, 184, 216, 34),
+        )
+        .unwrap();
+        assert!(!answers(&query, &other_name));
+
+        // The query itself, echoed back, is not a response.
+        assert!(!answers(&query, &query));
+        assert!(!answers(&query, b"not a dns packet"));
+    }
+
+    #[test]
+    fn forwarding_skips_datagrams_that_do_not_answer_and_ignores_other_senders() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let resolver_addr = resolver.local_addr().unwrap();
+        let query = query_with_id("example.com", 0x4242);
+        let good = build_a_response(&query, Ipv4Addr::new(93, 184, 216, 34)).unwrap();
+        let mut forged = good.clone();
+        forged[..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        let (expected, forged_reply) = (good.clone(), forged);
+
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (_, client) = resolver.recv_from(&mut buf).unwrap();
+            // A stranger on another port sends a well-formed answer first.
+            let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+            stranger.send_to(&expected, client).unwrap();
+            // The resolver itself answers with the wrong id, then the right one.
+            resolver.send_to(&forged_reply, client).unwrap();
+            resolver.send_to(&expected, client).unwrap();
+        });
+
+        let got = forward(&query, resolver_addr, Duration::from_secs(5)).unwrap();
+        assert_eq!(got, good);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn forwarding_gives_up_when_only_forgeries_arrive() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let resolver_addr = resolver.local_addr().unwrap();
+        let query = query_with_id("example.com", 0x4242);
+        let mut forged = build_a_response(&query, Ipv4Addr::new(6, 6, 6, 6)).unwrap();
+        forged[..2].copy_from_slice(&0x0001u16.to_be_bytes());
+
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (_, client) = resolver.recv_from(&mut buf).unwrap();
+            for _ in 0..20 {
+                resolver.send_to(&forged, client).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+
+        let start = Instant::now();
+        assert!(forward(&query, resolver_addr, Duration::from_millis(300)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
     }
 
     #[test]
