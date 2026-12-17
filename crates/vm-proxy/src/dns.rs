@@ -166,14 +166,19 @@ fn forward_to_system_resolver(query: &[u8], resolver: Ipv4Addr) -> anyhow::Resul
 }
 
 /// Ask `resolver` and return the datagram that answers `query`. The socket is
-/// connected, so the kernel drops datagrams from any other address or port, and
-/// the answer must carry the query's transaction id and question, so a packet
-/// aimed at the socket's random port by someone else is not taken for it. The
-/// time limit covers the whole wait, not each datagram.
+/// connected, so the kernel drops datagrams from any other address or port.
+/// The query goes out under a transaction id the proxy draws at random, not
+/// the one the guest chose, and the answer must carry that id and the
+/// question, so a packet aimed at the socket's random port by someone else is
+/// not taken for it. The guest's id is put back on the answer. The time limit
+/// covers the whole wait, not each datagram.
 fn forward(query: &[u8], resolver: SocketAddr, wait: Duration) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(query.len() >= 12, "DNS query too short");
+    let mut sent = query.to_vec();
+    sent[..2].copy_from_slice(&random_id()?);
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.connect(resolver)?;
-    sock.send(query)?;
+    sock.send(&sent)?;
     let until = Instant::now() + wait;
     let mut buf = [0u8; 4096];
     loop {
@@ -183,15 +188,25 @@ fn forward(query: &[u8], resolver: SocketAddr, wait: Duration) -> anyhow::Result
             .ok_or_else(|| anyhow::anyhow!("DNS resolver {resolver} did not answer"))?;
         sock.set_read_timeout(Some(left))?;
         let n = sock.recv(&mut buf)?;
-        if answers(query, &buf[..n]) {
-            return Ok(buf[..n].to_vec());
+        if answers(&sent, &buf[..n]) {
+            let mut reply = buf[..n].to_vec();
+            reply[..2].copy_from_slice(&query[..2]);
+            return Ok(reply);
         }
         debug!("DNS datagram that does not answer the query ignored");
     }
 }
 
+fn random_id() -> anyhow::Result<[u8; 2]> {
+    use std::io::Read;
+    let mut id = [0u8; 2];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+    Ok(id)
+}
+
 /// Whether `response` is a response to `query`: same transaction id, same
-/// question.
+/// question (names compare without regard to ASCII case, as a resolver may
+/// fold it).
 fn answers(query: &[u8], response: &[u8]) -> bool {
     let (Ok(query), Ok(response)) = (Packet::parse(query), Packet::parse(response)) else {
         return false;
@@ -318,25 +333,49 @@ mod tests {
         let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let resolver_addr = resolver.local_addr().unwrap();
         let query = query_with_id("example.com", 0x4242);
-        let good = build_a_response(&query, Ipv4Addr::new(93, 184, 216, 34)).unwrap();
-        let mut forged = good.clone();
-        forged[..2].copy_from_slice(&0x0001u16.to_be_bytes());
-        let (expected, forged_reply) = (good.clone(), forged);
+        let addr = Ipv4Addr::new(93, 184, 216, 34);
 
         let server = std::thread::spawn(move || {
             let mut buf = [0u8; 512];
-            let (_, client) = resolver.recv_from(&mut buf).unwrap();
+            let (n, client) = resolver.recv_from(&mut buf).unwrap();
+            let asked = buf[..n].to_vec();
+            let good = build_a_response(&asked, addr).unwrap();
+            let mut forged = good.clone();
+            let wrong = u16::from_be_bytes([good[0], good[1]]) ^ 1;
+            forged[..2].copy_from_slice(&wrong.to_be_bytes());
             // A stranger on another port sends a well-formed answer first.
             let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
-            stranger.send_to(&expected, client).unwrap();
+            stranger.send_to(&good, client).unwrap();
             // The resolver itself answers with the wrong id, then the right one.
-            resolver.send_to(&forged_reply, client).unwrap();
-            resolver.send_to(&expected, client).unwrap();
+            resolver.send_to(&forged, client).unwrap();
+            resolver.send_to(&good, client).unwrap();
         });
 
         let got = forward(&query, resolver_addr, Duration::from_secs(5)).unwrap();
-        assert_eq!(got, good);
+        // The guest sees its own id on the answer.
+        assert_eq!(got, build_a_response(&query, addr).unwrap());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_resolver_is_asked_under_an_id_the_guest_did_not_choose() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let resolver_addr = resolver.local_addr().unwrap();
+        resolver
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let query = query_with_id("example.com", 0x4242);
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..8 {
+            // Nobody answers: only the datagram the proxy sends matters.
+            assert!(forward(&query, resolver_addr, Duration::from_millis(20)).is_err());
+            let mut buf = [0u8; 512];
+            let (n, _) = resolver.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[2..n], &query[2..], "only the id is rewritten");
+            ids.insert(u16::from_be_bytes([buf[0], buf[1]]));
+        }
+        assert!(ids.len() > 1, "the id is drawn afresh for every query");
+        assert!(ids.iter().any(|id| *id != 0x4242));
     }
 
     #[test]
@@ -344,12 +383,13 @@ mod tests {
         let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let resolver_addr = resolver.local_addr().unwrap();
         let query = query_with_id("example.com", 0x4242);
-        let mut forged = build_a_response(&query, Ipv4Addr::new(6, 6, 6, 6)).unwrap();
-        forged[..2].copy_from_slice(&0x0001u16.to_be_bytes());
 
         let server = std::thread::spawn(move || {
             let mut buf = [0u8; 512];
-            let (_, client) = resolver.recv_from(&mut buf).unwrap();
+            let (n, client) = resolver.recv_from(&mut buf).unwrap();
+            // The guest's own id is the one a forger can read off the query.
+            let mut forged = build_a_response(&buf[..n], Ipv4Addr::new(6, 6, 6, 6)).unwrap();
+            forged[..2].copy_from_slice(&0x4242u16.to_be_bytes());
             for _ in 0..20 {
                 resolver.send_to(&forged, client).unwrap();
                 std::thread::sleep(Duration::from_millis(30));
