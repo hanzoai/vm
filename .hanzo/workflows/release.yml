@@ -4,7 +4,7 @@
 # Asset names:
 #   hanzo-vm-<tag>-darwin-aarch64.tar.gz   hanzo-vm binary
 #   hanzo-vm-<tag>-linux-<arch>.tar.gz     hanzo-vm binary (aarch64, x86_64)
-#   hanzo-vm-os-<tag>-<arch>.tar.gz        Image, initramfs.cpio.gz, rootfs.ext4
+#   hanzo-vm-os-<tag>-<arch>.tar.gz        Image, initramfs.cpio.gz, rootfs.ext4, rootfs.ext4.guest-auth
 # Uploads use gh with the runner's GITHUB_TOKEN, as hanzoai/engine does.
 name: release
 on:
@@ -96,7 +96,7 @@ jobs:
           HANZO_VM_HOME: ${{ github.workspace }}/os
       # --sparse: rootfs.ext4 is a mostly-empty 4GB image; the GNU sparse
       # entries let the tar crate in assets.rs restore the holes on extract.
-      - run: tar --format=gnu --sparse -czf "hanzo-vm-os-${TAG}-${{ matrix.arch }}.tar.gz" -C os Image initramfs.cpio.gz rootfs.ext4
+      - run: tar --format=gnu --sparse -czf "hanzo-vm-os-${TAG}-${{ matrix.arch }}.tar.gz" -C os Image initramfs.cpio.gz rootfs.ext4 rootfs.ext4.guest-auth
       - run: |
           gh release create "$TAG" --title "$TAG" --notes "Release $TAG" 2>/dev/null || true
           gh release upload "$TAG" "hanzo-vm-os-${TAG}-${{ matrix.arch }}.tar.gz" --clobber

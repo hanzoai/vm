@@ -8,6 +8,7 @@ use crate::boot;
 use crate::cli::VmArgs;
 use crate::config::load_config;
 use crate::measure;
+use crate::stamp;
 
 pub(crate) fn create(
     name: String,
@@ -48,6 +49,8 @@ pub(crate) fn create(
         boot::clone_file(&prepared.work_rootfs, &ext4_path)?;
         ext4_path
     };
+    // The source was stamped to get this far, and the checkpoint holds its guest.
+    stamp::grant(&saved)?;
     // Measure it here, where the slow path has already been paid, so the boots
     // that start from it read a digest instead of gigabytes.
     measure::warm(&saved);
@@ -151,8 +154,10 @@ pub(crate) fn delete(name: &str) -> Result<()> {
 
     if std::path::Path::new(&idx_path).exists() {
         std::fs::remove_file(&idx_path)?;
+        stamp::revoke(&idx_path);
     } else if std::path::Path::new(&ext4_path).exists() {
         std::fs::remove_file(&ext4_path)?;
+        stamp::revoke(&ext4_path);
     } else {
         bail!("Checkpoint '{}' not found", name);
     }

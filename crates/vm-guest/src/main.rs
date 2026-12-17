@@ -1812,6 +1812,7 @@ mod guest {
         {
             Some(token) => {
                 let _ = TOKEN.set(token);
+                stage(auth::GUEST_AUTH);
             }
             None => stage("no run token on the kernel command line: refusing every connection"),
         }

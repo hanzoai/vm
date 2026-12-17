@@ -121,6 +121,15 @@ DPKG
     $SUDO chroot "$ROOT" apt-get clean
     $SUDO rm -rf "${ROOT}/var/lib/apt/lists/"*
 
+    # The host boots only an image stamped as holding a guest that checks the
+    # run token. The stamp is the generation the guest binary carries
+    # (vm_proto::auth::GUEST_AUTH); a binary without it gets no image.
+    GUEST_AUTH="hanzo-vm-guest-auth/1"
+    if ! grep -aqF "$GUEST_AUTH" "$GUEST_BINARY"; then
+        echo "ERROR: ${GUEST_BINARY} does not carry ${GUEST_AUTH}; rebuild vm-guest from this tree"
+        exit 1
+    fi
+
     $SUDO install -m 755 "$GUEST_BINARY" "${ROOT}/usr/bin/vm-guest"
     $SUDO mkdir -p "${ROOT}/proc" "${ROOT}/sys" "${ROOT}/dev" "${ROOT}/tmp" "${ROOT}/run"
     echo "hanzo-vm" | $SUDO tee "${ROOT}/etc/hostname" > /dev/null
@@ -130,6 +139,7 @@ DPKG
     truncate -s "${ROOTFS_SIZE_MB}M" "${DATA_DIR}/rootfs.ext4"
     $SUDO mke2fs -q -F -t ext4 -E lazy_itable_init=0 -d "$ROOT" "${DATA_DIR}/rootfs.ext4"
     echo "    Rootfs created: $(du -h "${DATA_DIR}/rootfs.ext4" | cut -f1)"
+    echo "$GUEST_AUTH" > "${DATA_DIR}/rootfs.ext4.guest-auth"
 fi
 
 echo ""

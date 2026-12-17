@@ -1109,5 +1109,10 @@ fn handle_checkpoint(
         );
     }
 
+    // The booted disk came from a stamped source, and the checkpoint holds its guest.
+    if let Err(e) = crate::stamp::grant(&checkpoint_path) {
+        return send_error_shared(out, id, SERVER_ERROR, format!("{:#}", e));
+    }
+
     send_result_shared(out, id, EmptyResult {})
 }

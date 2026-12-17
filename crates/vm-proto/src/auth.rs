@@ -23,6 +23,12 @@ use crate::frame::{self, AUTH_REQ, AUTH_RESP};
 
 pub const TOKEN_LEN: usize = 32;
 
+/// The generation of guest authentication. The guest binary carries it and
+/// logs it at boot; the image build looks for it in the binary and stamps the
+/// image with it, and the host boots only disks carrying that stamp. Change it
+/// when a guest from before the change must stop being booted.
+pub const GUEST_AUTH: &str = "hanzo-vm-guest-auth/1";
+
 /// The CID the host has on a guest's vsock (`VMADDR_CID_HOST`). Every
 /// connection from the host arrives from it, whoever opened it.
 pub const HOST_CID: u32 = 2;

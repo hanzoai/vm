@@ -28,6 +28,7 @@ use vm::{MountConfig, PortMapping, Sandbox};
 
 use crate::assets;
 use crate::cli::VmArgs;
+use crate::stamp;
 use crate::config::Config;
 use crate::zt::{self, ZtPlan, ZtTunnelGuard};
 
@@ -184,14 +185,16 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
             // Check .idx (CAS) first, then .ext4 (legacy)
             let idx_path = format!("{}/{}.idx", checkpoints_dir, name);
             let ext4_path = format!("{}/{}.ext4", checkpoints_dir, name);
-            if std::path::Path::new(&idx_path).exists() {
+            let source = if std::path::Path::new(&idx_path).exists() {
                 cas_index = Some(idx_path.clone());
                 idx_path
             } else if std::path::Path::new(&ext4_path).exists() {
                 ext4_path
             } else {
                 bail!("Checkpoint '{}' not found", name);
-            }
+            };
+            stamp::require(&source, &format!("checkpoint '{}'", name))?;
+            source
         }
         None => {
             if !std::path::Path::new(&rootfs_path).exists() {
@@ -200,6 +203,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
                     rootfs_path
                 );
             }
+            stamp::require(&rootfs_path, &format!("the root filesystem {}", rootfs_path))?;
             rootfs_path
         }
     };
@@ -254,6 +258,7 @@ pub(crate) fn prepare_vm_with_persist(
     // Persistent disks clone once on first creation and boot in-place on subsequent starts.
     if plan.cas_index.is_none() {
         if persist && std::path::Path::new(&work_rootfs).exists() {
+            stamp::require(&work_rootfs, &format!("persistent disk {}", work_rootfs))?;
             if verbose {
                 eprintln!("hanzo-vm: reusing persistent disk {}", work_rootfs);
             }
@@ -267,6 +272,9 @@ pub(crate) fn prepare_vm_with_persist(
                 discard && !persist,
                 disk_size * 1024 * 1024,
             )?;
+            if persist {
+                stamp::grant(&work_rootfs)?;
+            }
             // The clone is a fresh vnode: its pages are cold even when the source
             // is cached, and the guest's root mount pays for that in disk reads.
             // Warm it sequentially while the VM is being configured and started.

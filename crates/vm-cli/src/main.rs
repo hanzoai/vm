@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod measure;
 mod resize;
+mod stamp;
 mod stdio;
 mod zt;
 
@@ -36,12 +37,16 @@ fn main() -> Result<()> {
             let exclusive_guest_cid = false;
             // Every connection to a guest, on every backend and both vsock
             // ports, opens with the per-run token and a guest that does not
-            // acknowledge it is refused (vm_proto::auth).
+            // acknowledge it is refused (vm_proto::auth). The same binary
+            // boots only disks stamped as holding a guest of the generation
+            // named in `guest_image` (stamp), so `guest_auth` covers the
+            // image it installs and every checkpoint or disk it boots.
             println!(
                 "{}",
                 serde_json::json!({
                     "exclusive_guest_cid": exclusive_guest_cid,
                     "guest_auth": true,
+                    "guest_image": vm_proto::auth::GUEST_AUTH,
                 })
             );
         }

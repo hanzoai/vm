@@ -19,6 +19,7 @@ pub fn assets_ready(data_dir: &str) -> bool {
     if !Path::new(&kernel).exists()
         || !Path::new(&rootfs).exists()
         || !Path::new(&initramfs).exists()
+        || !crate::stamp::granted(&rootfs)
     {
         return false;
     }

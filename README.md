@@ -73,8 +73,23 @@ get 2 seconds in all; past the cap the guest drops them. Every host user
 arrives as CID 2, so one can still keep the run's own connections waiting. It
 cannot crash the guest or read from it.
 
-`hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only) and
-`guest_auth` (every backend). To check two concurrent guests on a dedicated
+The token travels on the kernel command line, which the kernel echoes to the
+console unless the guest boots `quiet`. Guests boot `quiet` at a fixed
+`loglevel=4`; only `--verbose` prints the command line, on your own terminal.
+On x86_64 a snapshot's `config.json` holds the same command line, so a snapshot
+directory is created 0700 and its files 0600.
+
+A guest from before authentication answers every host user until it is
+stopped, and the host only notices after it has booted. So the host boots a
+disk only if a `<disk>.guest-auth` file beside it names the guest generation
+this binary expects: the release image ships one for `rootfs.ext4`, and a
+persistent disk or checkpoint made from a stamped image is stamped with it.
+Anything older is refused before it boots; create it again. An image you built
+yourself needs the stamp written by `scripts/prepare-rootfs.sh`.
+
+`hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only),
+`guest_auth` (every backend: the token, the acknowledgement, and the stamp
+above) and `guest_image`, the guest generation it boots. To check two concurrent guests on a dedicated
 arm64 KVM worker with staged guest assets:
 
 ```sh
