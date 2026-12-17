@@ -80,6 +80,21 @@ fn private_run_dir(dir: &Path) -> Result<()> {
     }
 }
 
+/// Make every file in `dir` readable by this user alone, whatever umask the
+/// VMM wrote it under: 0600 in a 0700 directory.
+fn private_files(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fail = |e: std::io::Error| VzError::new(format!("{}: {}", dir.display(), e));
+    for entry in std::fs::read_dir(dir).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        if entry.file_type().map_err(fail)?.is_file() {
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))
+                .map_err(fail)?;
+        }
+    }
+    Ok(())
+}
+
 /// Locate a helper binary on PATH or in `~/.local/bin`.
 fn find_binary(name: &str) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PATH") {
@@ -400,16 +415,24 @@ impl VirtualMachine {
     /// existed. So this pauses, snapshots, and leaves it paused — the caller
     /// decides whether that VM continues or goes away, and either is correct.
     pub fn snapshot(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| VzError::new(format!("snapshot dir {}: {}", dir.display(), e)))?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                VzError::new(format!("snapshot parent {}: {}", parent.display(), e))
+            })?;
+        }
+        private_run_dir(dir)?;
         if !self.paused.load(Ordering::Acquire) {
             self.pause()?;
         }
         api::put(
             &self.api_socket,
             "vm.snapshot",
-            Some(&serde_json::json!({ "destination_url": format!("file://{}", dir.display()) }).to_string()),
-        )
+            Some(
+                &serde_json::json!({ "destination_url": format!("file://{}", dir.display()) })
+                    .to_string(),
+            ),
+        )?;
+        private_files(dir)
     }
 
     /// Bring a guest back from `dir` into THIS machine's VMM.
@@ -569,6 +592,26 @@ mod tests {
             0o700
         );
         private_run_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_files_are_left_readable_by_their_owner_alone() {
+        let dir = scratch("files");
+        private_run_dir(&dir).unwrap();
+        for name in ["config.json", "memory-ranges"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        private_files(&dir).unwrap();
+        for name in ["config.json", "memory-ranges"] {
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
