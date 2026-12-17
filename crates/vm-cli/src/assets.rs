@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tar::Archive;
 
 const GITHUB_REPO: &str = "hanzoai/vm";
@@ -33,8 +34,9 @@ pub fn assets_ready(data_dir: &str) -> bool {
 
 /// Download and extract OS image assets from GitHub Releases.
 ///
-/// Streams directly: HTTP → gzip decompress → tar extract → disk.
-/// No temp files needed.
+/// Streams directly: HTTP → gzip decompress → tar extract → a staging
+/// directory inside the data directory. Only when the whole download matches
+/// the digest the release publishes does anything move into place.
 pub fn download_os_image(data_dir: &str) -> Result<()> {
     download_os_image_version(data_dir, CURRENT_VERSION)
 }
@@ -49,29 +51,22 @@ fn download_os_image_version(data_dir: &str, version: &str) -> Result<()> {
 
     fs::create_dir_all(data_dir)
         .with_context(|| format!("failed to create data directory: {}", data_dir))?;
+    let stage = Path::new(data_dir).join(".download");
+    let _ = fs::remove_dir_all(&stage);
+    vm::private_dir(&stage).context("failed to create the download directory")?;
 
     eprintln!("hanzo-vm: downloading OS image ({})...", tag);
     eprintln!("hanzo-vm: {}", url);
 
-    let response = ureq::get(&url)
-        .call()
-        .with_context(|| format!("download failed — is version {} released?", tag))?;
-
-    let total_bytes = response
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-
-    let reader = ProgressReader::new(response.into_body().into_reader(), total_bytes);
-    let decoder = GzDecoder::new(reader);
-    let mut archive = Archive::new(decoder);
-
-    archive
-        .unpack(data_dir)
-        .context("failed to extract OS image")?;
-
-    eprintln!(); // newline after progress
+    let unpacked = download_verified(&url, |body| {
+        Archive::new(GzDecoder::new(body))
+            .unpack(&stage)
+            .context("failed to extract OS image")
+    })
+    .with_context(|| format!("could not download and verify the OS image for {tag}"))
+    .and_then(|()| promote(&stage, Path::new(data_dir)));
+    let _ = fs::remove_dir_all(&stage);
+    unpacked?;
 
     // Write VERSION file
     let version_file = format!("{}/VERSION", data_dir);
@@ -153,32 +148,28 @@ pub fn upgrade(data_dir: &str) -> Result<()> {
     eprintln!("hanzo-vm: downloading CLI ({})...", latest);
     eprintln!("hanzo-vm: {}", cli_url);
 
-    let response = ureq::get(&cli_url)
-        .call()
-        .with_context(|| format!("failed to download CLI v{}", latest))?;
-
-    let total_bytes = response
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-
-    let reader = ProgressReader::new(response.into_body().into_reader(), total_bytes);
-    let decoder = GzDecoder::new(reader);
-    let mut archive = Archive::new(decoder);
-
-    // Extract to a temp file next to the current binary
+    // Extract to a temp file next to the current binary; it is installed only
+    // once the whole download matches the digest the release publishes.
     let tmp_path = current_exe.with_extension("new");
-    for entry in archive.entries().context("failed to read CLI archive")? {
-        let mut entry = entry.context("failed to read archive entry")?;
-        if entry.path()?.to_str() == Some("hanzo-vm") {
-            let mut out = fs::File::create(&tmp_path).context("failed to create temp binary")?;
-            io::copy(&mut entry, &mut out)?;
-            break;
+    let _ = fs::remove_file(&tmp_path);
+    let fetched = download_verified(&cli_url, |body| {
+        let mut archive = Archive::new(GzDecoder::new(body));
+        for entry in archive.entries().context("failed to read CLI archive")? {
+            let mut entry = entry.context("failed to read archive entry")?;
+            if entry.path()?.to_str() == Some("hanzo-vm") {
+                let mut out =
+                    fs::File::create(&tmp_path).context("failed to create temp binary")?;
+                io::copy(&mut entry, &mut out)?;
+                break;
+            }
         }
+        Ok(())
+    })
+    .with_context(|| format!("failed to download CLI v{}", latest));
+    if let Err(e) = fetched {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-
-    eprintln!();
 
     if !tmp_path.exists() {
         bail!("'hanzo-vm' binary not found in CLI archive");
@@ -210,6 +201,82 @@ pub fn upgrade(data_dir: &str) -> Result<()> {
 
     eprintln!("hanzo-vm: upgrade complete ({})", latest);
     Ok(())
+}
+
+/// Fetch `url`, give its body to `extract`, and check the whole body, read to
+/// its end, against the SHA-256 the release publishes beside it (`<url>.sha256`).
+/// Whatever `extract` wrote is not to be used when this returns an error.
+fn download_verified(url: &str, extract: impl FnOnce(&mut dyn Read) -> Result<()>) -> Result<()> {
+    let digest_url = format!("{url}.sha256");
+    let sidecar = ureq::get(&digest_url)
+        .call()
+        .with_context(|| format!("no published digest for {url}"))?
+        .into_body()
+        .read_to_string()
+        .context("failed to read the published digest")?;
+    let expected = published_digest(&sidecar)?;
+
+    let response = ureq::get(url).call()?;
+    let total_bytes = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let mut body = Hashed {
+        inner: ProgressReader::new(response.into_body().into_reader(), total_bytes),
+        digest: Sha256::new(),
+    };
+
+    extract(&mut body)?;
+    // The archive ends before the stream does.
+    io::copy(&mut body, &mut io::sink())?;
+    eprintln!(); // newline after progress
+
+    let got = hex(&body.digest.finalize());
+    if got != expected {
+        bail!("{url} has sha256 {got}, but the release publishes {expected}");
+    }
+    Ok(())
+}
+
+/// The digest a `sha256sum` sidecar file names: its first word, 64 hex digits.
+fn published_digest(sidecar: &str) -> Result<String> {
+    let word = sidecar.split_whitespace().next().unwrap_or("");
+    if word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(word.to_ascii_lowercase())
+    } else {
+        bail!("the published digest is not a sha256")
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Move what a verified download unpacked into `data_dir`, replacing what was there.
+fn promote(stage: &Path, data_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::rename(entry.path(), data_dir.join(entry.file_name()))
+                .with_context(|| format!("failed to install {}", entry.file_name().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Hashes everything read through it.
+struct Hashed<R> {
+    inner: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.digest.update(&buf[..n]);
+        Ok(n)
+    }
 }
 
 /// Wraps a reader to print download progress to stderr.
@@ -254,5 +321,54 @@ impl<R: Read> Read for ProgressReader<R> {
         }
 
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_published_digest_is_the_first_word_of_the_sidecar() {
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            published_digest(&format!("{hex}  hanzo-vm-os-v2.2.1-aarch64.tar.gz\n")).unwrap(),
+            hex
+        );
+        assert_eq!(
+            published_digest(&format!("{}\n", hex.to_uppercase())).unwrap(),
+            hex
+        );
+        let long = format!("{hex}0");
+        for bad in ["", "not a digest\n", &hex[..63], long.as_str()] {
+            assert!(published_digest(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn everything_read_through_the_wrapper_is_hashed() {
+        let mut body = Hashed {
+            inner: &b"abc"[..],
+            digest: Sha256::new(),
+        };
+        io::copy(&mut body, &mut io::sink()).unwrap();
+        assert_eq!(
+            hex(&body.digest.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn promoting_moves_the_files_into_place_over_what_was_there() {
+        let data = tempfile::tempdir().unwrap();
+        let stage = data.path().join(".download");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("Image"), b"new").unwrap();
+        fs::create_dir(stage.join("not-a-file")).unwrap();
+        fs::write(data.path().join("Image"), b"old").unwrap();
+        promote(&stage, data.path()).unwrap();
+        assert_eq!(fs::read(data.path().join("Image")).unwrap(), b"new");
+        assert!(!data.path().join("not-a-file").exists());
+        assert!(!stage.join("Image").exists());
     }
 }
