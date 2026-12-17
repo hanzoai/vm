@@ -49,8 +49,21 @@ pub fn from_cmdline(cmdline: &str) -> Option<Token> {
 /// accept it. Any other answer, including none, is an error.
 pub fn authenticate(stream: &mut (impl Read + Write), token: &Token) -> io::Result<()> {
     frame::write_frame(stream, AUTH_REQ, token)?;
-    match frame::read_frame(stream)? {
-        Some((AUTH_RESP, payload)) if payload.is_empty() => Ok(()),
+    match frame::read_frame(stream) {
+        Ok(Some((AUTH_RESP, payload))) if payload.is_empty() => Ok(()),
+        // A guest image that predates authentication skips the frame it does
+        // not know and never answers.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "guest did not answer the run token (does its image predate guest authentication?)",
+            ))
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "guest refused the run token",
@@ -176,7 +189,8 @@ mod tests {
                     while let Ok(Some(_)) = frame::read_frame(&mut guest) {}
                 },
             );
-            assert!(authenticate(&mut host, &TOKEN).is_err());
+            let err = authenticate(&mut host, &TOKEN).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             drop(host);
         });
     }
