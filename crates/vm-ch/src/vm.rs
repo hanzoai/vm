@@ -80,6 +80,16 @@ fn private_run_dir(dir: &Path) -> Result<()> {
     }
 }
 
+/// Remove what a finished run left at `path`, if it is a socket. A path in a
+/// snapshot's `config.json` is not trusted to name anything else, and is never
+/// followed through a link.
+fn remove_stale_socket(path: &str) {
+    use std::os::unix::fs::FileTypeExt;
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Make every file in `dir` readable by this user alone, whatever umask the
 /// VMM wrote it under: 0600 in a 0700 directory.
 fn private_files(dir: &Path) -> Result<()> {
@@ -93,6 +103,87 @@ fn private_files(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The command that starts the VMM with nothing to do: its configuration is
+/// sent afterwards over the API socket.
+fn launch_command(ch_bin: &Path, api_socket: &str) -> Command {
+    let mut cmd = Command::new(ch_bin);
+    cmd.arg("--api-socket").arg(format!("path={}", api_socket));
+    cmd
+}
+
+/// The body of `vm.create`: the whole machine, in the VMM's JSON.
+fn boot_config(
+    c: &ConfigData,
+    vsock_socket: &str,
+    fs_sockets: &[(String, PathBuf)],
+    net_socket: &Path,
+    shared: bool,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut cfg = json!({
+        "cpus": { "boot_vcpus": c.cpu_count, "max_vcpus": c.cpu_count },
+        "memory": { "size": c.memory_size, "shared": shared },
+        "payload": { "kernel": c.kernel_path, "cmdline": c.command_line },
+        "serial": { "mode": "Off" },
+        "rng": { "src": "/dev/urandom" },
+    });
+    // Interactive consoles need a tty for input; verbose writes console output
+    // through the VMM's own stdout (a tty console fails on a non-terminal
+    // stdout). With no serial port configured the console device is off.
+    cfg["console"] = if c.serial_read_fd.is_some() {
+        json!({ "mode": "Tty" })
+    } else if c.serial_write_fd.is_some() {
+        json!({ "mode": "File", "file": "/proc/self/fd/1" })
+    } else {
+        json!({ "mode": "Off" })
+    };
+    if let Some(initrd) = &c.initrd_path {
+        cfg["payload"]["initramfs"] = json!(initrd);
+    }
+    if let Some(disk) = &c.disk_path {
+        let mut d = json!({ "path": disk, "readonly": c.disk_read_only });
+        if disk.ends_with(".qcow2") {
+            d["image_type"] = json!("Qcow2");
+            d["backing_files"] = json!(true);
+        } else {
+            d["image_type"] = json!("Raw");
+        }
+        cfg["disks"] = json!([d]);
+    }
+    if c.has_socket {
+        cfg["vsock"] = json!({ "cid": GUEST_CID, "socket": vsock_socket });
+    }
+    if !fs_sockets.is_empty() {
+        cfg["fs"] = fs_sockets
+            .iter()
+            .map(|(tag, socket)| {
+                json!({
+                    "tag": tag,
+                    "socket": socket.to_string_lossy(),
+                    "num_queues": 1,
+                    "queue_size": 1024,
+                })
+            })
+            .collect();
+    }
+    if c.network_fd.is_some() {
+        let mut net = json!({
+            "vhost_user": true,
+            "vhost_socket": net_socket.to_string_lossy(),
+            "num_queues": 2,
+            "queue_size": 256,
+        });
+        if let Some(mac) = c.network_mac {
+            net["mac"] = json!(format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            ));
+        }
+        cfg["net"] = json!([net]);
+    }
+    cfg
 }
 
 /// Locate a helper binary on PATH or in `~/.local/bin`.
@@ -194,7 +285,7 @@ impl VirtualMachine {
         if let Some(parent) = Path::new(&vsock_socket).parent() {
             private_run_dir(parent)?;
         }
-        let _ = std::fs::remove_file(&vsock_socket);
+        remove_stale_socket(&vsock_socket);
 
         let ch_bin = find_binary("cloud-hypervisor")
             .ok_or_else(|| VzError::new("cloud-hypervisor not found on PATH or in ~/.local/bin"))?;
@@ -336,89 +427,35 @@ impl VirtualMachine {
         let _ = std::fs::remove_file(&self.api_socket);
         let _ = std::fs::remove_file(&self.vsock_socket);
 
-        // Launch Cloud Hypervisor directly with CLI flags so the guest starts
-        // booting immediately without waiting for api.sock or two HTTP round-trips.
-        // Use shared=off for ephemeral non-vhost-user VMs (avoids tmpfs memfd fault
-        // overhead, cutting cold boot by ~65ms), and shared=on whenever vhost-user
-        // (fs/net) or persistent/snapshot-capable execution is requested.
+        // The VM's configuration, which carries the run token on its kernel
+        // command line, goes to the VMM over its API socket in the private run
+        // directory. It never goes on the VMM's argument list, which any user
+        // of the host can read from /proc.
+        //
+        // Guest memory is shared only when something outside the VMM maps it
+        // (vhost-user fs/net) or the run is persistent or checkpoint-capable;
+        // a discard-disk run keeps it private, which boots faster.
         let c = &self.config;
-        let need_shared = !fs_sockets.is_empty() || c.network_fd.is_some() || !c.disk_ephemeral;
-        let console_arg = if c.serial_read_fd.is_some() {
-            "tty"
-        } else if c.serial_write_fd.is_some() {
-            "file=/proc/self/fd/1"
-        } else {
-            "off"
-        };
-
-        let mut cmd = Command::new(&ch_bin);
-        cmd.arg("--api-socket")
-            .arg(format!("path={}", self.api_socket))
-            .arg("--kernel")
-            .arg(&c.kernel_path)
-            .arg("--cmdline")
-            .arg(&c.command_line)
-            .arg("--cpus")
-            .arg(format!("boot={},max={}", c.cpu_count, c.cpu_count))
-            .arg("--memory")
-            .arg(format!(
-                "size={},shared={}",
-                c.memory_size,
-                if need_shared { "on" } else { "off" }
-            ))
-            .arg("--serial")
-            .arg("off")
-            .arg("--console")
-            .arg(console_arg)
-            .arg("--rng")
-            .arg("src=/dev/urandom");
-
-        if let Some(ref initrd) = c.initrd_path {
-            cmd.arg("--initramfs").arg(initrd);
-        }
-        if let Some(ref disk) = c.disk_path {
-            let ro = if c.disk_read_only { "on" } else { "off" };
-            let disk_arg = if disk.ends_with(".qcow2") {
-                format!(
-                    "path={},readonly={},image_type=qcow2,backing_files=on",
-                    disk, ro
-                )
-            } else {
-                format!("path={},readonly={},image_type=raw", disk, ro)
-            };
-            cmd.arg("--disk").arg(disk_arg);
-        }
-        if c.has_socket {
-            cmd.arg("--vsock")
-                .arg(format!("cid={},socket={}", GUEST_CID, self.vsock_socket));
-        }
-        for (tag, socket) in &fs_sockets {
-            cmd.arg("--fs").arg(format!(
-                "tag={},socket={},num_queues=1,queue_size=1024",
-                tag,
-                socket.to_string_lossy()
-            ));
-        }
-        if c.network_fd.is_some() {
-            let mut net_arg = format!(
-                "vhost_user=true,vhost_socket={},num_queues=2,queue_size=256",
-                net_socket.to_string_lossy()
-            );
-            if let Some(mac) = c.network_mac {
-                net_arg.push_str(&format!(
-                    ",mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                ));
-            }
-            cmd.arg("--net").arg(net_arg);
-        }
-
-        let mut child = cmd
+        let shared = !fs_sockets.is_empty() || c.network_fd.is_some() || !c.disk_ephemeral;
+        let mut child = launch_command(&ch_bin, &self.api_socket)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| VzError::new(format!("spawn cloud-hypervisor: {}", e)))?;
+
+        let created = if wait_for_socket(&self.api_socket, Duration::from_secs(5)) {
+            let body = boot_config(c, &self.vsock_socket, &fs_sockets, &net_socket, shared);
+            api::put(&self.api_socket, "vm.create", Some(&body.to_string()))
+                .and_then(|_| api::put(&self.api_socket, "vm.boot", None))
+        } else {
+            Err(VzError::new("cloud-hypervisor API socket did not appear"))
+        };
+        if let Err(e) = created {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
 
         *self.ch_pid.lock().unwrap() = Some(child.id() as i32);
         self.running.store(true, Ordering::Release);
@@ -737,5 +774,96 @@ mod tests {
         assert!(private_run_dir(&link).is_err());
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&target).unwrap();
+    }
+
+    #[test]
+    fn only_a_stale_socket_is_removed_from_a_path_a_snapshot_names() {
+        let dir = scratch("stale");
+        private_run_dir(&dir).unwrap();
+        let socket = dir.join("vsock.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        remove_stale_socket(socket.to_str().unwrap());
+        assert!(!socket.exists());
+
+        let file = dir.join("id_ed25519");
+        std::fs::write(&file, b"key").unwrap();
+        remove_stale_socket(file.to_str().unwrap());
+        assert!(file.exists(), "a regular file is not removed");
+
+        let link = dir.join("link");
+        symlink(&file, &link).unwrap();
+        remove_stale_socket(link.to_str().unwrap());
+        assert!(link.exists() && file.exists(), "a link is not followed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn machine(disk: &str) -> ConfigData {
+        ConfigData {
+            cpu_count: 2,
+            memory_size: 512 << 20,
+            kernel_path: "/k/Image".into(),
+            initrd_path: Some("/k/initramfs".into()),
+            command_line: "console=hvc0 hanzo.token=abcd quiet".into(),
+            serial_read_fd: None,
+            serial_write_fd: Some(1),
+            disk_path: Some(disk.into()),
+            disk_read_only: true,
+            disk_ephemeral: true,
+            network_fd: None,
+            network_mac: None,
+            has_socket: true,
+            mounts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_vmm_is_started_with_its_api_socket_and_nothing_else() {
+        let cmd = launch_command(Path::new("/bin/ch"), "/run/x/api.sock");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["--api-socket", "path=/run/x/api.sock"]);
+    }
+
+    #[test]
+    fn the_command_line_with_the_token_goes_in_the_body_of_vm_create() {
+        let cfg = boot_config(
+            &machine("/d/rootfs.ext4"),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        assert_eq!(
+            cfg["payload"]["cmdline"],
+            "console=hvc0 hanzo.token=abcd quiet"
+        );
+        assert_eq!(cfg["payload"]["kernel"], "/k/Image");
+        assert_eq!(cfg["payload"]["initramfs"], "/k/initramfs");
+        assert_eq!(cfg["memory"]["shared"], false);
+        assert_eq!(cfg["console"]["mode"], "File");
+        assert_eq!(cfg["vsock"]["socket"], "/run/x/vsock.sock");
+        assert_eq!(cfg["disks"][0]["image_type"], "Raw");
+        assert_eq!(cfg["disks"][0]["readonly"], true);
+        assert!(cfg.get("net").is_none() && cfg.get("fs").is_none());
+    }
+
+    #[test]
+    fn a_qcow2_disk_keeps_its_backing_files_and_shared_memory_is_asked_for() {
+        let mut c = machine("/d/overlay.qcow2");
+        c.network_fd = Some(5);
+        c.network_mac = Some([2, 0, 0, 0, 0, 1]);
+        let fs = [("work".to_string(), PathBuf::from("/run/x/fs-work.sock"))];
+        let cfg = boot_config(
+            &c,
+            "/run/x/vsock.sock",
+            &fs,
+            Path::new("/run/x/net.sock"),
+            true,
+        );
+        assert_eq!(cfg["disks"][0]["image_type"], "Qcow2");
+        assert_eq!(cfg["disks"][0]["backing_files"], true);
+        assert_eq!(cfg["memory"]["shared"], true);
+        assert_eq!(cfg["net"][0]["mac"], "02:00:00:00:00:01");
+        assert_eq!(cfg["net"][0]["vhost_user"], true);
+        assert_eq!(cfg["fs"][0]["tag"], "work");
     }
 }
