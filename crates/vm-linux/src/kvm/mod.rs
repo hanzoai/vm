@@ -1,6 +1,7 @@
 pub mod devices;
 pub mod layout;
 pub mod virtio_fs;
+mod vsock;
 
 use std::fs::File;
 use std::io::Read;
@@ -43,7 +44,7 @@ pub struct KvmVm {
     pub running: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     pause_sync: Arc<(Mutex<PauseState>, Condvar)>,
-    pub guest_cid: u64,
+    pub(crate) vsock: Option<Arc<vsock::GuestVsock>>,
     #[allow(dead_code)]
     _gic: DeviceFd,
 }
@@ -61,7 +62,6 @@ pub struct VmCreateConfig {
     pub network_fd: Option<i32>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
-    pub guest_cid: u64,
     /// Virtio-fs mounts: (tag, host_path, read_only).
     pub mounts: Vec<(String, String, bool)>,
 }
@@ -161,23 +161,28 @@ impl KvmVm {
             virtio_idx += 1;
         }
 
-        // Vhost-vsock
-        let guest_cid = config.guest_cid;
-        if config.has_vsock {
+        // Claim the address before any vCPU or client can observe it.
+        let vsock = if config.has_vsock {
+            let backend = VhostVsockBackend::new()
+                .map_err(|e| VzError::new(format!("failed to claim vhost-vsock: {e}")))?;
+            let claim = backend.claim.clone();
             let spi = VIRTIO_SPI_BASE + virtio_idx;
             let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
             bus.add(
                 base,
                 VIRTIO_MMIO_SIZE,
                 Box::new(VirtioMmioDevice::new(
-                    Box::new(VhostVsockBackend::new(guest_cid)),
+                    Box::new(backend),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),
                 )),
             );
             virtio_idx += 1;
-        }
+            Some(claim)
+        } else {
+            None
+        };
 
         // Virtio-fs mounts (one device per mount)
         for (tag, host_path, read_only) in &config.mounts {
@@ -274,7 +279,7 @@ impl KvmVm {
                 }),
                 Condvar::new(),
             )),
-            guest_cid,
+            vsock,
             _gic: gic,
         })
     }

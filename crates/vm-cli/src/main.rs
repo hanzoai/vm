@@ -29,6 +29,16 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Capabilities => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let exclusive_guest_cid = vm::VirtualMachine::EXCLUSIVE_GUEST_CID;
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let exclusive_guest_cid = false;
+            println!(
+                "{}",
+                serde_json::json!({ "exclusive_guest_cid": exclusive_guest_cid })
+            );
+        }
         Commands::Run {
             vm,
             from,

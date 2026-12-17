@@ -101,6 +101,9 @@ pub(crate) struct Cli {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
+    /// Print backend capabilities as JSON without opening a VM or loading a config
+    Capabilities,
+
     /// Boot a VM and run a command inside it
     Run {
         #[command(flatten)]
@@ -227,6 +230,12 @@ mod tests {
     #[test]
     fn cli_command_tree_is_valid_and_parses_units_and_resize() {
         Cli::command().debug_assert();
+        assert!(matches!(
+            Cli::try_parse_from(["hanzo-vm", "capabilities"])
+                .unwrap()
+                .command,
+            Commands::Capabilities
+        ));
 
         let run = Cli::try_parse_from([
             "hanzo-vm", "run", "--cpus", "8", "--memory", "8GiB", "--disk", "32GiB", "uname", "-a",

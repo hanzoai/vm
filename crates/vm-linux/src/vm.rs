@@ -1,6 +1,6 @@
 use std::net::TcpStream;
 use std::os::unix::io::FromRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -8,17 +8,6 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use crate::configuration::VirtualMachineConfiguration;
 use crate::error::{Result, VzError};
 use crate::kvm::{self, layout};
-
-static CID_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Allocate a collision-free host-wide guest vsock CID (>= 3, < u32::MAX) so
-/// parallel VMs across processes and within one process never collide on
-/// VHOST_VSOCK_SET_GUEST_CID.
-fn allocate_guest_cid() -> u64 {
-    let pid = (std::process::id() as u64) & 0x1F_FFFF;
-    let seq = CID_SEQ.fetch_add(1, Ordering::Relaxed) & 0x3FF;
-    layout::GUEST_CID + (pid << 10) + seq
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmState {
@@ -30,8 +19,7 @@ pub enum VmState {
 }
 
 pub struct VirtualMachine {
-    vm: Mutex<Option<kvm::KvmVm>>,
-    guest_cid: u64,
+    vm: Mutex<Result<kvm::KvmVm>>,
     state_tx: Sender<VmState>,
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
@@ -39,12 +27,14 @@ pub struct VirtualMachine {
 }
 
 impl VirtualMachine {
+    /// Clients may require the guest's kernel-registered address before boot.
+    pub const EXCLUSIVE_GUEST_CID: bool = true;
+
     pub fn new(config: &VirtualMachineConfiguration) -> Self {
         let inner = config.inner.borrow();
         let (state_tx, state_rx) = bounded(4);
         let running = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let guest_cid = allocate_guest_cid();
 
         let create_config = kvm::VmCreateConfig {
             cpu_count: inner.cpu_count,
@@ -59,33 +49,15 @@ impl VirtualMachine {
             network_fd: inner.network_fd,
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,
-            guest_cid,
             mounts: inner.mounts.clone(),
         };
 
-        match kvm::KvmVm::create(create_config) {
-            Ok(kvm_vm) => {
-                let cid = kvm_vm.guest_cid;
-                VirtualMachine {
-                    vm: Mutex::new(Some(kvm_vm)),
-                    guest_cid: cid,
-                    state_tx,
-                    state_rx,
-                    running,
-                    paused,
-                }
-            }
-            Err(e) => {
-                eprintln!("hanzo-vm: failed to create KVM VM: {}", e);
-                VirtualMachine {
-                    vm: Mutex::new(None),
-                    guest_cid,
-                    state_tx,
-                    state_rx,
-                    running,
-                    paused,
-                }
-            }
+        VirtualMachine {
+            vm: Mutex::new(kvm::KvmVm::create(create_config)),
+            state_tx,
+            state_rx,
+            running,
+            paused,
         }
     }
 
@@ -96,9 +68,7 @@ impl VirtualMachine {
 
     pub fn start(&self) -> Result<()> {
         let mut vm = self.vm.lock().unwrap();
-        let kvm_vm = vm
-            .as_mut()
-            .ok_or_else(|| VzError::new("VM was not created successfully"))?;
+        let kvm_vm = vm.as_mut().map_err(|e| e.clone())?;
 
         kvm_vm
             .start()
@@ -130,7 +100,7 @@ impl VirtualMachine {
 
     pub fn stop(&self) -> Result<()> {
         let mut vm = self.vm.lock().unwrap();
-        if let Some(kvm_vm) = vm.as_mut() {
+        if let Ok(kvm_vm) = vm.as_mut() {
             kvm_vm.stop();
         }
         self.running.store(false, Ordering::Release);
@@ -141,9 +111,7 @@ impl VirtualMachine {
 
     pub fn pause(&self) -> Result<()> {
         let mut vm = self.vm.lock().unwrap();
-        let kvm_vm = vm
-            .as_mut()
-            .ok_or_else(|| VzError::new("VM was not created successfully"))?;
+        let kvm_vm = vm.as_mut().map_err(|e| e.clone())?;
         kvm_vm.pause()?;
         self.paused.store(true, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Paused);
@@ -152,9 +120,7 @@ impl VirtualMachine {
 
     pub fn resume(&self) -> Result<()> {
         let mut vm = self.vm.lock().unwrap();
-        let kvm_vm = vm
-            .as_mut()
-            .ok_or_else(|| VzError::new("VM was not created successfully"))?;
+        let kvm_vm = vm.as_mut().map_err(|e| e.clone())?;
         kvm_vm.resume()?;
         self.paused.store(false, Ordering::Release);
         let _ = self.state_tx.try_send(VmState::Running);
@@ -166,7 +132,7 @@ impl VirtualMachine {
     }
 
     pub fn can_start(&self) -> bool {
-        self.vm.lock().unwrap().is_some()
+        self.vm.lock().unwrap().is_ok()
     }
 
     pub fn can_stop(&self) -> bool {
@@ -184,8 +150,29 @@ impl VirtualMachine {
         self.can_stop()
     }
 
+    /// The guest's registered vsock address, only while its device is active.
+    /// A VM that failed to claim an address, never activated its device, or
+    /// reset it yields an error here, so nothing is ever dialed.
+    fn dial_target(&self) -> Result<u32> {
+        let vm = self.vm.lock().unwrap();
+        let vm = vm.as_ref().map_err(Clone::clone)?;
+        if !vm.running.load(Ordering::Acquire) {
+            return Err(VzError::new("VM is not running"));
+        }
+        vm.vsock
+            .as_ref()
+            .and_then(|v| v.active_cid())
+            .ok_or_else(|| VzError::new("guest vsock is not ready"))
+    }
+
     /// Connect to a vsock port on the guest via AF_VSOCK.
     pub fn connect_to_vsock_port(&self, port: u32) -> Result<TcpStream> {
+        // The claim outlives this call, so the address stays ours while dialing
+        // without holding the VM lock across the connect timeout.
+        Self::dial(self.dial_target()?, port)
+    }
+
+    fn dial(cid: u32, port: u32) -> Result<TcpStream> {
         let sock = unsafe { libc::socket(layout::AF_VSOCK, libc::SOCK_STREAM, 0) };
         if sock < 0 {
             return Err(VzError::new(format!(
@@ -205,7 +192,7 @@ impl VirtualMachine {
             svm_family: layout::AF_VSOCK as libc::sa_family_t,
             svm_reserved1: 0,
             svm_port: port,
-            svm_cid: self.guest_cid as u32,
+            svm_cid: cid,
             svm_zero: [0u8; 4],
         };
 
@@ -267,7 +254,7 @@ impl VirtualMachine {
     }
 
     pub fn state(&self) -> VmState {
-        if self.vm.lock().unwrap().is_none() {
+        if self.vm.lock().unwrap().is_err() {
             return VmState::Error;
         }
         if self.running.load(Ordering::Acquire) {
@@ -287,13 +274,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guest_cid_is_unique_and_valid_u32() {
-        let c1 = allocate_guest_cid();
-        let c2 = allocate_guest_cid();
-        assert_ne!(c1, c2);
-        assert!(c1 >= layout::GUEST_CID);
-        assert!(c2 >= layout::GUEST_CID);
-        assert!(c1 < u32::MAX as u64);
-        assert!(c2 < u32::MAX as u64);
+    fn failed_claim_cannot_start_or_dial_on_retry() {
+        let (state_tx, state_rx) = bounded(1);
+        let vm = VirtualMachine {
+            vm: Mutex::new(Err(VzError::new("CID claim failed"))),
+            state_tx,
+            state_rx,
+            running: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!vm.can_start());
+        assert_eq!(vm.state(), VmState::Error);
+        assert_eq!(vm.start().unwrap_err().to_string(), "CID claim failed");
+        for _ in 0..2 {
+            assert_eq!(
+                vm.connect_to_vsock_port(42).unwrap_err().to_string(),
+                "CID claim failed"
+            );
+        }
     }
 }

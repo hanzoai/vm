@@ -52,6 +52,21 @@ access once with:
 sudo setfacl -m u:$USER:rw /dev/vhost-vsock
 ```
 
+Each arm64 guest claims its own vsock address from the kernel before it boots,
+keeps it across device resets, and is dialed only while its device is active.
+A guest that cannot claim one fails to start; no client is ever connected to
+another guest. `hanzo-vm capabilities` prints `{"exclusive_guest_cid": true}`
+for a binary that does this. To check two concurrent guests on a dedicated
+arm64 KVM worker with staged guest assets:
+
+```sh
+python3 scripts/test-arm64-isolation.py target/release/hanzo-vm /path/to/Image /path/to/rootfs.ext4
+```
+
+It opens two guests with no mounts, forwards or network, and checks distinct
+boot IDs, private markers at one path, the first guest still answering after
+the second exits, and instance cleanup.
+
 x86_64 drives release binaries of cloud-hypervisor (verified with v53.0) and
 virtiofsd (verified with 1.10.0), looked up on `PATH` and in `~/.local/bin`:
 

@@ -33,7 +33,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - run: cargo check -p vm-linux
+      - run: cargo test --locked -p vm-linux --lib
+      - run: cargo check --locked -p hanzo-vm
       # The hanzo CLI links vm-measure on all five targets it ships. 2.0.1 and
       # 2.0.2 compiled on unix only, and every Windows build of the CLI since
       # failed on them, so this leg compiles it for Windows too.

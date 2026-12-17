@@ -7,6 +7,7 @@ use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::layout;
+use super::vsock::GuestVsock;
 
 // ===========================================================================
 // MMIO device trait + bus
@@ -990,8 +991,7 @@ fn net_rx_loop(
 // ===========================================================================
 
 pub struct VhostVsockBackend {
-    guest_cid: u64,
-    vhost_fd: Option<RawFd>,
+    pub(super) claim: Arc<GuestVsock>,
     kick_evts: Vec<EventFd>,
     call_evts: Vec<EventFd>,
     irq_running: Arc<AtomicBool>,
@@ -1002,16 +1002,37 @@ pub struct VhostVsockBackend {
 }
 
 impl VhostVsockBackend {
-    pub fn new(guest_cid: u64) -> Self {
-        VhostVsockBackend {
-            guest_cid,
-            vhost_fd: None,
+    pub fn new() -> std::io::Result<Self> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/vhost-vsock")?;
+        if unsafe { libc::ioctl(file.as_raw_fd(), VHOST_SET_OWNER) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Seed only spreads contenders. The kernel owns the allocation, and
+        // the file holding it remains open across virtio driver resets.
+        let seed = RandomState::new().hash_one(std::process::id()) as u32;
+        let claim = GuestVsock::claim(file, seed, |file, cid| {
+            let cid = u64::from(cid);
+            if unsafe { libc::ioctl(file.as_raw_fd(), VHOST_VSOCK_SET_GUEST_CID, &cid) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })?;
+
+        Ok(VhostVsockBackend {
+            claim: Arc::new(claim),
             kick_evts: Vec::new(),
             call_evts: Vec::new(),
             irq_running: Arc::new(AtomicBool::new(false)),
             irq_thread: None,
-            shutdown_evt: EventFd::new(0).expect("eventfd"),
-        }
+            shutdown_evt: EventFd::new(0)?,
+        })
     }
 }
 
@@ -1104,8 +1125,7 @@ impl VirtioBackend for VhostVsockBackend {
 
     fn config_read(&self, offset: u64) -> u32 {
         match offset {
-            0 => self.guest_cid as u32,
-            4 => (self.guest_cid >> 32) as u32,
+            0 => self.claim.cid(),
             _ => 0,
         }
     }
@@ -1120,41 +1140,28 @@ impl VirtioBackend for VhostVsockBackend {
         irq: u32,
         _interrupt_status: Arc<AtomicU32>,
     ) {
-        let vhost_fd =
-            unsafe { libc::open(c"/dev/vhost-vsock".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if vhost_fd < 0 {
-            eprintln!(
-                "hanzo-vm: failed to open /dev/vhost-vsock: {}",
-                std::io::Error::last_os_error()
-            );
-            return;
+        let vhost_fd = self.claim.file.as_raw_fd();
+        // A partially programmed queue must not become a client endpoint.
+        macro_rules! configure {
+            ($request:expr, $arg:expr) => {
+                if libc::ioctl(vhost_fd, $request, $arg) < 0 {
+                    eprintln!(
+                        "hanzo-vm: {} failed: {}",
+                        stringify!($request),
+                        std::io::Error::last_os_error()
+                    );
+                    return;
+                }
+            };
         }
-        self.vhost_fd = Some(vhost_fd);
-
         unsafe {
-            // Exact order matching Cloud Hypervisor / Firecracker:
-            // 1. OWNER → 2. FEATURES → 3. MEM_TABLE → 4. queues (NUM, ADDR, BASE, CALL, KICK) → 5. CID → 6. IRQFD
-            if libc::ioctl(vhost_fd, VHOST_SET_OWNER) < 0 {
-                eprintln!(
-                    "hanzo-vm: VHOST_SET_OWNER failed: {}",
-                    std::io::Error::last_os_error()
-                );
-                return;
-            }
-
             // Negotiate features — get supported, intersect, set
             // _IOR(VHOST_VIRTIO, 0, u64): dir=read<<30, size=8<<16, type<<8, nr=0.
             let get_features: u64 = (2u64 << 30) | (8u64 << 16) | (VHOST_VIRTIO << 8);
             let mut avail_features: u64 = 0;
-            libc::ioctl(vhost_fd, get_features, &mut avail_features);
+            configure!(get_features, &mut avail_features);
             let features = avail_features & VIRTIO_F_VERSION_1;
-            if libc::ioctl(vhost_fd, VHOST_SET_FEATURES, &features) < 0 {
-                eprintln!(
-                    "hanzo-vm: VHOST_SET_FEATURES failed: {}",
-                    std::io::Error::last_os_error()
-                );
-                return;
-            }
+            configure!(VHOST_SET_FEATURES, &features);
 
             // Memory table
             let host_addr = guest_to_host(mem, layout::DRAM_BASE);
@@ -1173,26 +1180,21 @@ impl VirtioBackend for VhostVsockBackend {
                         _flags_padding: 0,
                     },
                 };
-                if libc::ioctl(vhost_fd, VHOST_SET_MEM_TABLE, &mem_table) < 0 {
-                    eprintln!(
-                        "hanzo-vm: VHOST_SET_MEM_TABLE failed: {}",
-                        std::io::Error::last_os_error()
-                    );
-                    return;
-                }
+                configure!(VHOST_SET_MEM_TABLE, &mem_table);
+            } else {
+                return;
             }
 
             // Set up vrings — only RX (0) and TX (1)
+            if queues.len() < 2 || queues[..2].iter().any(|q| !q.ready || q.size == 0) {
+                return;
+            }
             for (i, q) in queues.iter().enumerate().take(2) {
-                if !q.ready || q.size == 0 {
-                    continue;
-                }
-
                 let vring_num = VhostVringState {
                     index: i as u32,
                     num: q.size as u32,
                 };
-                libc::ioctl(vhost_fd, VHOST_SET_VRING_NUM, &vring_num);
+                configure!(VHOST_SET_VRING_NUM, &vring_num);
 
                 let vring_addr = VhostVringAddr {
                     index: i as u32,
@@ -1202,13 +1204,13 @@ impl VirtioBackend for VhostVsockBackend {
                     avail_user_addr: guest_to_host(mem, q.avail_addr),
                     log_guest_addr: 0,
                 };
-                libc::ioctl(vhost_fd, VHOST_SET_VRING_ADDR, &vring_addr);
+                configure!(VHOST_SET_VRING_ADDR, &vring_addr);
 
                 let vring_base = VhostVringState {
                     index: i as u32,
                     num: 0,
                 };
-                libc::ioctl(vhost_fd, VHOST_SET_VRING_BASE, &vring_base);
+                configure!(VHOST_SET_VRING_BASE, &vring_base);
 
                 let kick_evt = EventFd::new(0).expect("eventfd");
                 let call_evt = EventFd::new(0).expect("eventfd");
@@ -1217,38 +1219,21 @@ impl VirtioBackend for VhostVsockBackend {
                     index: i as u32,
                     fd: call_evt.as_raw_fd(),
                 };
-                libc::ioctl(vhost_fd, VHOST_SET_VRING_CALL, &call_file);
+                configure!(VHOST_SET_VRING_CALL, &call_file);
 
                 // KICK last — starts the vhost data plane
                 let kick_file = VhostVringFile {
                     index: i as u32,
                     fd: kick_evt.as_raw_fd(),
                 };
-                libc::ioctl(vhost_fd, VHOST_SET_VRING_KICK, &kick_file);
+                configure!(VHOST_SET_VRING_KICK, &kick_file);
 
                 self.kick_evts.push(kick_evt);
                 self.call_evts.push(call_evt);
             }
 
-            // CID AFTER queue setup
-            if libc::ioctl(vhost_fd, VHOST_VSOCK_SET_GUEST_CID, &self.guest_cid) < 0 {
-                eprintln!(
-                    "hanzo-vm: VHOST_VSOCK_SET_GUEST_CID failed: {}",
-                    std::io::Error::last_os_error()
-                );
-                return;
-            }
-
-            // START the vhost worker — without this, no queues are processed!
             let running: libc::c_int = 1;
-            if libc::ioctl(vhost_fd, VHOST_VSOCK_SET_RUNNING, &running) < 0 {
-                eprintln!(
-                    "hanzo-vm: VHOST_VSOCK_SET_RUNNING failed: {}",
-                    std::io::Error::last_os_error()
-                );
-                return;
-            }
-            // Vhost worker is now running and processing queues.
+            configure!(VHOST_VSOCK_SET_RUNNING, &running);
 
             // Can't use KVM_IRQFD because we need to set InterruptStatus
             // BEFORE the interrupt reaches the guest.
@@ -1295,6 +1280,7 @@ impl VirtioBackend for VhostVsockBackend {
                     }
                 })
                 .ok();
+            self.claim.set_ready(self.irq_thread.is_some());
         }
     }
 
@@ -1313,7 +1299,19 @@ impl VirtioBackend for VhostVsockBackend {
     }
 
     fn reset(&mut self) {
-        self.irq_running.store(false, Ordering::Release);
+        self.claim.set_ready(false);
+        if self.irq_running.swap(false, Ordering::AcqRel) {
+            let stopped: libc::c_int = 0;
+            // Stop queue processing without releasing (and racing to reclaim)
+            // the guest address. Closing the device on drop releases it.
+            unsafe {
+                libc::ioctl(
+                    self.claim.file.as_raw_fd(),
+                    VHOST_VSOCK_SET_RUNNING,
+                    &stopped,
+                );
+            }
+        }
         let _ = self.shutdown_evt.write(1);
         if let Some(h) = self.irq_thread.take() {
             let _ = h.join();
@@ -1321,11 +1319,6 @@ impl VirtioBackend for VhostVsockBackend {
         let _ = self.shutdown_evt.read(); // drain for the next activate
         self.kick_evts.clear();
         self.call_evts.clear();
-        if let Some(fd) = self.vhost_fd.take() {
-            unsafe {
-                libc::close(fd);
-            }
-        }
     }
 }
 
