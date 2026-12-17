@@ -403,6 +403,11 @@ pub fn sanitize_ch_config(raw_json: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Rebind sanitized placeholders in Cloud Hypervisor `config.json` to target-host paths.
+///
+/// The disk and vsock paths must be the placeholders `sanitize_ch_config`
+/// writes. Any other path would be opened (a disk) or removed (a vsock socket)
+/// by the restore on the strength of whoever sealed the manifest, so it is an
+/// error, as is more than one disk.
 pub fn rebind_ch_config(
     raw_json: &[u8],
     target_disk: &Path,
@@ -411,22 +416,30 @@ pub fn rebind_ch_config(
     let mut cfg: serde_json::Value =
         serde_json::from_slice(raw_json).context("parse sanitized config.json")?;
     if let Some(disks) = cfg.get_mut("disks").and_then(|v| v.as_array_mut()) {
+        anyhow::ensure!(
+            disks.len() <= 1,
+            "portable FullSuspend supports at most one root disk"
+        );
         if let Some(disk0) = disks.first_mut().and_then(|d| d.as_object_mut()) {
-            if disk0.get("path").and_then(|v| v.as_str()) == Some(PORTABLE_DISK_PLACEHOLDER) {
-                disk0.insert(
-                    "path".into(),
-                    serde_json::Value::String(target_disk.to_string_lossy().into_owned()),
-                );
-            }
+            anyhow::ensure!(
+                disk0.get("path").and_then(|v| v.as_str()) == Some(PORTABLE_DISK_PLACEHOLDER),
+                "portable snapshot config.json names a disk path of its own"
+            );
+            disk0.insert(
+                "path".into(),
+                serde_json::Value::String(target_disk.to_string_lossy().into_owned()),
+            );
         }
     }
     if let Some(vsock) = cfg.get_mut("vsock").and_then(|v| v.as_object_mut()) {
-        if vsock.get("socket").and_then(|v| v.as_str()) == Some(PORTABLE_VSOCK_PLACEHOLDER) {
-            vsock.insert(
-                "socket".into(),
-                serde_json::Value::String(target_vsock.to_string_lossy().into_owned()),
-            );
-        }
+        anyhow::ensure!(
+            vsock.get("socket").and_then(|v| v.as_str()) == Some(PORTABLE_VSOCK_PLACEHOLDER),
+            "portable snapshot config.json names a vsock socket path of its own"
+        );
+        vsock.insert(
+            "socket".into(),
+            serde_json::Value::String(target_vsock.to_string_lossy().into_owned()),
+        );
     }
     Ok(serde_json::to_vec(&cfg)?)
 }
@@ -1300,5 +1313,35 @@ mod tests {
             "fs": [{ "tag": "share0", "socket": "/tmp/fs.sock" }]
         });
         assert!(sanitize_ch_config(&serde_json::to_vec(&with_fs).unwrap()).is_err());
+    }
+
+    #[test]
+    fn rebind_refuses_a_config_that_names_paths_of_its_own() {
+        let rebind = |cfg: serde_json::Value| {
+            rebind_ch_config(
+                &serde_json::to_vec(&cfg).unwrap(),
+                Path::new("/var/host-b/disk.ext4"),
+                Path::new("/var/host-b/vsock.sock"),
+            )
+        };
+        let disk = |path: &str| serde_json::json!({ "path": path });
+        // A real disk in place of the placeholder.
+        assert!(rebind(serde_json::json!({ "disks": [disk("/home/b/.ssh/id_ed25519")] })).is_err());
+        // A real socket path in place of the placeholder.
+        assert!(rebind(serde_json::json!({
+            "vsock": { "cid": 3, "socket": "/home/b/.ssh/agent.sock" }
+        }))
+        .is_err());
+        // A second disk, which sanitising never leaves.
+        assert!(rebind(serde_json::json!({
+            "disks": [disk(PORTABLE_DISK_PLACEHOLDER), disk(PORTABLE_DISK_PLACEHOLDER)]
+        }))
+        .is_err());
+        // The placeholders themselves rebind.
+        rebind(serde_json::json!({
+            "disks": [disk(PORTABLE_DISK_PLACEHOLDER)],
+            "vsock": { "cid": 3, "socket": PORTABLE_VSOCK_PLACEHOLDER }
+        }))
+        .unwrap();
     }
 }
