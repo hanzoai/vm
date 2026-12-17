@@ -164,6 +164,35 @@ hanzo-vm checkpoint list
 hanzo-vm checkpoint delete myenv
 ```
 
+### Boot benchmark
+
+Run this on a Linux host with read/write access to `/dev/kvm` or on Apple
+Silicon macOS. Install Python 3 and `/usr/bin/time` (GNU time on Linux).
+A source build also needs CMake, a C/C++ compiler, and libclang with its headers.
+
+```sh
+cargo build --release --locked
+cargo test --locked
+python3 scripts/benchmark-boot.py --binary ./target/release/hanzo-vm --warmups 10 --runs 100 --pause-resume-runs 20 > boot.csv
+```
+
+The harness records each lifecycle mode separately so disk-backed reboots are
+never conflated with live memory restore:
+
+- `cold`: fresh cold-boot from the base rootfs image.
+- `disk_checkpoint_reboot`: fresh cold-boot from a saved `--from` disk checkpoint (verified by a rootfs marker file).
+- `memory_snapshot_restore`: live memory+device snapshot restore via `hanzo-vm run --restore <dir>` (supported on Linux x86_64 Cloud Hypervisor; explicitly reported as `unavailable` elsewhere).
+- `in_place_pause_resume`: live VM `pause` -> `resume` -> `exec` latency over `--stdio` JSON-RPC (when `--pause-resume-runs > 0`).
+
+Raw per-iteration samples go to stdout as CSV (`guest_ready_ms`, `command_done_ms`,
+`stop_reclaim_ms`, `wall_ms`, `peak_child_rss_bytes`). Per-mode `p50`/`p95`/`p99`,
+failed run counts, and host metadata go to stderr (and optionally `--json-out`).
+The harness unit tests run without `/dev/kvm`:
+
+```sh
+python3 -m unittest scripts/test_benchmark_boot.py
+```
+
 ### Measurement
 
 `hanzo-vm measure` states what a boot would be — the kernel, the command line
