@@ -16,7 +16,7 @@ forge_url=${FORGE_URL:-${GITHUB_SERVER_URL:-https://factory.hanzo.ai}}
 forge_url=${forge_url%/}
 forge_tok=${FORGE_TOKEN:-${GITHUB_TOKEN:-}}
 if [ -n "$forge_tok" ]; then
-  fapi="$forge_url/api/v1/repos/$repo"
+  fapi="$forge_url/v1/repos/$repo"
   fauth=(-H "Authorization: token $forge_tok" -H "Accept: application/json")
   fid=$(curl -fsS "${fauth[@]}" "$fapi/releases/tags/$tag" 2>/dev/null | jq -r '.id // empty' || true)
   if [ -z "$fid" ]; then

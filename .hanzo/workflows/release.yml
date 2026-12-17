@@ -201,7 +201,7 @@ jobs:
           mkdir -p dist
           furl="${GITHUB_SERVER_URL:-https://factory.hanzo.ai}"
           furl="${furl%/}"
-          fapi="$furl/api/v1/repos/${GH_REPO}"
+          fapi="$furl/v1/repos/${GH_REPO}"
           fauth=(-H "Authorization: token ${FORGE_TOKEN}" -H "Accept: application/json")
           fid=$(curl -fsS "${fauth[@]}" "$fapi/releases?limit=50" | jq -r --arg t "$TAG" 'first(.[]|select(.tag_name==$t)|.id)//empty')
           [ -n "$fid" ] || { echo "::error::no Factory release for $TAG"; exit 1; }
