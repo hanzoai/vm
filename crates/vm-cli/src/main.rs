@@ -47,12 +47,16 @@ fn main() -> Result<()> {
                     } else {
                         vec!["/bin/sh".to_string()]
                     };
+                    boot::trace_boot("restore start");
                     let sb = vm::Sandbox::from_snapshot(snap_dir)?;
                     sb.wait_ready()?;
+                    boot::trace_boot("guest vsock ready");
                     let mut out = std::io::stdout();
                     let mut err = std::io::stderr();
                     let code = sb.exec(&cmd, &mut out, &mut err)?;
+                    boot::trace_boot("command done");
                     let _ = sb.stop();
+                    boot::trace_boot("vm stopped");
                     code
                 };
                 process::exit(code);
