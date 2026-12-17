@@ -43,7 +43,10 @@ impl S3Config {
                 .unwrap_or_default(),
             secret_key: env_any(&["HANZO_VM_S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"])
                 .unwrap_or_default(),
-            prefix: env_any(&["HANZO_VM_S3_PREFIX"]).unwrap_or_else(|| "chunks".into()),
+            prefix: env_any(&["HANZO_VM_S3_PREFIX"])
+                .map(|p| p.trim_matches('/').to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "chunks".into()),
         })
     }
 }
