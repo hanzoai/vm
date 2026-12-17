@@ -818,6 +818,9 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
     let instance_dir = format!("{}/instances/sdk-{}-{}", data_dir, std::process::id(), seq,);
     std::fs::create_dir_all(&instance_dir)?;
     let work_rootfs = format!("{}/rootfs.ext4", instance_dir);
+    // A clone never replaces a file, so one left by an earlier process that had
+    // this pid goes first.
+    let _ = std::fs::remove_file(&work_rootfs);
 
     if use_nbd {
         // CAS mode: NBD server handles I/O, just need a placeholder file
