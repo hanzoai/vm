@@ -1,0 +1,35 @@
+[package]
+name = "hanzo-container"
+version = "2.2.1"
+edition = "2021"
+description = "Native Hanzo microVM container runtime for Kubernetes and containerd (RuntimeClass: kvm)"
+license = "Apache-2.0"
+repository = "https://github.com/hanzoai/vm"
+
+[lib]
+name = "hanzo_container"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hanzo-container"
+path = "src/main.rs"
+
+[dependencies]
+vm-core = { version = "2.2.1", path = "../vm" }
+vm-proto = { version = "2.2.1", path = "../vm-proto" }
+vm-measure = { version = "2.2.1", path = "../vm-measure" }
+vm-store = { version = "2.2.1", path = "../vm-store" }
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
