@@ -18,10 +18,10 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use hanzo_container::{
-    bind_unix_socket, current_capabilities, derive_socket_path, format_unix_address,
-    serve_unix_listener, CheckpointParams, CreateParams, ExitOutcome, OciSpec, RestoreParams,
+    bind_unix_socket, current_capabilities, derive_socket_path, format_zap_unix_address,
+    serve_zap_unix_listener, CheckpointParams, CreateParams, ExitOutcome, OciSpec, RestoreParams,
     RuntimeConfig, RuntimeManager, SecurityPolicy, StdioSpec, TaskRpcRequest, TaskService,
-    UnixRpcClient, VmAssets, VmPlan,
+    VmAssets, VmPlan, ZapUnixClient, ZAP_UNIX_TRANSPORT, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
 };
 
 #[derive(Debug, Parser)]
@@ -44,7 +44,7 @@ struct Cli {
     #[arg(long, default_value = "", global = true)]
     id: String,
 
-    /// containerd gRPC socket address.
+    /// Control-plane socket address.
     #[arg(long, default_value = "/run/containerd/containerd.sock", global = true)]
     address: String,
 
@@ -79,15 +79,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// containerd Runtime v2 bootstrap: start runtime socket server and print its address.
+    /// containerd Runtime v2 bootstrap: start native ZAP (`zap+unix://`) server and print its address.
     Start {
-        /// Skip spawning the background daemon and only print the derived socket address.
+        /// Skip spawning the background daemon and only print the derived `zap+unix://` address.
         #[arg(long)]
         dry_run: bool,
     },
     /// containerd Runtime v2 cleanup: stop/delete orphaned container state and print exit JSON.
     Delete,
-    /// Run the framed Unix socket Task RPC server directly in the foreground.
+    /// Run the native ZAP (`zap-v1` / `zap+unix://`) Task RPC server directly in the foreground.
     Serve {
         /// Optional explicit socket path override.
         #[arg(long)]
@@ -182,7 +182,7 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
         cli.id.as_str()
     };
     let sock_path = derive_socket_path(&cli.state_dir, &cli.namespace, id);
-    let addr = format_unix_address(&sock_path);
+    let addr = format_zap_unix_address(&sock_path);
 
     if !dry_run && !sock_path.exists() {
         std::fs::create_dir_all(&cli.state_dir)?;
@@ -245,7 +245,7 @@ fn cmd_delete(cli: &Cli) -> Result<()> {
             exit_status: 0,
             exited_at_unix_ns: 0,
         };
-        if let Ok(mut client) = UnixRpcClient::connect(&sock_path) {
+        if let Ok(mut client) = ZapUnixClient::connect(&sock_path) {
             let _ = client.call(&TaskRpcRequest::Kill {
                 id: id.to_string(),
                 exec_id: String::new(),
@@ -314,10 +314,10 @@ fn cmd_serve(cli: &Cli, socket_override: Option<PathBuf>) -> Result<()> {
     let service = Arc::new(TaskService::new(rt));
     let listener = bind_unix_socket(&sock_path)?;
     tracing::info!(
-        "hanzo-container listening on {}",
-        format_unix_address(&sock_path)
+        "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
+        format_zap_unix_address(&sock_path)
     );
-    let res = serve_unix_listener(listener, service);
+    let res = serve_zap_unix_listener(listener, service);
     let _ = std::fs::remove_file(&sock_path);
     res
 }
@@ -340,6 +340,9 @@ struct LatencyStats {
 struct BenchmarkReport {
     runtime: String,
     version: String,
+    protocol: String,
+    transport: String,
+    guest_transport: String,
     vmm_backend: String,
     arch: String,
     iterations: usize,
@@ -454,6 +457,9 @@ fn run_benchmark(iterations: usize) -> Result<BenchmarkReport> {
     Ok(BenchmarkReport {
         runtime: "hanzo-container".into(),
         version: env!("CARGO_PKG_VERSION").into(),
+        protocol: ZAP_WIRE_PROTOCOL.into(),
+        transport: ZAP_UNIX_TRANSPORT.into(),
+        guest_transport: ZAP_VSOCK_TRANSPORT.into(),
         vmm_backend: caps.vmm_backend.to_string(),
         arch: caps.arch.clone(),
         iterations,
@@ -587,6 +593,9 @@ mod cli_tests {
     fn builtin_benchmark_runs_cleanly() {
         let report = run_benchmark(3).unwrap();
         assert_eq!(report.runtime, "hanzo-container");
+        assert_eq!(report.protocol, "zap-v1");
+        assert_eq!(report.transport, "zap+unix");
+        assert_eq!(report.guest_transport, "zap+vsock");
         assert_eq!(report.iterations, 3);
         assert_eq!(report.oci_translate_and_validate.count, 3);
         assert_eq!(report.measured_boot_sha384.count, 3);

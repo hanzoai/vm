@@ -5,9 +5,9 @@
 //! `vm-store`), providing:
 //! - OCI bundle (`config.json` / `spec.json`) parsing & HIP-1146 policy enforcement
 //! - CNI network namespace & TAP interface wiring validation
-//! - CRI Pod Sandbox & multi-container lifecycle management over `vm-proto` vsock
+//! - CRI Pod Sandbox & multi-container lifecycle management over `zap+vsock://`
 //! - Native `vm-store` AES-256-GCM sealed checkpoints & local memory snapshot restore
-//! - Complete 17-method containerd Runtime v2 Task RPC contract
+//! - Complete 18-method Task RPC contract over native ZAP binary framing (`zap-v1` / `zap+unix://`)
 
 #![deny(unsafe_code)]
 
@@ -24,9 +24,14 @@ pub use oci::{
     TranslatedMounts, VmAssets, VmPlan,
 };
 pub use protocol::{
-    bind_unix_socket, derive_abstract_socket_name, derive_socket_path, format_unix_address,
-    serve_unix_listener, RpcCode, TaskRpcRequest, TaskRpcResponse, TaskRpcResult, TaskService,
-    UnixRpcClient, RUNTIME_TYPE_V2, TASK_API_VERSION,
+    bind_unix_socket, decode_zap_payload, derive_abstract_socket_name, derive_socket_path,
+    encode_zap_payload, format_zap_unix_address, format_zap_vsock_address, parse_zap_unix_address,
+    read_zap_request_frame, read_zap_response_frame, serve_zap_unix_listener,
+    write_zap_request_frame, write_zap_response_frame, RpcCode, TaskRpcRequest, TaskRpcResponse,
+    TaskRpcResult, TaskService, ZapFrameHeader, ZapOpcode, ZapUnixClient, MAX_ZAP_FRAME_BYTES,
+    RUNTIME_TYPE_V2, TASK_API_VERSION, ZAP_FLAG_ERROR, ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE,
+    ZAP_FLAG_VSOCK, ZAP_HEADER_LEN, ZAP_MAGIC, ZAP_UNIX_TRANSPORT, ZAP_VSOCK_TRANSPORT,
+    ZAP_WIRE_PROTOCOL,
 };
 pub use runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,

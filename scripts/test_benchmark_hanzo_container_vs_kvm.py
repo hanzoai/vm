@@ -114,6 +114,9 @@ class BenchmarkHanzoContainerVsKvmTests(unittest.TestCase):
             md = md_out.read_text(encoding="utf-8")
             self.assertIn("HIP-1146 Feature Superset Matrix", md)
             self.assertIn("SUPERSET WIN", md)
+            self.assertIn("zap+unix://", md)
+            self.assertIn("zap+vsock://", md)
+            self.assertIn("native ZAP runtime transport", md)
 
 
 if __name__ == "__main__":

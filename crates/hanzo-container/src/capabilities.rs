@@ -101,7 +101,9 @@ pub struct RuntimeCapabilities {
     pub guest_auth: bool,
     pub guest_image_generation: String,
     pub measurement_algorithm: String,
+    pub protocol: String,
     pub transport: String,
+    pub guest_transport: String,
     pub profiles: Vec<String>,
     pub hip_1146: Hip1146Features,
 }
@@ -144,7 +146,9 @@ pub fn current_capabilities() -> RuntimeCapabilities {
         guest_auth: true,
         guest_image_generation: vm_proto::auth::GUEST_AUTH.to_string(),
         measurement_algorithm: vm_measure::ALGORITHM.to_string(),
-        transport: "unix-framed-v2".to_string(),
+        protocol: crate::protocol::ZAP_WIRE_PROTOCOL.to_string(),
+        transport: crate::protocol::ZAP_UNIX_TRANSPORT.to_string(),
+        guest_transport: crate::protocol::ZAP_VSOCK_TRANSPORT.to_string(),
         profiles,
         hip_1146: Hip1146Features {
             cri_sandbox: true,
@@ -173,6 +177,9 @@ mod tests {
         assert_eq!(caps.runtime, "hanzo-container");
         assert_eq!(caps.runtime_type, "io.containerd.kvm.v2");
         assert_eq!(caps.measurement_algorithm, "sha384");
+        assert_eq!(caps.protocol, "zap-v1");
+        assert_eq!(caps.transport, "zap+unix");
+        assert_eq!(caps.guest_transport, "zap+vsock");
         assert!(caps.guest_auth);
         assert!(caps.hip_1146.cri_sandbox);
         assert!(caps.hip_1146.multi_container_exec);

@@ -199,21 +199,21 @@ def evaluate_retirement_gate(
     if not rss_ok:
         blockers.append(f"Host RSS gate not met: {rss_detail}")
 
-    # 5. Live k3s / containerd ttrpc qualification receipt required (no synthetic PASS!)
+    # 5. Native ZAP runtime transport (zap+unix:// + zap+vsock://) + live k3s n >= 100 qualification receipt required (no synthetic PASS!)
     checks.append(
         {
             "id": "live_k3s_qualification",
             "passed": bool(live_k3s_qualified),
             "detail": (
-                "live k3s RuntimeClass=kvm cohort verified with 0 failures"
+                "native ZAP runtime transport (zap+unix:// + zap+vsock://) + live k3s n >= 100 RuntimeClass=kvm cohort verified with 0 failures"
                 if live_k3s_qualified
-                else "pending live k3s containerd ttrpc qualification cohort (synthetic/dev receipts cannot retire hanzoai/kvm per HIP-1146 §R9)"
+                else "pending native ZAP runtime transport (zap+unix:// + zap+vsock://) + live k3s n >= 100 RuntimeClass=kvm qualification cohort (synthetic/dev receipts cannot retire hanzoai/kvm per HIP-1146 §R9)"
             ),
         }
     )
     if not live_k3s_qualified:
         blockers.append(
-            "Live k3s RuntimeClass=kvm qualification cohort required before retiring hanzoai/kvm"
+            "Native ZAP runtime transport (zap+unix:// + zap+vsock://) + live k3s n >= 100 RuntimeClass=kvm qualification cohort required before retiring hanzoai/kvm"
         )
 
     verdict = "PASS" if all(c["passed"] for c in checks) else "HOLD"

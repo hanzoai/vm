@@ -1,14 +1,31 @@
-//! containerd Runtime v2 Task RPC protocol surface & framed Unix/abstract socket transport.
+//! Native ZAP binary runtime protocol (`zap-v1`) over `zap+unix://` and `zap+vsock://`.
 //!
-//! Implements the complete 17-method containerd Runtime v2 Task service contract:
+//! Implements the complete 18-method `hanzo-container` Task service contract:
 //! `State`, `Create`, `Start`, `Delete`, `Pids`, `Pause`, `Resume`, `Checkpoint`,
 //! `Kill`, `Exec`, `ResizePty`, `CloseIO`, `Update`, `Wait`, `Stats`, `Connect`,
-//! and `Shutdown`, plus deterministic socket address derivation matching
-//! containerd's v2 runtime bootstrap convention.
+//! `Shutdown`, and native `Restore` over deterministic ZAP binary framing
+//! matching `hanzoai/zap` / `HIP-0300` / `HIP-1146`.
 //!
-//! Framing on the Unix/abstract stream socket:
-//! `[u32 BE length][UTF-8 JSON TaskRpcRequest / TaskRpcResponse]`
-//! Maximum frame size: 4 MiB.
+//! ## Wire Frame Layout (`zap-v1`)
+//!
+//! Every message begins with a fixed 16-byte big-endian ZAP header:
+//! ```text
+//! Bytes  0..4  : magic       = *b"ZAP\x01"
+//! Bytes  4..6  : flags       = u16 BE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008)
+//! Bytes  6..8  : opcode      = u16 BE (1..=18 mapped to ZapOpcode)
+//! Bytes  8..12 : request_id  = u32 BE (correlation ID echoed in response)
+//! Bytes 12..16 : payload_len = u32 BE (1..=MAX_ZAP_FRAME_BYTES)
+//! ```
+//!
+//! Followed immediately by a deterministic binary ZAP payload envelope:
+//! ```text
+//! [u8 wire_protocol_len]["zap-v1"]
+//! [u8 transport_len]["zap+unix" | "zap+vsock"]
+//! [u32 BE body_len][canonical body bytes]
+//! ```
+//!
+//! Any non-ZAP frame (wrong magic, legacy length-prefixed framing, unknown opcode,
+//! mismatched transport/wire protocol, or header/body opcode mismatch) is rejected.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -24,17 +41,189 @@ use crate::runtime::{
     ProcessInfo, RestoreParams, RuntimeManager, TaskState, UpdateResourcesParams,
 };
 
-/// Maximum framed RPC payload size (4 MiB).
-pub const MAX_RPC_FRAME_BYTES: u32 = 4 * 1024 * 1024;
+/// ZAP binary frame magic + version (`"ZAP\x01"`).
+pub const ZAP_MAGIC: [u8; 4] = *b"ZAP\x01";
+
+/// Fixed byte length of the ZAP binary frame header.
+pub const ZAP_HEADER_LEN: usize = 16;
+
+/// Canonical ZAP wire protocol identifier carried in every ZAP payload.
+pub const ZAP_WIRE_PROTOCOL: &str = "zap-v1";
+
+/// Host control-plane ZAP transport identifier (`zap+unix://`).
+pub const ZAP_UNIX_TRANSPORT: &str = "zap+unix";
+
+/// Guest microVM ZAP transport identifier (`zap+vsock://`).
+pub const ZAP_VSOCK_TRANSPORT: &str = "zap+vsock";
+
+/// ZAP header flag: client-to-server request frame.
+pub const ZAP_FLAG_REQUEST: u16 = 0x0001;
+
+/// ZAP header flag: server-to-client response frame.
+pub const ZAP_FLAG_RESPONSE: u16 = 0x0002;
+
+/// ZAP header flag: response carries a non-`Ok` [`RpcCode`].
+pub const ZAP_FLAG_ERROR: u16 = 0x0004;
+
+/// ZAP header flag: frame targets `zap+vsock` guest transport rather than `zap+unix`.
+pub const ZAP_FLAG_VSOCK: u16 = 0x0008;
+
+const ZAP_KNOWN_FLAGS: u16 = ZAP_FLAG_REQUEST | ZAP_FLAG_RESPONSE | ZAP_FLAG_ERROR | ZAP_FLAG_VSOCK;
+
+/// Maximum ZAP frame payload size (4 MiB).
+pub const MAX_ZAP_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 
 /// Runtime v2 Task API version reported by `Connect`.
 pub const TASK_API_VERSION: u32 = 2;
 
-/// Canonical containerd Runtime v2 type identifier for `hanzo-container`.
+/// Canonical runtime type identifier for `hanzo-container`.
 pub const RUNTIME_TYPE_V2: &str = "io.containerd.kvm.v2";
 
-/// Derive the deterministic Unix socket path for a `(namespace, id)` pair,
-/// following containerd's runtime v2 hashed socket naming scheme.
+/// Explicit ZAP opcode mapping for all 18 `hanzo-container` Task RPC operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum ZapOpcode {
+    State = 1,
+    Create = 2,
+    Start = 3,
+    Delete = 4,
+    Pids = 5,
+    Pause = 6,
+    Resume = 7,
+    Checkpoint = 8,
+    Kill = 9,
+    Exec = 10,
+    ResizePty = 11,
+    CloseIO = 12,
+    Update = 13,
+    Wait = 14,
+    Stats = 15,
+    Connect = 16,
+    Shutdown = 17,
+    Restore = 18,
+}
+
+impl ZapOpcode {
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+impl TryFrom<u16> for ZapOpcode {
+    type Error = anyhow::Error;
+
+    fn try_from(value: u16) -> Result<Self> {
+        match value {
+            1 => Ok(Self::State),
+            2 => Ok(Self::Create),
+            3 => Ok(Self::Start),
+            4 => Ok(Self::Delete),
+            5 => Ok(Self::Pids),
+            6 => Ok(Self::Pause),
+            7 => Ok(Self::Resume),
+            8 => Ok(Self::Checkpoint),
+            9 => Ok(Self::Kill),
+            10 => Ok(Self::Exec),
+            11 => Ok(Self::ResizePty),
+            12 => Ok(Self::CloseIO),
+            13 => Ok(Self::Update),
+            14 => Ok(Self::Wait),
+            15 => Ok(Self::Stats),
+            16 => Ok(Self::Connect),
+            17 => Ok(Self::Shutdown),
+            18 => Ok(Self::Restore),
+            other => bail!("unknown ZAP Task RPC opcode {other}"),
+        }
+    }
+}
+
+/// 16-byte binary ZAP frame header (`magic + flags + opcode + request_id + payload_len`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZapFrameHeader {
+    pub magic: [u8; 4],
+    pub flags: u16,
+    pub opcode: ZapOpcode,
+    pub request_id: u32,
+    pub payload_len: u32,
+}
+
+impl ZapFrameHeader {
+    pub fn new(flags: u16, opcode: ZapOpcode, request_id: u32, payload_len: u32) -> Result<Self> {
+        validate_zap_flags(flags)?;
+        ensure!(
+            payload_len > 0 && payload_len <= MAX_ZAP_FRAME_BYTES,
+            "ZAP frame payload_len {payload_len} out of bounds (1..={MAX_ZAP_FRAME_BYTES})"
+        );
+        Ok(Self {
+            magic: ZAP_MAGIC,
+            flags,
+            opcode,
+            request_id,
+            payload_len,
+        })
+    }
+
+    pub fn to_bytes(&self) -> [u8; ZAP_HEADER_LEN] {
+        let mut out = [0u8; ZAP_HEADER_LEN];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..6].copy_from_slice(&self.flags.to_be_bytes());
+        out[6..8].copy_from_slice(&self.opcode.as_u16().to_be_bytes());
+        out[8..12].copy_from_slice(&self.request_id.to_be_bytes());
+        out[12..16].copy_from_slice(&self.payload_len.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(buf: &[u8; ZAP_HEADER_LEN]) -> Result<Self> {
+        let magic = [buf[0], buf[1], buf[2], buf[3]];
+        if magic != ZAP_MAGIC {
+            bail!(
+                "invalid ZAP frame magic {magic:02x?}: expected ZAP\\x01 (non-ZAP frames are rejected)"
+            );
+        }
+        let flags = u16::from_be_bytes([buf[4], buf[5]]);
+        validate_zap_flags(flags)?;
+        let opcode = ZapOpcode::try_from(u16::from_be_bytes([buf[6], buf[7]]))?;
+        let request_id = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let payload_len = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        if payload_len == 0 || payload_len > MAX_ZAP_FRAME_BYTES {
+            bail!("ZAP frame payload_len {payload_len} out of bounds (1..={MAX_ZAP_FRAME_BYTES})");
+        }
+        Ok(Self {
+            magic,
+            flags,
+            opcode,
+            request_id,
+            payload_len,
+        })
+    }
+
+    pub fn expected_transport(&self) -> &'static str {
+        if self.flags & ZAP_FLAG_VSOCK != 0 {
+            ZAP_VSOCK_TRANSPORT
+        } else {
+            ZAP_UNIX_TRANSPORT
+        }
+    }
+}
+
+fn validate_zap_flags(flags: u16) -> Result<()> {
+    if flags & !ZAP_KNOWN_FLAGS != 0 {
+        bail!("unknown ZAP frame flags 0x{flags:04x}");
+    }
+    let is_req = flags & ZAP_FLAG_REQUEST != 0;
+    let is_resp = flags & ZAP_FLAG_RESPONSE != 0;
+    if is_req == is_resp {
+        bail!(
+            "invalid ZAP direction flags 0x{flags:04x}: must set exactly one of REQUEST or RESPONSE"
+        );
+    }
+    if is_req && (flags & ZAP_FLAG_ERROR != 0) {
+        bail!("invalid ZAP flags 0x{flags:04x}: ERROR flag is only valid on RESPONSE frames");
+    }
+    Ok(())
+}
+
+/// Derive the deterministic Unix socket path for a `(namespace, id)` pair.
 pub fn derive_socket_path(state_dir: &Path, namespace: &str, id: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(namespace.as_bytes());
@@ -44,9 +233,29 @@ pub fn derive_socket_path(state_dir: &Path, namespace: &str, id: &str) -> PathBu
     state_dir.join(format!("{}.sock", &hex[..32]))
 }
 
-/// Format a Unix socket path as a containerd runtime v2 `unix://...` address.
-pub fn format_unix_address(socket_path: &Path) -> String {
-    format!("unix://{}", socket_path.display())
+/// Format a Unix socket path as a native ZAP `zap+unix://...` endpoint address.
+pub fn format_zap_unix_address(socket_path: &Path) -> String {
+    format!("{ZAP_UNIX_TRANSPORT}://{}", socket_path.display())
+}
+
+/// Parse a `zap+unix://...` endpoint address back into its filesystem socket path.
+///
+/// Rejects any non-`zap+unix://` scheme cleanly.
+pub fn parse_zap_unix_address(address: &str) -> Result<PathBuf> {
+    let prefix = format!("{ZAP_UNIX_TRANSPORT}://");
+    let raw_path = address.strip_prefix(&prefix).ok_or_else(|| {
+        anyhow::anyhow!("invalid ZAP Unix address '{address}': must start with '{prefix}'")
+    })?;
+    ensure!(
+        !raw_path.is_empty(),
+        "invalid ZAP Unix address '{address}': socket path must not be empty"
+    );
+    Ok(PathBuf::from(raw_path))
+}
+
+/// Format a guest vsock endpoint as a native ZAP `zap+vsock://<cid>:<port>` address.
+pub fn format_zap_vsock_address(cid: u32, port: u32) -> String {
+    format!("{ZAP_VSOCK_TRANSPORT}://{cid}:{port}")
 }
 
 /// Derive a Linux abstract socket name (`\0/hanzo-container/<hash>.sock`).
@@ -59,7 +268,7 @@ pub fn derive_abstract_socket_name(namespace: &str, id: &str) -> String {
     format!("/hanzo-container/{}.sock", &hex[..32])
 }
 
-/// gRPC/ttrpc-compatible status codes returned in [`TaskRpcResponse`].
+/// Canonical ZAP Task RPC status codes returned in [`TaskRpcResponse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RpcCode {
@@ -73,7 +282,7 @@ pub enum RpcCode {
     Internal,
 }
 
-/// Complete 17-method containerd Runtime v2 Task RPC request union (plus native `Restore`).
+/// Complete 18-method `hanzo-container` Task RPC request union (`State..Shutdown` + native `Restore`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "PascalCase")]
 pub enum TaskRpcRequest {
@@ -146,6 +355,32 @@ pub enum TaskRpcRequest {
     },
 }
 
+impl TaskRpcRequest {
+    /// Map this request variant to its canonical 16-bit [`ZapOpcode`].
+    pub const fn opcode(&self) -> ZapOpcode {
+        match self {
+            Self::State { .. } => ZapOpcode::State,
+            Self::Create(_) => ZapOpcode::Create,
+            Self::Start { .. } => ZapOpcode::Start,
+            Self::Delete { .. } => ZapOpcode::Delete,
+            Self::Pids { .. } => ZapOpcode::Pids,
+            Self::Pause { .. } => ZapOpcode::Pause,
+            Self::Resume { .. } => ZapOpcode::Resume,
+            Self::Checkpoint(_) => ZapOpcode::Checkpoint,
+            Self::Restore(_) => ZapOpcode::Restore,
+            Self::Kill { .. } => ZapOpcode::Kill,
+            Self::Exec(_) => ZapOpcode::Exec,
+            Self::ResizePty { .. } => ZapOpcode::ResizePty,
+            Self::CloseIO { .. } => ZapOpcode::CloseIO,
+            Self::Update(_) => ZapOpcode::Update,
+            Self::Wait { .. } => ZapOpcode::Wait,
+            Self::Stats { .. } => ZapOpcode::Stats,
+            Self::Connect { .. } => ZapOpcode::Connect,
+            Self::Shutdown { .. } => ZapOpcode::Shutdown,
+        }
+    }
+}
+
 /// Typed result payload inside [`TaskRpcResponse`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "PascalCase")]
@@ -173,7 +408,7 @@ pub enum TaskRpcResult {
     },
 }
 
-/// Framed RPC reply envelope.
+/// ZAP RPC reply envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRpcResponse {
     pub code: RpcCode,
@@ -336,43 +571,240 @@ fn classify_error_code(msg: &str) -> RpcCode {
 }
 
 // ---------------------------------------------------------------------------
-// Length-prefixed binary framing helpers
+// Native ZAP binary framing codec (`ZAP\x01` 16-byte header + deterministic body)
 // ---------------------------------------------------------------------------
 
-pub fn write_rpc_frame<T: Serialize>(writer: &mut impl Write, msg: &T) -> Result<()> {
-    let payload = serde_json::to_vec(msg).context("serializing RPC message")?;
-    ensure!(
-        payload.len() <= MAX_RPC_FRAME_BYTES as usize,
-        "RPC payload {} exceeds max frame size {}",
-        payload.len(),
-        MAX_RPC_FRAME_BYTES
-    );
-    let len = payload.len() as u32;
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(&payload)?;
-    writer.flush()?;
-    Ok(())
+fn validate_transport_name(transport: &str) -> Result<u16> {
+    match transport {
+        ZAP_UNIX_TRANSPORT => Ok(0),
+        ZAP_VSOCK_TRANSPORT => Ok(ZAP_FLAG_VSOCK),
+        other => bail!(
+            "unsupported ZAP transport '{other}': expected '{ZAP_UNIX_TRANSPORT}' or '{ZAP_VSOCK_TRANSPORT}'"
+        ),
+    }
 }
 
-pub fn read_rpc_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<Option<T>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
+/// Encode a canonical ZAP binary payload carrying explicit `wire_protocol = "zap-v1"`,
+/// `transport` (`"zap+unix"` or `"zap+vsock"`), and deterministic canonical body bytes.
+pub fn encode_zap_payload<T: Serialize>(transport: &str, msg: &T) -> Result<Vec<u8>> {
+    validate_transport_name(transport)?;
+    // Round-trip through serde_json::Value so all maps serialize in deterministic BTreeMap key order.
+    let canonical_val = serde_json::to_value(msg).context("canonicalizing ZAP payload")?;
+    let body = serde_json::to_vec(&canonical_val).context("serializing ZAP body")?;
+
+    let proto_bytes = ZAP_WIRE_PROTOCOL.as_bytes();
+    let transport_bytes = transport.as_bytes();
+    let total_len = 1 + proto_bytes.len() + 1 + transport_bytes.len() + 4 + body.len();
+    ensure!(
+        total_len <= MAX_ZAP_FRAME_BYTES as usize,
+        "ZAP payload {total_len} exceeds max frame size {MAX_ZAP_FRAME_BYTES}"
+    );
+
+    let mut payload = Vec::with_capacity(total_len);
+    payload.push(proto_bytes.len() as u8);
+    payload.extend_from_slice(proto_bytes);
+    payload.push(transport_bytes.len() as u8);
+    payload.extend_from_slice(transport_bytes);
+    payload.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&body);
+    Ok(payload)
+}
+
+/// Decode and strictly validate a canonical ZAP binary payload envelope.
+pub fn decode_zap_payload<T: for<'de> Deserialize<'de>>(
+    expected_transport: &str,
+    payload: &[u8],
+) -> Result<T> {
+    validate_transport_name(expected_transport)?;
+    let mut cursor = 0usize;
+
+    ensure!(
+        cursor < payload.len(),
+        "truncated ZAP payload: missing wire_protocol length"
+    );
+    let proto_len = payload[cursor] as usize;
+    cursor += 1;
+    ensure!(
+        cursor + proto_len <= payload.len(),
+        "truncated ZAP payload: wire_protocol exceeds frame bounds"
+    );
+    let wire_protocol = std::str::from_utf8(&payload[cursor..cursor + proto_len])
+        .context("invalid UTF-8 in ZAP wire_protocol")?;
+    ensure!(
+        wire_protocol == ZAP_WIRE_PROTOCOL,
+        "unsupported ZAP wire_protocol '{wire_protocol}': expected '{ZAP_WIRE_PROTOCOL}'"
+    );
+    cursor += proto_len;
+
+    ensure!(
+        cursor < payload.len(),
+        "truncated ZAP payload: missing transport length"
+    );
+    let transport_len = payload[cursor] as usize;
+    cursor += 1;
+    ensure!(
+        cursor + transport_len <= payload.len(),
+        "truncated ZAP payload: transport exceeds frame bounds"
+    );
+    let transport = std::str::from_utf8(&payload[cursor..cursor + transport_len])
+        .context("invalid UTF-8 in ZAP transport")?;
+    ensure!(
+        transport == expected_transport,
+        "ZAP transport mismatch: got '{transport}', expected '{expected_transport}'"
+    );
+    cursor += transport_len;
+
+    ensure!(
+        cursor + 4 <= payload.len(),
+        "truncated ZAP payload: missing body length"
+    );
+    let body_len = u32::from_be_bytes([
+        payload[cursor],
+        payload[cursor + 1],
+        payload[cursor + 2],
+        payload[cursor + 3],
+    ]) as usize;
+    cursor += 4;
+    ensure!(
+        cursor + body_len == payload.len(),
+        "ZAP payload length mismatch: expected {} body bytes, found {}",
+        body_len,
+        payload.len().saturating_sub(cursor)
+    );
+
+    serde_json::from_slice(&payload[cursor..cursor + body_len])
+        .context("decoding canonical ZAP body")
+}
+
+/// Write a complete ZAP request frame (16-byte header + deterministic payload) to `writer`.
+pub fn write_zap_request_frame(
+    writer: &mut impl Write,
+    transport: &str,
+    request_id: u32,
+    req: &TaskRpcRequest,
+) -> Result<ZapFrameHeader> {
+    let transport_flag = validate_transport_name(transport)?;
+    let payload = encode_zap_payload(transport, req)?;
+    let header = ZapFrameHeader::new(
+        ZAP_FLAG_REQUEST | transport_flag,
+        req.opcode(),
+        request_id,
+        payload.len() as u32,
+    )?;
+    writer.write_all(&header.to_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()?;
+    Ok(header)
+}
+
+/// Read a ZAP request frame from `reader`, returning `Ok(None)` on clean EOF at frame boundary.
+pub fn read_zap_request_frame(
+    reader: &mut impl Read,
+    expected_transport: &str,
+) -> Result<Option<(ZapFrameHeader, TaskRpcRequest)>> {
+    let Some((header, payload)) = read_raw_zap_frame(reader)? else {
+        return Ok(None);
+    };
+    ensure!(
+        header.flags & ZAP_FLAG_REQUEST != 0,
+        "expected ZAP REQUEST frame, got flags 0x{:04x}",
+        header.flags
+    );
+    ensure!(
+        header.expected_transport() == expected_transport,
+        "ZAP header transport '{}' does not match expected '{expected_transport}'",
+        header.expected_transport()
+    );
+    let req: TaskRpcRequest = decode_zap_payload(expected_transport, &payload)?;
+    ensure!(
+        req.opcode() == header.opcode,
+        "ZAP opcode mismatch: header={:?}, payload={:?}",
+        header.opcode,
+        req.opcode()
+    );
+    Ok(Some((header, req)))
+}
+
+/// Write a complete ZAP response frame (16-byte header + deterministic payload) to `writer`.
+pub fn write_zap_response_frame(
+    writer: &mut impl Write,
+    transport: &str,
+    opcode: ZapOpcode,
+    request_id: u32,
+    resp: &TaskRpcResponse,
+) -> Result<ZapFrameHeader> {
+    let transport_flag = validate_transport_name(transport)?;
+    let err_flag = if resp.code == RpcCode::Ok {
+        0
+    } else {
+        ZAP_FLAG_ERROR
+    };
+    let payload = encode_zap_payload(transport, resp)?;
+    let header = ZapFrameHeader::new(
+        ZAP_FLAG_RESPONSE | transport_flag | err_flag,
+        opcode,
+        request_id,
+        payload.len() as u32,
+    )?;
+    writer.write_all(&header.to_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()?;
+    Ok(header)
+}
+
+/// Read a ZAP response frame from `reader`, returning `Ok(None)` on clean EOF at frame boundary.
+pub fn read_zap_response_frame(
+    reader: &mut impl Read,
+    expected_transport: &str,
+) -> Result<Option<(ZapFrameHeader, TaskRpcResponse)>> {
+    let Some((header, payload)) = read_raw_zap_frame(reader)? else {
+        return Ok(None);
+    };
+    ensure!(
+        header.flags & ZAP_FLAG_RESPONSE != 0,
+        "expected ZAP RESPONSE frame, got flags 0x{:04x}",
+        header.flags
+    );
+    ensure!(
+        header.expected_transport() == expected_transport,
+        "ZAP header transport '{}' does not match expected '{expected_transport}'",
+        header.expected_transport()
+    );
+    let resp: TaskRpcResponse = decode_zap_payload(expected_transport, &payload)?;
+    let has_err_flag = header.flags & ZAP_FLAG_ERROR != 0;
+    let is_err_code = resp.code != RpcCode::Ok;
+    ensure!(
+        has_err_flag == is_err_code,
+        "ZAP response ERROR flag ({has_err_flag}) disagrees with response code {:?}",
+        resp.code
+    );
+    Ok(Some((header, resp)))
+}
+
+fn read_raw_zap_frame(reader: &mut impl Read) -> Result<Option<(ZapFrameHeader, Vec<u8>)>> {
+    let mut first = [0u8; 1];
+    match reader.read(&mut first) {
+        Ok(0) => return Ok(None),
+        Ok(1) => {}
+        Ok(_) => unreachable!(),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let len = u32::from_be_bytes(len_buf);
-    if len == 0 || len > MAX_RPC_FRAME_BYTES {
-        bail!("RPC frame length {len} out of bounds (1..={MAX_RPC_FRAME_BYTES})");
-    }
-    let mut payload = vec![0u8; len as usize];
-    reader.read_exact(&mut payload)?;
-    let decoded = serde_json::from_slice(&payload).context("decoding RPC payload")?;
-    Ok(Some(decoded))
+    let mut header_buf = [0u8; ZAP_HEADER_LEN];
+    header_buf[0] = first[0];
+    reader
+        .read_exact(&mut header_buf[1..])
+        .context("reading 16-byte ZAP frame header")?;
+    let header = ZapFrameHeader::from_bytes(&header_buf)?;
+    let mut payload = vec![0u8; header.payload_len as usize];
+    reader
+        .read_exact(&mut payload)
+        .context("reading ZAP frame payload")?;
+    Ok(Some((header, payload)))
 }
 
 // ---------------------------------------------------------------------------
-// Unix socket server & client
+// Native ZAP Unix socket server & client (`zap+unix://`)
 // ---------------------------------------------------------------------------
 
 /// Bind a Unix domain socket listener (removing any stale socket file first).
@@ -385,23 +817,42 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
         let _ = std::fs::remove_file(path);
     }
     let listener = UnixListener::bind(path)
-        .with_context(|| format!("binding runtime RPC socket {}", path.display()))?;
+        .with_context(|| format!("binding ZAP runtime socket {}", path.display()))?;
     Ok(listener)
 }
 
-/// Serve Runtime v2 Task RPC requests on `listener` until `Shutdown` succeeds.
-pub fn serve_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
+/// Serve native ZAP (`zap-v1` / `zap+unix://`) Task RPC requests on `listener` until `Shutdown` succeeds.
+///
+/// Connections sending non-ZAP frames are cleanly rejected and closed without crashing the server.
+pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("RPC accept error: {e}");
+                tracing::warn!("ZAP accept error: {e}");
                 continue;
             }
         };
-        while let Some(req) = read_rpc_frame::<TaskRpcRequest>(&mut stream)? {
+        loop {
+            let (header, req) = match read_zap_request_frame(&mut stream, ZAP_UNIX_TRANSPORT) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!("rejected invalid/non-ZAP frame on zap+unix socket: {e:#}");
+                    break;
+                }
+            };
             let resp = service.dispatch(req);
-            write_rpc_frame(&mut stream, &resp)?;
+            if let Err(e) = write_zap_response_frame(
+                &mut stream,
+                ZAP_UNIX_TRANSPORT,
+                header.opcode,
+                header.request_id,
+                &resp,
+            ) {
+                tracing::warn!("ZAP write error: {e:#}");
+                break;
+            }
             if service.runtime().is_shutdown() {
                 return Ok(());
             }
@@ -413,22 +864,47 @@ pub fn serve_unix_listener(listener: UnixListener, service: Arc<TaskService>) ->
     Ok(())
 }
 
-/// Framed Unix socket RPC client for testing and CLI management.
-pub struct UnixRpcClient {
+/// Native ZAP (`zap-v1` / `zap+unix://`) RPC client for runtime control and integration testing.
+pub struct ZapUnixClient {
     stream: UnixStream,
+    next_request_id: u32,
 }
 
-impl UnixRpcClient {
+impl ZapUnixClient {
     pub fn connect(path: &Path) -> Result<Self> {
         let stream = UnixStream::connect(path)
-            .with_context(|| format!("connecting to runtime RPC socket {}", path.display()))?;
-        Ok(Self { stream })
+            .with_context(|| format!("connecting to ZAP socket {}", path.display()))?;
+        Ok(Self {
+            stream,
+            next_request_id: 1,
+        })
+    }
+
+    pub fn connect_address(address: &str) -> Result<Self> {
+        let path = parse_zap_unix_address(address)?;
+        Self::connect(&path)
     }
 
     pub fn call(&mut self, req: &TaskRpcRequest) -> Result<TaskRpcResponse> {
-        write_rpc_frame(&mut self.stream, req)?;
-        read_rpc_frame(&mut self.stream)?
-            .ok_or_else(|| anyhow::anyhow!("runtime closed RPC socket before sending reply"))
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let req_header =
+            write_zap_request_frame(&mut self.stream, ZAP_UNIX_TRANSPORT, req_id, req)?;
+        let (resp_header, resp) = read_zap_response_frame(&mut self.stream, ZAP_UNIX_TRANSPORT)?
+            .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP socket before sending reply"))?;
+        ensure!(
+            resp_header.request_id == req_header.request_id,
+            "ZAP response request_id mismatch: got {}, expected {}",
+            resp_header.request_id,
+            req_header.request_id
+        );
+        ensure!(
+            resp_header.opcode == req_header.opcode,
+            "ZAP response opcode mismatch: got {:?}, expected {:?}",
+            resp_header.opcode,
+            req_header.opcode
+        );
+        Ok(resp)
     }
 }
 
@@ -438,6 +914,7 @@ mod tests {
     use crate::oci::{OciLinux, OciNamespace, OciProcess, OciRoot, OciSpec, CRI_CONTAINER_TYPE};
     use crate::runtime::{RuntimeConfig, StdioSpec, TaskStatus};
     use std::collections::BTreeMap;
+    use std::io::Cursor;
 
     fn write_sandbox_bundle(dir: &Path) {
         std::fs::create_dir_all(dir.join("rootfs")).unwrap();
@@ -479,9 +956,79 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_unix_socket_rpc_covers_all_17_runtime_v2_methods() {
+    fn zap_header_roundtrip_and_non_zap_frame_rejection() {
+        let hdr = ZapFrameHeader::new(ZAP_FLAG_REQUEST, ZapOpcode::Create, 42, 128).unwrap();
+        let raw = hdr.to_bytes();
+        assert_eq!(&raw[0..4], b"ZAP\x01");
+        assert_eq!(ZapFrameHeader::from_bytes(&raw).unwrap(), hdr);
+
+        // Legacy u32-length-prefixed JSON frame must be rejected cleanly
+        let legacy_json = br#"{"method":"Connect","params":{"id":"x"}}"#;
+        let mut legacy_wire = Vec::new();
+        legacy_wire.extend_from_slice(&(legacy_json.len() as u32).to_be_bytes());
+        legacy_wire.extend_from_slice(legacy_json);
+        let mut cur = Cursor::new(legacy_wire);
+        let err = read_zap_request_frame(&mut cur, ZAP_UNIX_TRANSPORT).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid ZAP frame magic"));
+
+        // Wrong magic bytes must be rejected
+        let mut bad_magic = raw;
+        bad_magic[0..4].copy_from_slice(b"HTTP");
+        assert!(ZapFrameHeader::from_bytes(&bad_magic).is_err());
+
+        // Unknown opcode must be rejected
+        let mut bad_op = raw;
+        bad_op[6..8].copy_from_slice(&999u16.to_be_bytes());
+        assert!(ZapFrameHeader::from_bytes(&bad_op).is_err());
+
+        // Header/body opcode mismatch must be rejected
+        let req = TaskRpcRequest::Connect { id: "pod-1".into() };
+        let payload = encode_zap_payload(ZAP_UNIX_TRANSPORT, &req).unwrap();
+        let mismatch_hdr =
+            ZapFrameHeader::new(ZAP_FLAG_REQUEST, ZapOpcode::Pause, 7, payload.len() as u32)
+                .unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&mismatch_hdr.to_bytes());
+        wire.extend_from_slice(&payload);
+        let mut cur = Cursor::new(wire);
+        let err = read_zap_request_frame(&mut cur, ZAP_UNIX_TRANSPORT).unwrap_err();
+        assert!(format!("{err:#}").contains("ZAP opcode mismatch"));
+    }
+
+    #[test]
+    fn zap_vsock_framing_and_address_helpers_enforce_zap_scheme() {
+        let sock = PathBuf::from("/tmp/hc/test.sock");
+        let addr = format_zap_unix_address(&sock);
+        assert_eq!(addr, "zap+unix:///tmp/hc/test.sock");
+        assert_eq!(parse_zap_unix_address(&addr).unwrap(), sock);
+        assert!(parse_zap_unix_address("unix:///tmp/hc/test.sock").is_err());
+        assert_eq!(format_zap_vsock_address(42, 1024), "zap+vsock://42:1024");
+
+        // Round-trip a zap+vsock request/response frame
+        let req = TaskRpcRequest::Stats { id: "pod-v".into() };
+        let mut buf = Vec::new();
+        let hdr = write_zap_request_frame(&mut buf, ZAP_VSOCK_TRANSPORT, 99, &req).unwrap();
+        assert_eq!(hdr.flags, ZAP_FLAG_REQUEST | ZAP_FLAG_VSOCK);
+        assert_eq!(hdr.opcode, ZapOpcode::Stats);
+
+        // Reading a zap+vsock frame on a zap+unix endpoint must fail
+        let mut wrong_transport = Cursor::new(buf.clone());
+        assert!(read_zap_request_frame(&mut wrong_transport, ZAP_UNIX_TRANSPORT).is_err());
+
+        // Reading on zap+vsock succeeds
+        let mut ok_cur = Cursor::new(buf);
+        let (decoded_hdr, decoded_req) = read_zap_request_frame(&mut ok_cur, ZAP_VSOCK_TRANSPORT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded_hdr.request_id, 99);
+        assert_eq!(decoded_req.opcode(), ZapOpcode::Stats);
+    }
+
+    #[test]
+    fn end_to_end_zap_unix_rpc_covers_all_18_task_methods_and_rejects_non_zap() {
         let tmp = tempfile::tempdir().unwrap();
         let sock_path = derive_socket_path(tmp.path(), "k8s.io", "pod-rpc-1");
+        let zap_addr = format_zap_unix_address(&sock_path);
         let bundle_dir = tmp.path().join("bundle");
         let ckpt_dir = tmp.path().join("ckpt");
         write_sandbox_bundle(&bundle_dir);
@@ -506,10 +1053,26 @@ mod tests {
 
         let server_svc = Arc::clone(&svc);
         let server_thread = std::thread::spawn(move || {
-            serve_unix_listener(listener, server_svc).unwrap();
+            serve_zap_unix_listener(listener, server_svc).unwrap();
         });
 
-        let mut client = UnixRpcClient::connect(&sock_path).unwrap();
+        // 0. Send a raw non-ZAP frame first: server must reject & close cleanly without crashing
+        {
+            let mut raw_stream = UnixStream::connect(&sock_path).unwrap();
+            raw_stream
+                .write_all(b"\x00\x00\x00\x10{\"not\":\"zap\"}")
+                .unwrap();
+            let _ = raw_stream.shutdown(std::net::Shutdown::Write);
+            let mut sink = Vec::new();
+            match raw_stream.read_to_end(&mut sink) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(e) => panic!("unexpected error reading rejected non-ZAP stream: {e}"),
+            }
+            assert!(sink.is_empty(), "server must not reply to non-ZAP frames");
+        }
+
+        let mut client = ZapUnixClient::connect_address(&zap_addr).unwrap();
 
         // 1. Connect
         let r = client
@@ -687,7 +1250,17 @@ mod tests {
             RpcCode::Ok
         );
 
-        // 8. Kill + Wait + Delete + Shutdown
+        // 8. Error response path (NotFound) carries ZAP_FLAG_ERROR
+        let err_resp = client
+            .call(&TaskRpcRequest::State {
+                id: "nonexistent-pod".into(),
+                exec_id: String::new(),
+            })
+            .unwrap();
+        assert_eq!(err_resp.code, RpcCode::NotFound);
+        assert!(err_resp.error.is_some());
+
+        // 9. Kill + Wait + Delete + Shutdown
         assert_eq!(
             client
                 .call(&TaskRpcRequest::Kill {
