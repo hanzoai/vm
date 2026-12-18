@@ -1,6 +1,8 @@
 //! End-to-end CLI & daemon integration tests for `hanzo-container`.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 
@@ -10,7 +12,7 @@ use hanzo_container::oci::{
 };
 use hanzo_container::{
     derive_socket_path, CreateParams, RpcCode, StdioSpec, TaskRpcRequest, TaskRpcResult,
-    TaskStatus, UnixRpcClient,
+    TaskStatus, ZapUnixClient,
 };
 
 fn bin() -> &'static str {
@@ -86,6 +88,9 @@ fn cli_version_and_capabilities_emit_expected_contract() {
     let json: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
     assert_eq!(json["runtime"], "hanzo-container");
     assert_eq!(json["runtime_type"], "io.containerd.kvm.v2");
+    assert_eq!(json["protocol"], "zap-v1");
+    assert_eq!(json["transport"], "zap+unix");
+    assert_eq!(json["guest_transport"], "zap+vsock");
     assert_eq!(
         json["containerd_discovery_symlink"],
         "containerd-shim-kvm-v2 -> hanzo-container"
@@ -196,14 +201,28 @@ fn cli_start_daemon_serves_multi_container_pod_and_delete_cleans_up() {
         String::from_utf8_lossy(&start_out.stderr)
     );
     let addr = String::from_utf8_lossy(&start_out.stdout).to_string();
-    assert!(addr.starts_with("unix://"), "got addr: {addr}");
+    assert!(addr.starts_with("zap+unix://"), "got addr: {addr}");
 
     let sock_path = derive_socket_path(&state_dir, "k8s.io", "pod-live-1");
     assert!(sock_path.exists());
 
-    // 2. Drive pod sandbox + workload container over Unix socket RPC
+    // 1b. Non-ZAP frame sent to daemon socket must be rejected cleanly without taking down server
     {
-        let mut client = UnixRpcClient::connect(&sock_path).unwrap();
+        let mut raw = UnixStream::connect(&sock_path).unwrap();
+        raw.write_all(b"\x00\x00\x00\x0d{\"legacy\":1}").unwrap();
+        let _ = raw.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        match raw.read_to_end(&mut resp) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected error reading rejected non-ZAP stream: {e}"),
+        }
+        assert!(resp.is_empty(), "daemon must reject non-ZAP frames cleanly");
+    }
+
+    // 2. Drive pod sandbox + workload container over native ZAP (`zap+unix://`) RPC
+    {
+        let mut client = ZapUnixClient::connect_address(&addr).unwrap();
         assert_eq!(
             client
                 .call(&TaskRpcRequest::Create(CreateParams {
