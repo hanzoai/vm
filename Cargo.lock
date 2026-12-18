@@ -733,6 +733,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-container"
+version = "2.2.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "vm-core",
+ "vm-measure",
+ "vm-proto",
+ "vm-store",
+]
+
+[[package]]
 name = "hanzo-vm"
 version = "2.2.1"
 dependencies = [

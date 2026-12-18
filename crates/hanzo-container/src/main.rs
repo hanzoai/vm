@@ -1,0 +1,596 @@
+//! `hanzo-container` CLI: containerd Runtime v2 entrypoint (`io.containerd.kvm.v2`),
+//! HIP-1146 bundle validator, capabilities reporter, and benchmark runner.
+//!
+//! For containerd Runtime v2 auto-discovery (`runtime_type = "io.containerd.kvm.v2"`),
+//! install the discovery symlink:
+//! `ln -s /usr/local/bin/hanzo-container /usr/local/bin/containerd-shim-kvm-v2`
+
+#![deny(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+
+use hanzo_container::{
+    bind_unix_socket, current_capabilities, derive_socket_path, format_unix_address,
+    serve_unix_listener, CheckpointParams, CreateParams, ExitOutcome, OciSpec, RestoreParams,
+    RuntimeConfig, RuntimeManager, SecurityPolicy, StdioSpec, TaskRpcRequest, TaskService,
+    UnixRpcClient, VmAssets, VmPlan,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "hanzo-container",
+    version,
+    disable_version_flag = true,
+    about = "Native Hanzo microVM container runtime for Kubernetes/containerd (RuntimeClass: kvm)"
+)]
+struct Cli {
+    /// Print runtime version and exit (supports both -v and --version for containerd v2).
+    #[arg(short = 'v', long = "version", global = true)]
+    version: bool,
+
+    /// containerd namespace (e.g. k8s.io).
+    #[arg(long, default_value = "k8s.io", global = true)]
+    namespace: String,
+
+    /// Container or Pod Sandbox identifier.
+    #[arg(long, default_value = "", global = true)]
+    id: String,
+
+    /// containerd gRPC socket address.
+    #[arg(long, default_value = "/run/containerd/containerd.sock", global = true)]
+    address: String,
+
+    /// Path to containerd binary for event publishing (containerd v2 contract).
+    #[arg(long = "publish-binary", default_value = "", global = true)]
+    publish_binary: String,
+
+    /// Path to OCI bundle directory containing config.json.
+    #[arg(long, global = true)]
+    bundle: Option<PathBuf>,
+
+    /// Enable verbose debug logging.
+    #[arg(long, global = true)]
+    debug: bool,
+
+    /// Directory where runtime Unix sockets and metadata are stored.
+    #[arg(
+        long = "state-dir",
+        env = "HANZO_CONTAINER_STATE_DIR",
+        default_value = "/tmp/hanzo-container",
+        global = true
+    )]
+    state_dir: PathBuf,
+
+    /// Use in-memory simulated hypervisor (for non-KVM validation & CI tests).
+    #[arg(long, global = true)]
+    simulate: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// containerd Runtime v2 bootstrap: start runtime socket server and print its address.
+    Start {
+        /// Skip spawning the background daemon and only print the derived socket address.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// containerd Runtime v2 cleanup: stop/delete orphaned container state and print exit JSON.
+    Delete,
+    /// Run the framed Unix socket Task RPC server directly in the foreground.
+    Serve {
+        /// Optional explicit socket path override.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Emit machine-readable HIP-1146 capability and backend matrix JSON.
+    Capabilities,
+    /// Run reproducible runtime pipeline micro-benchmarks and emit JSON timings.
+    Benchmark {
+        /// Number of measured iterations (after 3 warm-up runs).
+        #[arg(long, default_value_t = 25)]
+        iterations: usize,
+    },
+    /// Validate an OCI bundle against HIP-1146 policy and print the translated VmPlan JSON.
+    Validate {
+        /// Path to OCI bundle directory (overrides --bundle).
+        bundle_path: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if cli.version {
+        println!(
+            "hanzo-container {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            hanzo_container::RUNTIME_TYPE_V2
+        );
+        return Ok(());
+    }
+
+    let filter = if cli.debug { "debug" } else { "warn" };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    match cli.command {
+        Some(Commands::Capabilities) => {
+            let caps = current_capabilities();
+            println!("{}", serde_json::to_string_pretty(&caps)?);
+        }
+        Some(Commands::Validate { bundle_path }) => {
+            let bundle = bundle_path
+                .or(cli.bundle)
+                .context("provide a bundle path via positional arg or --bundle")?;
+            let id = if cli.id.is_empty() {
+                "validate-sandbox".to_string()
+            } else {
+                cli.id.clone()
+            };
+            let plan = VmPlan::from_bundle_dir(&id, &bundle, &SecurityPolicy::hip1146_strict())?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Some(Commands::Start { dry_run }) => {
+            cmd_start(&cli, dry_run)?;
+        }
+        Some(Commands::Delete) => {
+            cmd_delete(&cli)?;
+        }
+        Some(Commands::Serve { ref socket }) => {
+            cmd_serve(&cli, socket.clone())?;
+        }
+        Some(Commands::Benchmark { iterations }) => {
+            let report = run_benchmark(iterations.max(1))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        None => {
+            // Default containerd runtime v2 invocation without subcommand enters serve mode
+            // when `--id` is set, otherwise prints usage guidance.
+            if !cli.id.is_empty() {
+                cmd_serve(&cli, None)?;
+            } else {
+                bail!(
+                    "no subcommand specified (use --help, capabilities, benchmark, validate, start, delete, or serve)"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
+    let id = if cli.id.is_empty() {
+        bail!("--id is required for `start`");
+    } else {
+        cli.id.as_str()
+    };
+    let sock_path = derive_socket_path(&cli.state_dir, &cli.namespace, id);
+    let addr = format_unix_address(&sock_path);
+
+    if !dry_run && !sock_path.exists() {
+        std::fs::create_dir_all(&cli.state_dir)?;
+        let exe = std::env::current_exe().context("locating current hanzo-container executable")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--namespace")
+            .arg(&cli.namespace)
+            .arg("--id")
+            .arg(id)
+            .arg("--address")
+            .arg(&cli.address)
+            .arg("--state-dir")
+            .arg(&cli.state_dir);
+        if !cli.publish_binary.is_empty() {
+            cmd.arg("--publish-binary").arg(&cli.publish_binary);
+        }
+        if let Some(ref b) = cli.bundle {
+            cmd.arg("--bundle").arg(b);
+        }
+        if cli.debug {
+            cmd.arg("--debug");
+        }
+        if cli.simulate {
+            cmd.arg("--simulate");
+        }
+        cmd.arg("serve")
+            .arg("--socket")
+            .arg(&sock_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let _child = cmd
+            .spawn()
+            .context("spawning hanzo-container serve daemon")?;
+
+        // Wait briefly for the listener socket to bind before handing address to containerd.
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while !sock_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    // containerd Runtime v2 start contract: print the socket address to stdout.
+    print!("{addr}");
+    Ok(())
+}
+
+fn cmd_delete(cli: &Cli) -> Result<()> {
+    let id = if cli.id.is_empty() {
+        bail!("--id is required for `delete`");
+    } else {
+        cli.id.as_str()
+    };
+    let sock_path = derive_socket_path(&cli.state_dir, &cli.namespace, id);
+
+    let outcome = if sock_path.exists() {
+        let mut exit = ExitOutcome {
+            pid: 0,
+            exit_status: 0,
+            exited_at_unix_ns: 0,
+        };
+        if let Ok(mut client) = UnixRpcClient::connect(&sock_path) {
+            let _ = client.call(&TaskRpcRequest::Kill {
+                id: id.to_string(),
+                exec_id: String::new(),
+                signal: 9,
+                all: true,
+            });
+            if let Ok(resp) = client.call(&TaskRpcRequest::Delete {
+                id: id.to_string(),
+                exec_id: String::new(),
+            }) {
+                if let Some(hanzo_container::TaskRpcResult::Exit(out)) = resp.result {
+                    exit = out;
+                }
+            }
+            let _ = client.call(&TaskRpcRequest::Shutdown {
+                id: id.to_string(),
+                now: true,
+            });
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        exit
+    } else {
+        ExitOutcome {
+            pid: 0,
+            exit_status: 0,
+            exited_at_unix_ns: 0,
+        }
+    };
+
+    println!("{}", serde_json::to_string(&outcome)?);
+    Ok(())
+}
+
+fn cmd_serve(cli: &Cli, socket_override: Option<PathBuf>) -> Result<()> {
+    let sock_path = match socket_override {
+        Some(p) => p,
+        None => {
+            let id = if cli.id.is_empty() {
+                "default"
+            } else {
+                cli.id.as_str()
+            };
+            derive_socket_path(&cli.state_dir, &cli.namespace, id)
+        }
+    };
+
+    let cfg = if cli.simulate {
+        RuntimeConfig {
+            assets: VmAssets {
+                kernel_path: cli.state_dir.join("sim-Image"),
+                rootfs_image_path: cli.state_dir.join("sim-rootfs.ext4"),
+                initrd_path: None,
+                nbd_uri: None,
+                verbose_console: false,
+            },
+            ..Default::default()
+        }
+    } else {
+        RuntimeConfig::default()
+    };
+    let rt = if cli.simulate {
+        Arc::new(RuntimeManager::simulated(cfg))
+    } else {
+        Arc::new(RuntimeManager::native(cfg))
+    };
+    let service = Arc::new(TaskService::new(rt));
+    let listener = bind_unix_socket(&sock_path)?;
+    tracing::info!(
+        "hanzo-container listening on {}",
+        format_unix_address(&sock_path)
+    );
+    let res = serve_unix_listener(listener, service);
+    let _ = std::fs::remove_file(&sock_path);
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Built-in micro-benchmark (`hanzo-container benchmark`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct LatencyStats {
+    count: usize,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkReport {
+    runtime: String,
+    version: String,
+    vmm_backend: String,
+    arch: String,
+    iterations: usize,
+    oci_translate_and_validate: LatencyStats,
+    measured_boot_sha384: LatencyStats,
+    sealed_checkpoint_roundtrip: LatencyStats,
+    simulated_pod_lifecycle: LatencyStats,
+    capabilities: hanzo_container::RuntimeCapabilities,
+}
+
+fn run_benchmark(iterations: usize) -> Result<BenchmarkReport> {
+    let caps = current_capabilities();
+    let tmp = std::env::temp_dir().join(format!("hc-bench-{}", std::process::id()));
+    std::fs::create_dir_all(tmp.join("bundle/rootfs"))?;
+    let kernel = tmp.join("Image");
+    let rootfs = tmp.join("rootfs.ext4");
+    std::fs::write(&kernel, vec![0x55u8; 64 * 1024])?;
+    std::fs::write(&rootfs, vec![0xAAu8; 128 * 1024])?;
+
+    let spec = benchmark_oci_spec();
+    let spec_bytes = serde_json::to_vec(&spec)?;
+    std::fs::write(tmp.join("bundle/config.json"), &spec_bytes)?;
+
+    let assets = VmAssets {
+        kernel_path: kernel,
+        rootfs_image_path: rootfs,
+        initrd_path: None,
+        nbd_uri: None,
+        verbose_console: false,
+    };
+    let policy = SecurityPolicy::hip1146_strict();
+
+    let warmups = 3usize;
+
+    // 1. OCI parse + HIP-1146 validation
+    let mut oci_samples = Vec::with_capacity(iterations);
+    for i in 0..(warmups + iterations) {
+        let t0 = Instant::now();
+        let _plan =
+            VmPlan::from_oci_spec("bench-sb", &tmp.join("bundle"), &spec, &spec_bytes, &policy)?;
+        let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+        if i >= warmups {
+            oci_samples.push(elapsed);
+        }
+    }
+
+    // 2. vm-measure SHA-384 extend-only measurement
+    let plan = VmPlan::from_oci_spec("bench-sb", &tmp.join("bundle"), &spec, &spec_bytes, &policy)?;
+    let mut measure_samples = Vec::with_capacity(iterations);
+    for i in 0..(warmups + iterations) {
+        let mut cache = vm_measure::Cache::none();
+        let t0 = Instant::now();
+        let _m = plan.measure(&assets, &mut cache)?;
+        let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+        if i >= warmups {
+            measure_samples.push(elapsed);
+        }
+    }
+
+    // 3. Full simulated sandbox create -> start -> checkpoint (AES-256-GCM seal) -> restore -> kill -> delete
+    let mut ckpt_samples = Vec::with_capacity(iterations);
+    let mut lifecycle_samples = Vec::with_capacity(iterations);
+    for i in 0..(warmups + iterations) {
+        let cfg = RuntimeConfig {
+            assets: assets.clone(),
+            ..Default::default()
+        };
+        let rt = RuntimeManager::simulated(cfg);
+        let sb_id = format!("bench-sb-{i}");
+        let ckpt_dir = tmp.join(format!("ckpt-{i}"));
+
+        let t_life = Instant::now();
+        rt.create(CreateParams {
+            id: sb_id.clone(),
+            bundle: tmp.join("bundle"),
+            stdio: StdioSpec::default(),
+            restore_snapshot_dir: None,
+            restore_checkpoint_path: None,
+            sealing_key: None,
+        })?;
+        rt.start(&sb_id, "")?;
+
+        let t_ckpt = Instant::now();
+        rt.checkpoint(CheckpointParams {
+            id: sb_id.clone(),
+            checkpoint_dir: ckpt_dir.clone(),
+            owner: "bench-org".into(),
+            sealing_key: Some("bench-seal-key-0123456789".into()),
+            include_memory: true,
+        })?;
+        rt.restore(RestoreParams {
+            id: sb_id.clone(),
+            checkpoint_dir: ckpt_dir.clone(),
+            owner: "bench-org".into(),
+            sealing_key: Some("bench-seal-key-0123456789".into()),
+        })?;
+        let ckpt_ms = t_ckpt.elapsed().as_secs_f64() * 1000.0;
+
+        rt.kill(&sb_id, "", 9, true)?;
+        rt.delete(&sb_id, "")?;
+        let life_ms = t_life.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_dir_all(&ckpt_dir);
+
+        if i >= warmups {
+            ckpt_samples.push(ckpt_ms);
+            lifecycle_samples.push(life_ms);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    Ok(BenchmarkReport {
+        runtime: "hanzo-container".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        vmm_backend: caps.vmm_backend.to_string(),
+        arch: caps.arch.clone(),
+        iterations,
+        oci_translate_and_validate: summarize_ms(&oci_samples),
+        measured_boot_sha384: summarize_ms(&measure_samples),
+        sealed_checkpoint_roundtrip: summarize_ms(&ckpt_samples),
+        simulated_pod_lifecycle: summarize_ms(&lifecycle_samples),
+        capabilities: caps,
+    })
+}
+
+fn benchmark_oci_spec() -> OciSpec {
+    use hanzo_container::oci::*;
+    let mut annotations = BTreeMap::new();
+    annotations.insert(CRI_CONTAINER_TYPE.into(), "sandbox".into());
+    annotations.insert(CRI_SANDBOX_NAME.into(), "bench-pod".into());
+    annotations.insert(CRI_SANDBOX_NAMESPACE.into(), "bench".into());
+    OciSpec {
+        oci_version: "1.1.0".into(),
+        hostname: Some("bench-pod".into()),
+        root: Some(OciRoot {
+            path: "rootfs".into(),
+            readonly: true,
+        }),
+        process: Some(OciProcess {
+            args: vec!["/pause".into()],
+            cwd: "/".into(),
+            no_new_privileges: true,
+            ..Default::default()
+        }),
+        linux: Some(OciLinux {
+            resources: Some(OciResources {
+                cpu: Some(OciCpu {
+                    quota: Some(200_000),
+                    period: Some(100_000),
+                    ..Default::default()
+                }),
+                memory: Some(OciMemory {
+                    limit: Some(1024 * 1024 * 1024),
+                    ..Default::default()
+                }),
+            }),
+            namespaces: vec![
+                OciNamespace {
+                    ns_type: "pid".into(),
+                    path: None,
+                },
+                OciNamespace {
+                    ns_type: "ipc".into(),
+                    path: None,
+                },
+                OciNamespace {
+                    ns_type: "network".into(),
+                    path: Some("/var/run/netns/cni-bench".into()),
+                },
+            ],
+            ..Default::default()
+        }),
+        annotations,
+        ..Default::default()
+    }
+}
+
+fn summarize_ms(samples: &[f64]) -> LatencyStats {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    LatencyStats {
+        count: sorted.len(),
+        p50_ms: nearest_rank(&sorted, 50.0),
+        p95_ms: nearest_rank(&sorted, 95.0),
+        p99_ms: nearest_rank(&sorted, 99.0),
+        min_ms: *sorted.first().unwrap_or(&0.0),
+        max_ms: *sorted.last().unwrap_or(&0.0),
+    }
+}
+
+fn nearest_rank(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_containerd_runtime_v2_cli_flags_and_subcommands() {
+        let cli = Cli::try_parse_from([
+            "hanzo-container",
+            "--namespace",
+            "k8s.io",
+            "--id",
+            "pod-abc",
+            "--address",
+            "/run/k3s/containerd/containerd.sock",
+            "--publish-binary",
+            "/usr/local/bin/containerd",
+            "--bundle",
+            "/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io/pod-abc",
+            "--debug",
+            "start",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(cli.namespace, "k8s.io");
+        assert_eq!(cli.id, "pod-abc");
+        assert!(cli.debug);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Start { dry_run: true })
+        ));
+
+        let cap_cli = Cli::try_parse_from(["hanzo-container", "capabilities"]).unwrap();
+        assert!(matches!(cap_cli.command, Some(Commands::Capabilities)));
+
+        let bench_cli =
+            Cli::try_parse_from(["hanzo-container", "benchmark", "--iterations", "5"]).unwrap();
+        assert!(matches!(
+            bench_cli.command,
+            Some(Commands::Benchmark { iterations: 5 })
+        ));
+
+        let ver_cli = Cli::try_parse_from(["hanzo-container", "--version"]).unwrap();
+        assert!(ver_cli.version);
+    }
+
+    #[test]
+    fn builtin_benchmark_runs_cleanly() {
+        let report = run_benchmark(3).unwrap();
+        assert_eq!(report.runtime, "hanzo-container");
+        assert_eq!(report.iterations, 3);
+        assert_eq!(report.oci_translate_and_validate.count, 3);
+        assert_eq!(report.measured_boot_sha384.count, 3);
+        assert_eq!(report.sealed_checkpoint_roundtrip.count, 3);
+        assert_eq!(report.simulated_pod_lifecycle.count, 3);
+    }
+}
