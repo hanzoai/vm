@@ -18,6 +18,36 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # delete). The image is sparse; unwritten space costs nothing on disk.
 ROOTFS_SIZE_MB=4096
 
+# Packages are installed only at image build time. The offline grading guest
+# should not fetch tools or change the normal VM distribution.
+PROFILE="${HANZO_VM_PROFILE:-base}"
+packages=(ca-certificates curl git iproute2 iptables nftables
+          openssh-client jq less procps xz-utils libgomp1 libatomic1)
+case "$PROFILE" in
+    base) ;;
+    coding) packages+=(python3 python3-pytest python3-numpy tmux) ;;
+    *) echo "ERROR: unknown HANZO_VM_PROFILE" >&2; exit 2 ;;
+esac
+if [ "${1:-}" = "--print-packages" ]; then
+    printf '%s\n' "${packages[@]}"
+    exit 0
+fi
+if [ "$PROFILE" = coding ] && [ -z "${HANZO_VM_HOME:-}" ]; then
+    echo "ERROR: select a separate HANZO_VM_HOME for the coding image" >&2
+    exit 2
+fi
+if [ -f "${DATA_DIR}/rootfs.ext4" ]; then
+    # Old unlabelled images are base images. Never silently reuse the wrong set.
+    cached=base
+    if [ -f "${DATA_DIR}/rootfs.ext4.profile" ]; then
+        cached=$(cat "${DATA_DIR}/rootfs.ext4.profile")
+    fi
+    if [ "$PROFILE" != "$cached" ]; then
+        echo "ERROR: cached rootfs profile differs. Use a different HANZO_VM_HOME." >&2
+        exit 2
+    fi
+fi
+
 # The guest image is built for the host architecture (macOS builds arm64
 # in a container below).
 case "$(uname -m)" in
@@ -37,7 +67,7 @@ mkdir -p "$DATA_DIR"
 if [ "$(uname)" = "Darwin" ]; then
     command -v docker >/dev/null || { echo "ERROR: Docker is required on macOS"; exit 1; }
     exec docker run --rm --platform linux/arm64/v8 \
-        -v "${REPO_DIR}:/src:ro" -v "${DATA_DIR}:/out" -e HANZO_VM_HOME=/out \
+        -v "${REPO_DIR}:/src:ro" -v "${DATA_DIR}:/out" -e HANZO_VM_HOME=/out -e HANZO_VM_PROFILE="$PROFILE" \
         "debian:${DEBIAN_RELEASE}-slim" /src/scripts/prepare-rootfs.sh
 fi
 
@@ -122,8 +152,14 @@ DPKG
 
     $SUDO chroot "$ROOT" apt-get update -qq
     $SUDO chroot "$ROOT" apt-get install -y -qq --no-install-recommends \
-        ca-certificates curl git iproute2 iptables nftables \
-        openssh-client jq less procps xz-utils libgomp1 libatomic1 > /dev/null 2>&1
+        "${packages[@]}" > /dev/null
+    if [ "$PROFILE" = coding ]; then
+        $SUDO chroot "$ROOT" /usr/bin/python3 -IB -c 'import numpy, pytest, resource, sys; assert sys.version_info.major == 3'
+        $SUDO chroot "$ROOT" /usr/bin/tmux -V
+        $SUDO chroot "$ROOT" /usr/bin/timeout 5 /bin/bash -c 'command -v git >/dev/null'
+        $SUDO chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
+            | LC_ALL=C sort > "${DATA_DIR}/rootfs.ext4.packages.tsv"
+    fi
     $SUDO rm -rf "${ROOT}/usr/share/doc/"* "${ROOT}/usr/share/man/"* "${ROOT}/usr/share/info/"*
     $SUDO find "${ROOT}/usr/share/locale" -mindepth 1 -maxdepth 1 ! -name "en*" -exec rm -rf {} + 2>/dev/null || true
     $SUDO chroot "$ROOT" apt-get clean
@@ -147,6 +183,7 @@ DPKG
     truncate -s "${ROOTFS_SIZE_MB}M" "${DATA_DIR}/rootfs.ext4"
     $SUDO mke2fs -q -F -t ext4 -E lazy_itable_init=0 -d "$ROOT" "${DATA_DIR}/rootfs.ext4"
     echo "    Rootfs created: $(du -h "${DATA_DIR}/rootfs.ext4" | cut -f1)"
+    printf '%s\n' "$PROFILE" > "${DATA_DIR}/rootfs.ext4.profile"
     echo "$GUEST_AUTH" > "${DATA_DIR}/rootfs.ext4.guest-auth"
 fi
 

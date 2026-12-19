@@ -40,6 +40,34 @@ The first `hanzo-vm run` downloads the
 guest image (kernel, initramfs, root filesystem) from the matching GitHub
 release into `~/.hanzo/vm`; set `HANZO_VM_HOME` to put it elsewhere.
 
+## Offline coding image
+
+The default image stays small. For a separate grading image, build the matching
+Linux guest binary first using the target in `scripts/prepare-rootfs.sh`.
+Select a new, empty output directory with `HANZO_VM_HOME`. Building the
+image requires a Linux builder with the dependencies listed in the script.
+
+```sh
+export HANZO_VM_HOME="$PWD/guest-coding"
+export HANZO_VM_PROFILE=coding
+./scripts/prepare-rootfs.sh --print-packages
+./scripts/prepare-rootfs.sh
+hanzo-vm measure --cpus 1 --memory 1024 --disk-size 4096 --recompute
+hanzo-vm run --cpus 1 --memory 1024 --disk-size 4096 -- python3 -IB -c 'import numpy, pytest, resource'
+hanzo-vm run --cpus 1 --memory 1024 --disk-size 4096 -- tmux -V
+```
+
+The build installs Python, pytest, NumPy and tmux and checks the binaries
+in the guest filesystem. It records package versions in
+`rootfs.ext4.packages.tsv`. Preserve that file and the measured image digest
+with each run. Package resolution can change between builds.
+
+Leave networking and host mounts disabled for grading. Check the actual
+guest with the same CPU, memory and disk settings before allocating model
+time. An unsuccessful boot, missing dependency or missing verifier result
+is an infrastructure error. A benchmark that specifies a different image
+or dependency lock still requires its prescribed environment.
+
 ## Local disk checkpoints and S3
 
 On macOS, set `HANZO_VM_STORAGE=cas` to enable chunk storage over NBD.
