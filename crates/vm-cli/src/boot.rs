@@ -28,8 +28,8 @@ use vm::{MountConfig, PortMapping, Sandbox};
 
 use crate::assets;
 use crate::cli::VmArgs;
-use crate::stamp;
 use crate::config::Config;
+use crate::stamp;
 use crate::zt::{self, ZtPlan, ZtTunnelGuard};
 
 pub(crate) fn trace_boot(label: &str) {
@@ -93,6 +93,37 @@ impl std::ops::Deref for PreparedVm {
     fn deref(&self) -> &Plan {
         &self.plan
     }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn disk_bytes(mib: u64) -> Result<u64> {
+    mib.checked_mul(MIB)
+        .filter(|&size| size > 0)
+        .context("--disk-size must be positive and fit in bytes")
+}
+
+fn require_capacity(target: u64, current: u64) -> Result<()> {
+    if target < current {
+        bail!(
+            "--disk-size {}MB is smaller than the base image ({}MB)",
+            target / MIB,
+            current.div_ceil(MIB)
+        );
+    }
+    Ok(())
+}
+
+/// Run this before measuring or creating an instance. A checkpoint index
+/// describes a virtual disk, so its file length is not its disk capacity.
+fn validate_source_size(source: &str, indexed: bool, disk_size: u64) -> Result<()> {
+    let target = disk_bytes(disk_size)?;
+    let current = if indexed {
+        vm_store::ChunkIndex::load(source)?.disk_size()
+    } else {
+        std::fs::metadata(source)?.len()
+    };
+    require_capacity(target, current)
 }
 
 /// Resolve a launch: flags over config over defaults, assets downloaded if
@@ -205,11 +236,15 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
                     rootfs_path
                 );
             }
-            stamp::require(&rootfs_path, &format!("the root filesystem {}", rootfs_path))?;
+            stamp::require(
+                &rootfs_path,
+                &format!("the root filesystem {}", rootfs_path),
+            )?;
             rootfs_path
         }
     };
 
+    validate_source_size(&source, cas_index.is_some(), disk_size)?;
     trace_boot("plan done (config + assets checked)");
     Ok(Plan {
         source_rootfs: source,
@@ -262,7 +297,7 @@ pub(crate) fn prepare_vm_with_persist(
     };
     trace_boot("prepare: instance dir ready");
 
-    let target = disk_size * 1024 * 1024;
+    let target = disk_bytes(disk_size)?;
     let mut skip_resize = false;
 
     // CAS checkpoints don't need a file copy — the NBD server reads from the chunk store.
@@ -312,13 +347,7 @@ pub(crate) fn prepare_vm_with_persist(
     if !skip_resize {
         let f = std::fs::OpenOptions::new().write(true).open(&work_rootfs)?;
         let current = f.metadata()?.len();
-        if target < current {
-            bail!(
-                "--disk-size {}MB is smaller than the base image ({}MB)",
-                disk_size,
-                current / 1024 / 1024
-            );
-        }
+        require_capacity(target, current)?;
         if target > current {
             f.set_len(target)?;
         }
@@ -347,13 +376,7 @@ fn try_ephemeral_cow(
     target_bytes: u64,
 ) -> Result<bool> {
     let current = std::fs::metadata(source)?.len();
-    if target_bytes < current {
-        bail!(
-            "--disk-size {}MB is smaller than the base image ({}MB)",
-            target_bytes / 1024 / 1024,
-            current / 1024 / 1024
-        );
-    }
+    require_capacity(target_bytes, current)?;
     if target_bytes == current {
         *work_rootfs = source.to_string();
         return Ok(true);
@@ -372,13 +395,7 @@ fn try_ephemeral_cow(
     target_bytes: u64,
 ) -> Result<bool> {
     let current = std::fs::metadata(source)?.len();
-    if target_bytes < current {
-        bail!(
-            "--disk-size {}MB is smaller than the base image ({}MB)",
-            target_bytes / 1024 / 1024,
-            current / 1024 / 1024
-        );
-    }
+    require_capacity(target_bytes, current)?;
     let backing =
         std::fs::canonicalize(source).unwrap_or_else(|_| std::path::PathBuf::from(source));
     let backing_bytes = backing.to_string_lossy().into_owned().into_bytes();
@@ -555,7 +572,7 @@ pub(crate) fn start_nbd(prepared: &PreparedVm) -> Result<Option<vm_store::NbdHan
         let source_hash = blake3::hash(prepared.source_rootfs.as_bytes()).to_hex();
         format!("{}/cas/indexes/{}.idx", data_dir, &source_hash[..16])
     };
-    let target_size = prepared.disk_size * 1024 * 1024;
+    let target_size = disk_bytes(prepared.disk_size)?;
     Ok(Some(vm_store::start_cas_nbd_server(
         &prepared.source_rootfs,
         &cas_dir,
@@ -933,6 +950,72 @@ fn parse_port_mapping(s: &str) -> Result<PortMapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measure_and_run_agree_before_opening_an_instance() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("mock-kernel");
+        let root = dir.path().join("mock-disk");
+        std::fs::write(&kernel, "synthetic kernel").unwrap();
+        let disk = std::fs::File::create(&root).unwrap();
+        disk.set_len(4096 * MIB).unwrap(); // sparse metadata fixture only
+        stamp::grant(root.to_str().unwrap()).unwrap();
+        for action in ["measure", "run"] {
+            let cli = crate::cli::Cli::try_parse_from([
+                "hanzo-vm",
+                action,
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--rootfs",
+                root.to_str().unwrap(),
+                "--disk-size",
+                "512",
+            ])
+            .unwrap();
+            let mut vm = match cli.command {
+                crate::cli::Commands::Run { vm, .. } | crate::cli::Commands::Measure { vm, .. } => {
+                    vm
+                }
+                _ => unreachable!(),
+            };
+            let cfg = Config::default();
+            let err = plan(&vm, &cfg, None).err().unwrap();
+            assert!(err
+                .to_string()
+                .contains("smaller than the base image (4096MB)"));
+            vm.disk_size = Some(4096);
+            assert_eq!(plan(&vm, &cfg, None).unwrap().disk_size, 4096);
+        }
+    }
+
+    #[test]
+    fn disk_measurement_rejects_unbootable_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rootfs.ext4");
+        let base = path.to_str().unwrap();
+        let file = std::fs::File::create(base).unwrap();
+        file.set_len(4 * MIB + 1).unwrap();
+        let err = validate_source_size(base, false, 4).unwrap_err();
+        assert!(err.to_string().contains("(5MB)"));
+        validate_source_size(base, false, 5).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 4 * MIB + 1);
+        assert!(disk_bytes(0).is_err());
+        assert!(disk_bytes(u64::MAX / MIB + 1).is_err());
+        assert!(require_capacity(512 * MIB, 4096 * MIB).is_err());
+        require_capacity(4096 * MIB, 4096 * MIB).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_capacity_is_the_logical_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.idx");
+        let index = path.to_str().unwrap();
+        vm_store::ChunkIndex::new(8 * MIB).save(index).unwrap();
+        assert!(std::fs::metadata(index).unwrap().len() < MIB);
+        assert!(validate_source_size(index, true, 7).is_err());
+        validate_source_size(index, true, 8).unwrap();
+    }
 
     #[test]
     fn checkpoint_requires_sync_and_stop() {
