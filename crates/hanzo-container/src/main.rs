@@ -219,9 +219,12 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
             .spawn()
             .context("spawning hanzo-container serve daemon")?;
 
-        // Wait briefly for the listener socket to bind before handing address to containerd.
+        // Wait briefly for the listener socket to accept connections (not merely exist).
         let deadline = Instant::now() + std::time::Duration::from_secs(3);
-        while !sock_path.exists() && Instant::now() < deadline {
+        while Instant::now() < deadline {
+            if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -301,6 +304,7 @@ fn cmd_serve(cli: &Cli, socket_override: Option<PathBuf>) -> Result<()> {
                 nbd_uri: None,
                 verbose_console: false,
             },
+            digest_cache_path: None,
             ..Default::default()
         }
     } else {
@@ -408,6 +412,7 @@ fn run_benchmark(iterations: usize) -> Result<BenchmarkReport> {
     for i in 0..(warmups + iterations) {
         let cfg = RuntimeConfig {
             assets: assets.clone(),
+            digest_cache_path: None,
             ..Default::default()
         };
         let rt = RuntimeManager::simulated(cfg);
