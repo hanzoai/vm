@@ -473,6 +473,18 @@ impl Sandbox {
         self.vm.state()
     }
 
+    /// Return the kernel-claimed exclusive guest vsock CID when supported (Linux ARM64).
+    pub fn guest_cid(&self) -> Option<u32> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.vm.guest_cid()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            None
+        }
+    }
+
     pub fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {

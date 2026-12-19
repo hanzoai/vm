@@ -617,7 +617,8 @@ impl VmPlan {
             .cpus(self.cpus)
             .memory_mb(self.memory_mb)
             .console(false)
-            .verbose(assets.verbose_console);
+            .verbose(assets.verbose_console)
+            .sync_disk(false);
 
         if let Some(ref initrd) = assets.initrd_path {
             builder = builder.initrd(initrd.to_string_lossy().to_string());

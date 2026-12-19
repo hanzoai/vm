@@ -166,6 +166,13 @@ impl VirtualMachine {
         self.can_stop()
     }
 
+    /// Return the kernel-claimed exclusive guest vsock CID while active.
+    pub fn guest_cid(&self) -> Option<u32> {
+        let vm = self.vm.lock().ok()?;
+        let vm = vm.as_ref().ok()?;
+        vm.vsock.as_ref().and_then(|v| v.active_cid())
+    }
+
     /// The guest's registered vsock address, only while its device is active.
     /// A VM that failed to claim an address, never activated its device, or
     /// reset it yields an error here, so nothing is ever dialed.

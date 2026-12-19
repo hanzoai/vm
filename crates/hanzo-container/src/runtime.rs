@@ -211,6 +211,8 @@ pub struct ContainerStats {
     pub checkpoints_taken: u64,
     pub generation: u64,
     pub exclusive_guest_cid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_cid: Option<u32>,
     pub launch_digest: String,
 }
 
@@ -247,6 +249,11 @@ pub trait GuestProcessHandle: Send + Sync {
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()>;
     fn close_stdin(&self) -> Result<()>;
     fn try_exit_status(&self) -> Option<(u32, u64)>;
+    /// Wait for the guest process to exit (blocking for real microVM processes;
+    /// non-blocking default for simulated processes).
+    fn wait_exit(&self) -> Option<(u32, u64)> {
+        self.try_exit_status()
+    }
 }
 
 /// Live microVM instance managed by a Pod Sandbox.
@@ -257,6 +264,9 @@ pub trait MicroVmInstance: Send + Sync {
     fn resume(&self) -> Result<()>;
     fn snapshot(&self, dir: &Path) -> Result<bool>;
     fn stop(&self) -> Result<()>;
+    fn guest_cid(&self) -> Option<u32> {
+        None
+    }
     fn spawn_process(
         &self,
         process: &ProcessPlan,
@@ -349,6 +359,18 @@ impl GuestProcessHandle for NativeGuestProcess {
     fn try_exit_status(&self) -> Option<(u32, u64)> {
         *self.exit_state.0.lock().unwrap()
     }
+
+    fn wait_exit(&self) -> Option<(u32, u64)> {
+        let (lock, cvar) = &*self.exit_state;
+        let guard = lock.lock().unwrap();
+        if let Some(st) = *guard {
+            return Some(st);
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |st| st.is_none())
+            .unwrap();
+        *guard
+    }
 }
 
 impl MicroVmInstance for NativeVmInstance {
@@ -380,6 +402,10 @@ impl MicroVmInstance for NativeVmInstance {
 
     fn stop(&self) -> Result<()> {
         self.sandbox.stop()
+    }
+
+    fn guest_cid(&self) -> Option<u32> {
+        self.sandbox.guest_cid()
     }
 
     fn spawn_process(
@@ -414,6 +440,7 @@ impl MicroVmInstance for NativeVmInstance {
                 let mut stdout_file = if !stdout_path.is_empty() {
                     std::fs::OpenOptions::new()
                         .write(true)
+                        .create(true)
                         .open(&stdout_path)
                         .ok()
                 } else {
@@ -422,6 +449,7 @@ impl MicroVmInstance for NativeVmInstance {
                 let mut stderr_file = if !stderr_path.is_empty() {
                     std::fs::OpenOptions::new()
                         .write(true)
+                        .create(true)
                         .open(&stderr_path)
                         .ok()
                 } else {
@@ -457,6 +485,8 @@ impl MicroVmInstance for NativeVmInstance {
                         Ok(None) | Err(_) => break,
                     }
                 }
+                drop(stdout_file);
+                drop(stderr_file);
                 let (lock, cvar) = &*exit_state_bg;
                 let mut st = lock.lock().unwrap();
                 if st.is_none() {
@@ -754,11 +784,12 @@ pub struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
+        let data_dir = PathBuf::from(vm::default_data_dir());
         Self {
             policy: SecurityPolicy::hip1146_strict(),
             assets: VmAssets::default_from_data_dir(),
             expected_launch_digest: None,
-            digest_cache_path: None,
+            digest_cache_path: Some(data_dir.join("digests.json")),
         }
     }
 }
@@ -1399,6 +1430,34 @@ impl RuntimeManager {
 
     /// Return the exit outcome for a container or exec process.
     pub fn wait(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
+        let handle_to_wait = {
+            let mut inner = self.inner.lock().unwrap();
+            let ctr = inner
+                .containers
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+            let proc = if exec_id.is_empty() {
+                &mut ctr.main_process
+            } else {
+                ctr.execs
+                    .get_mut(exec_id)
+                    .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?
+            };
+            proc.refresh_exit();
+            if proc.status == TaskStatus::Stopped {
+                return Ok(ExitOutcome {
+                    pid: proc.pid,
+                    exit_status: proc.exit_status,
+                    exited_at_unix_ns: proc.exited_at_unix_ns,
+                });
+            }
+            proc.handle.clone()
+        };
+
+        if let Some(handle) = handle_to_wait {
+            let _ = handle.wait_exit();
+        }
+
         let mut inner = self.inner.lock().unwrap();
         let ctr = inner
             .containers
@@ -1466,6 +1525,7 @@ impl RuntimeManager {
             checkpoints_taken: sb.checkpoints_taken,
             generation: sb.generation,
             exclusive_guest_cid: host_exclusive_guest_cid(),
+            guest_cid: sb.vm.guest_cid(),
             launch_digest: sb.measurement.launch.register().hex(),
         })
     }
@@ -1902,6 +1962,7 @@ mod tests {
                 nbd_uri: None,
                 verbose_console: false,
             },
+            digest_cache_path: None,
             ..Default::default()
         }
     }
