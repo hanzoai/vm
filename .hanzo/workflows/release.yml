@@ -53,9 +53,9 @@ jobs:
       - name: Run locked security, store, and benchmark tests
         run: |
           set -euo pipefail
-          cargo test --locked -p vm-ch -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm
+          cargo test --locked --workspace --exclude vm-linux --exclude vm-darwin
           cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
-          python3 -m unittest scripts/test_benchmark_boot.py
+          python3 -m unittest scripts/test_benchmark_boot.py scripts/test_image_profiles.py scripts/test_benchmark_hanzo_container_vs_kvm.py scripts/test_qualify_hanzo_container_r9.py
 
   cli-darwin:
     needs: gate
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.arch }}" = "aarch64" ]; then
-            cargo test --locked -p vm-linux -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm
+            cargo test --locked --workspace --exclude vm-ch --exclude vm-darwin
           fi
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/src"

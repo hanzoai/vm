@@ -1,6 +1,7 @@
 # Canonical CI for hanzoai/vm — runs natively on Hanzo Factory (ci.hanzo.ai / git.hanzo.ai).
 # GitHub is a mirror only; there are no .github/workflows files so jobs never duplicate.
-# Runner labels come from hanzoai/.github/RUNNERS.md.
+# Runner labels come from hanzoai/.github/RUNNERS.md. The Factory has no
+# darwin-arm64 pool, so macOS runs from macos.yml when one is attached.
 name: ci
 on:
   push:
@@ -17,19 +18,6 @@ env:
   CARGO_BUILD_RUSTC_WRAPPER: ""
 
 jobs:
-  macos:
-    runs-on: darwin-arm64
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-
   linux-arm64:
     runs-on: linux-arm64
     timeout-minutes: 60
@@ -39,8 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --locked -p vm-linux -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm --all-targets -- -D warnings
-      - run: cargo test --locked -p vm-linux -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm
+      - run: cargo clippy --locked --workspace --exclude vm-ch --exclude vm-darwin --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --exclude vm-ch --exclude vm-darwin
 
   linux-amd64:
     runs-on: linux-amd64
@@ -52,8 +40,8 @@ jobs:
         with:
           components: clippy
           targets: x86_64-pc-windows-gnu
-      - run: cargo clippy --locked -p vm-ch -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm --all-targets -- -D warnings
-      - run: cargo test --locked -p vm-ch -p vm-proto -p vm-proxy -p vm-store -p vm-guest -p hanzo-vm
+      - run: cargo clippy --locked --workspace --exclude vm-linux --exclude vm-darwin --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --exclude vm-linux --exclude vm-darwin
       # The hanzo CLI links vm-measure on all five targets it ships, including Windows.
       - run: cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
-      - run: python3 -m unittest scripts/test_benchmark_boot.py
+      - run: python3 -m unittest scripts/test_benchmark_boot.py scripts/test_image_profiles.py scripts/test_benchmark_hanzo_container_vs_kvm.py scripts/test_qualify_hanzo_container_r9.py
