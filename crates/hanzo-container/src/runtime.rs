@@ -441,6 +441,7 @@ impl MicroVmInstance for NativeVmInstance {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create(true)
+                        .truncate(false)
                         .open(&stdout_path)
                         .ok()
                 } else {
@@ -450,6 +451,7 @@ impl MicroVmInstance for NativeVmInstance {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create(true)
+                        .truncate(false)
                         .open(&stderr_path)
                         .ok()
                 } else {
