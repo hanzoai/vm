@@ -5,20 +5,63 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
     KeyUsagePurpose,
 };
+use rustls::crypto::aws_lc_rs;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
+
+/// TLS key-exchange policy for the local guest <-> host secret-injection proxy.
+///
+/// The proxy always enforces TLS 1.3 only (no TLS 1.2) and prioritizes
+/// post-quantum key exchange (`X25519MLKEM768`) first via `aws-lc-rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestTlsPolicy {
+    /// TLS 1.3 only, prioritizing PQ `X25519MLKEM768` first with `X25519`
+    /// fallback for stock Linux guest runtimes (OpenSSL/Python/Node) whose
+    /// default trust/TLS stacks do not yet enable MLKEM768. Zero TLS 1.2 and
+    /// zero NIST P-curves.
+    PqPreferred,
+    /// Strict TLS 1.3 + PQ key exchange (`X25519MLKEM768`) only. Rejects
+    /// classical-only clients fail-closed.
+    PqStrict,
+}
+
+fn crypto_provider_for(policy: GuestTlsPolicy) -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = match policy {
+        GuestTlsPolicy::PqPreferred => vec![
+            aws_lc_rs::kx_group::X25519MLKEM768,
+            aws_lc_rs::kx_group::X25519,
+        ],
+        GuestTlsPolicy::PqStrict => vec![aws_lc_rs::kx_group::X25519MLKEM768],
+    };
+    Arc::new(provider)
+}
 
 /// Manages a root CA and generates per-domain TLS certificates for MITM.
 pub struct CertificateAuthority {
     ca_cert: Certificate,
     ca_key: KeyPair,
+    policy: GuestTlsPolicy,
+    provider: Arc<CryptoProvider>,
     cache: LruCache<String, Arc<ServerConfig>>,
 }
 
 impl CertificateAuthority {
-    /// Generate a new self-signed root CA.
+    /// Generate a new self-signed root CA with TLS 1.3-only PQ-preferred policy.
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_policy(GuestTlsPolicy::PqPreferred)
+    }
+
+    /// Generate a new self-signed root CA enforcing strict TLS 1.3 + PQ-only
+    /// key exchange (`X25519MLKEM768`, zero classical fallback).
+    pub fn new_strict_pq() -> anyhow::Result<Self> {
+        Self::with_policy(GuestTlsPolicy::PqStrict)
+    }
+
+    /// Generate a new self-signed root CA with an explicit [`GuestTlsPolicy`].
+    pub fn with_policy(policy: GuestTlsPolicy) -> anyhow::Result<Self> {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages.push(KeyUsagePurpose::KeyCertSign);
@@ -37,8 +80,15 @@ impl CertificateAuthority {
         Ok(CertificateAuthority {
             ca_cert: cert,
             ca_key: key,
+            policy,
+            provider: crypto_provider_for(policy),
             cache: LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
         })
+    }
+
+    /// Returns the active guest TLS key-exchange policy.
+    pub fn policy(&self) -> GuestTlsPolicy {
+        self.policy
     }
 
     /// Get the CA certificate in PEM format (for injecting into the guest trust store).
@@ -76,7 +126,8 @@ impl CertificateAuthority {
         let ca_cert_der = CertificateDer::from(self.ca_cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
 
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(self.provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(vec![cert_der, ca_cert_der], key_der)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -88,9 +139,66 @@ impl CertificateAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConnection};
 
     fn init_crypto() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    fn run_handshake(
+        server_cfg: Arc<ServerConfig>,
+        client_cfg: Arc<ClientConfig>,
+        domain: &str,
+    ) -> Result<NamedGroup, rustls::Error> {
+        let mut server = ServerConnection::new(server_cfg)?;
+        let server_name = ServerName::try_from(domain.to_string()).unwrap();
+        let mut client = ClientConnection::new(client_cfg, server_name)?;
+
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..16 {
+            while client.wants_write() {
+                client.write_tls(&mut c2s).unwrap();
+            }
+            if !c2s.is_empty() {
+                let mut slice = c2s.as_slice();
+                server.read_tls(&mut slice).unwrap();
+                c2s.clear();
+                server.process_new_packets()?;
+            }
+            while server.wants_write() {
+                server.write_tls(&mut s2c).unwrap();
+            }
+            if !s2c.is_empty() {
+                let mut slice = s2c.as_slice();
+                client.read_tls(&mut slice).unwrap();
+                s2c.clear();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert_eq!(server.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        Ok(server.negotiated_key_exchange_group().unwrap().name())
+    }
+
+    fn client_cfg_with_kx(
+        ca_der: CertificateDer<'static>,
+        kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> Arc<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = kx_groups;
+        Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
     }
 
     #[test]
@@ -108,5 +216,41 @@ mod tests {
         let c1 = ca.server_config_for_domain("example.com").unwrap();
         let c2 = ca.server_config_for_domain("example.com").unwrap();
         assert!(Arc::ptr_eq(&c1, &c2));
+    }
+
+    #[test]
+    fn test_pq_preferred_negotiates_x25519mlkem768_and_tls13() {
+        init_crypto();
+        let mut ca = CertificateAuthority::new().unwrap();
+        let srv = ca.server_config_for_domain("api.example.com").unwrap();
+        let ca_der = CertificateDer::from(ca.ca_cert.der().to_vec());
+
+        // PQ-capable guest negotiates X25519MLKEM768 over TLS 1.3.
+        let pq_client = client_cfg_with_kx(
+            ca_der.clone(),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519],
+        );
+        let group = run_handshake(srv.clone(), pq_client, "api.example.com").unwrap();
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+
+        // NIST P-256-only client is rejected (zero NIST P-curves).
+        let p256_client = client_cfg_with_kx(ca_der, vec![aws_lc_rs::kx_group::SECP256R1]);
+        assert!(run_handshake(srv, p256_client, "api.example.com").is_err());
+    }
+
+    #[test]
+    fn test_strict_pq_rejects_classical_x25519_client() {
+        init_crypto();
+        let mut ca = CertificateAuthority::new_strict_pq().unwrap();
+        let srv = ca.server_config_for_domain("api.example.com").unwrap();
+        let ca_der = CertificateDer::from(ca.ca_cert.der().to_vec());
+
+        let pq_client = client_cfg_with_kx(ca_der.clone(), vec![aws_lc_rs::kx_group::X25519MLKEM768]);
+        let group = run_handshake(srv.clone(), pq_client, "api.example.com").unwrap();
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+
+        // Classical X25519-only client rejected fail-closed under PqStrict.
+        let classical_client = client_cfg_with_kx(ca_der, vec![aws_lc_rs::kx_group::X25519]);
+        assert!(run_handshake(srv, classical_client, "api.example.com").is_err());
     }
 }
