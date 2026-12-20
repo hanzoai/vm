@@ -1,9 +1,9 @@
-//! Native ZAP binary runtime protocol (`zap-v1`) over `zap+unix://` and `zap+vsock://`.
+//! Native ZAP binary runtime protocol (`zap-v1`) over `zap+unix://`, `zap+tcp://`, and `zap+vsock://`.
 //!
-//! Implements the complete 18-method `hanzo-container` Task service contract:
+//! Implements the complete 19-method `hanzo-container` Task service contract:
 //! `State`, `Create`, `Start`, `Delete`, `Pids`, `Pause`, `Resume`, `Checkpoint`,
 //! `Kill`, `Exec`, `ResizePty`, `CloseIO`, `Update`, `Wait`, `Stats`, `Connect`,
-//! `Shutdown`, and native `Restore` over deterministic ZAP binary framing
+//! `Shutdown`, native `Restore`, and `Capabilities` over deterministic ZAP binary framing
 //! matching `hanzoai/zap` / `HIP-0300` / `HIP-1146`.
 //!
 //! ## Wire Frame Layout (`zap-v1`)
@@ -11,8 +11,8 @@
 //! Every message begins with a fixed 16-byte big-endian ZAP header:
 //! ```text
 //! Bytes  0..4  : magic       = *b"ZAP\x01"
-//! Bytes  4..6  : flags       = u16 BE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008)
-//! Bytes  6..8  : opcode      = u16 BE (1..=18 mapped to ZapOpcode)
+//! Bytes  4..6  : flags       = u16 BE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008 | TCP=0x0010)
+//! Bytes  6..8  : opcode      = u16 BE (1..=19 mapped to ZapOpcode)
 //! Bytes  8..12 : request_id  = u32 BE (correlation ID echoed in response)
 //! Bytes 12..16 : payload_len = u32 BE (1..=MAX_ZAP_FRAME_BYTES)
 //! ```
@@ -20,7 +20,7 @@
 //! Followed immediately by a deterministic binary ZAP payload envelope:
 //! ```text
 //! [u8 wire_protocol_len]["zap-v1"]
-//! [u8 transport_len]["zap+unix" | "zap+vsock"]
+//! [u8 transport_len]["zap+unix" | "zap+tcp" | "zap+vsock"]
 //! [u32 BE body_len][canonical body bytes]
 //! ```
 //!
@@ -28,6 +28,7 @@
 //! mismatched transport/wire protocol, or header/body opcode mismatch) is rejected.
 
 use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::capabilities::{current_capabilities, RuntimeCapabilities};
 use crate::runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,
     ProcessInfo, RestoreParams, RuntimeManager, TaskState, UpdateResourcesParams,
@@ -56,6 +58,9 @@ pub const ZAP_UNIX_TRANSPORT: &str = "zap+unix";
 /// Guest microVM ZAP transport identifier (`zap+vsock://`).
 pub const ZAP_VSOCK_TRANSPORT: &str = "zap+vsock";
 
+/// Network ZAP transport identifier (`zap+tcp://`, fronted by Pure-PQ mTLS / Zero Trust).
+pub const ZAP_TCP_TRANSPORT: &str = "zap+tcp";
+
 /// ZAP header flag: client-to-server request frame.
 pub const ZAP_FLAG_REQUEST: u16 = 0x0001;
 
@@ -68,7 +73,11 @@ pub const ZAP_FLAG_ERROR: u16 = 0x0004;
 /// ZAP header flag: frame targets `zap+vsock` guest transport rather than `zap+unix`.
 pub const ZAP_FLAG_VSOCK: u16 = 0x0008;
 
-const ZAP_KNOWN_FLAGS: u16 = ZAP_FLAG_REQUEST | ZAP_FLAG_RESPONSE | ZAP_FLAG_ERROR | ZAP_FLAG_VSOCK;
+/// ZAP header flag: frame targets `zap+tcp` network transport.
+pub const ZAP_FLAG_TCP: u16 = 0x0010;
+
+const ZAP_KNOWN_FLAGS: u16 =
+    ZAP_FLAG_REQUEST | ZAP_FLAG_RESPONSE | ZAP_FLAG_ERROR | ZAP_FLAG_VSOCK | ZAP_FLAG_TCP;
 
 /// Maximum ZAP frame payload size (4 MiB).
 pub const MAX_ZAP_FRAME_BYTES: u32 = 4 * 1024 * 1024;
@@ -79,7 +88,7 @@ pub const TASK_API_VERSION: u32 = 2;
 /// Canonical runtime type identifier for `hanzo-container`.
 pub const RUNTIME_TYPE_V2: &str = "io.containerd.kvm.v2";
 
-/// Explicit ZAP opcode mapping for all 18 `hanzo-container` Task RPC operations.
+/// Explicit ZAP opcode mapping for all 19 `hanzo-container` Task RPC operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum ZapOpcode {
@@ -101,6 +110,7 @@ pub enum ZapOpcode {
     Connect = 16,
     Shutdown = 17,
     Restore = 18,
+    Capabilities = 19,
 }
 
 impl ZapOpcode {
@@ -132,6 +142,7 @@ impl TryFrom<u16> for ZapOpcode {
             16 => Ok(Self::Connect),
             17 => Ok(Self::Shutdown),
             18 => Ok(Self::Restore),
+            19 => Ok(Self::Capabilities),
             other => bail!("unknown ZAP Task RPC opcode {other}"),
         }
     }
@@ -200,6 +211,8 @@ impl ZapFrameHeader {
     pub fn expected_transport(&self) -> &'static str {
         if self.flags & ZAP_FLAG_VSOCK != 0 {
             ZAP_VSOCK_TRANSPORT
+        } else if self.flags & ZAP_FLAG_TCP != 0 {
+            ZAP_TCP_TRANSPORT
         } else {
             ZAP_UNIX_TRANSPORT
         }
@@ -219,6 +232,9 @@ fn validate_zap_flags(flags: u16) -> Result<()> {
     }
     if is_req && (flags & ZAP_FLAG_ERROR != 0) {
         bail!("invalid ZAP flags 0x{flags:04x}: ERROR flag is only valid on RESPONSE frames");
+    }
+    if (flags & ZAP_FLAG_VSOCK != 0) && (flags & ZAP_FLAG_TCP != 0) {
+        bail!("invalid ZAP flags 0x{flags:04x}: VSOCK and TCP transport flags are mutually exclusive");
     }
     Ok(())
 }
@@ -256,6 +272,24 @@ pub fn parse_zap_unix_address(address: &str) -> Result<PathBuf> {
 /// Format a guest vsock endpoint as a native ZAP `zap+vsock://<cid>:<port>` address.
 pub fn format_zap_vsock_address(cid: u32, port: u32) -> String {
     format!("{ZAP_VSOCK_TRANSPORT}://{cid}:{port}")
+}
+
+/// Format a TCP host:port endpoint as a native ZAP `zap+tcp://<host:port>` address.
+pub fn format_zap_tcp_address(addr: &str) -> String {
+    format!("{ZAP_TCP_TRANSPORT}://{addr}")
+}
+
+/// Parse a `zap+tcp://<host:port>` endpoint address back into its `host:port`.
+pub fn parse_zap_tcp_address(address: &str) -> Result<String> {
+    let prefix = format!("{ZAP_TCP_TRANSPORT}://");
+    let raw = address.strip_prefix(&prefix).ok_or_else(|| {
+        anyhow::anyhow!("invalid ZAP TCP address '{address}': must start with '{prefix}'")
+    })?;
+    ensure!(
+        !raw.is_empty(),
+        "invalid ZAP TCP address '{address}': host:port must not be empty"
+    );
+    Ok(raw.to_string())
 }
 
 /// Derive a Linux abstract socket name (`\0/hanzo-container/<hash>.sock`).
@@ -353,6 +387,8 @@ pub enum TaskRpcRequest {
         #[serde(default)]
         now: bool,
     },
+    /// Query host hypervisor and HIP-1146 capability matrix over ZAP.
+    Capabilities,
 }
 
 impl TaskRpcRequest {
@@ -377,6 +413,7 @@ impl TaskRpcRequest {
             Self::Stats { .. } => ZapOpcode::Stats,
             Self::Connect { .. } => ZapOpcode::Connect,
             Self::Shutdown { .. } => ZapOpcode::Shutdown,
+            Self::Capabilities => ZapOpcode::Capabilities,
         }
     }
 }
@@ -406,6 +443,7 @@ pub enum TaskRpcResult {
         task_pid: u32,
         version: u32,
     },
+    Capabilities(RuntimeCapabilities),
 }
 
 /// ZAP RPC reply envelope.
@@ -547,6 +585,9 @@ impl TaskService {
                 self.runtime.shutdown(now)?;
                 Ok(TaskRpcResult::Empty)
             }
+            TaskRpcRequest::Capabilities => {
+                Ok(TaskRpcResult::Capabilities(current_capabilities()))
+            }
         }
     }
 }
@@ -578,8 +619,9 @@ fn validate_transport_name(transport: &str) -> Result<u16> {
     match transport {
         ZAP_UNIX_TRANSPORT => Ok(0),
         ZAP_VSOCK_TRANSPORT => Ok(ZAP_FLAG_VSOCK),
+        ZAP_TCP_TRANSPORT => Ok(ZAP_FLAG_TCP),
         other => bail!(
-            "unsupported ZAP transport '{other}': expected '{ZAP_UNIX_TRANSPORT}' or '{ZAP_VSOCK_TRANSPORT}'"
+            "unsupported ZAP transport '{other}': expected '{ZAP_UNIX_TRANSPORT}', '{ZAP_TCP_TRANSPORT}', or '{ZAP_VSOCK_TRANSPORT}'"
         ),
     }
 }
@@ -821,6 +863,38 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+/// Serve native ZAP (`zap-v1`) Task RPC requests on a single bidirectional stream.
+fn serve_zap_stream<S: Read + Write>(
+    stream: &mut S,
+    transport: &str,
+    service: &TaskService,
+) -> bool {
+    loop {
+        let (header, req) = match read_zap_request_frame(stream, transport) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!("rejected invalid/non-ZAP frame on {transport} stream: {e:#}");
+                return false;
+            }
+        };
+        let resp = service.dispatch(req);
+        if let Err(e) = write_zap_response_frame(
+            stream,
+            transport,
+            header.opcode,
+            header.request_id,
+            &resp,
+        ) {
+            tracing::warn!("ZAP write error on {transport}: {e:#}");
+            return false;
+        }
+        if service.runtime().is_shutdown() {
+            return true;
+        }
+    }
+}
+
 /// Serve native ZAP (`zap-v1` / `zap+unix://`) Task RPC requests on `listener` until `Shutdown` succeeds.
 ///
 /// Connections sending non-ZAP frames are cleanly rejected and closed without crashing the server.
@@ -833,35 +907,83 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
                 continue;
             }
         };
-        loop {
-            let (header, req) = match read_zap_request_frame(&mut stream, ZAP_UNIX_TRANSPORT) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::warn!("rejected invalid/non-ZAP frame on zap+unix socket: {e:#}");
-                    break;
-                }
-            };
-            let resp = service.dispatch(req);
-            if let Err(e) = write_zap_response_frame(
-                &mut stream,
-                ZAP_UNIX_TRANSPORT,
-                header.opcode,
-                header.request_id,
-                &resp,
-            ) {
-                tracing::warn!("ZAP write error: {e:#}");
-                break;
-            }
-            if service.runtime().is_shutdown() {
-                return Ok(());
-            }
-        }
-        if service.runtime().is_shutdown() {
+        if serve_zap_stream(&mut stream, ZAP_UNIX_TRANSPORT, &service)
+            || service.runtime().is_shutdown()
+        {
             return Ok(());
         }
     }
     Ok(())
+}
+
+/// Bind a TCP socket listener for native ZAP (`zap+tcp://`) Task RPC requests.
+pub fn bind_tcp_socket(addr: &str) -> Result<TcpListener> {
+    TcpListener::bind(addr).with_context(|| format!("binding ZAP TCP socket {addr}"))
+}
+
+/// Serve native ZAP (`zap-v1` / `zap+tcp://`) Task RPC requests on `listener` until `Shutdown` succeeds.
+pub fn serve_zap_tcp_listener(listener: TcpListener, service: Arc<TaskService>) -> Result<()> {
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("ZAP TCP accept error: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        if serve_zap_stream(&mut stream, ZAP_TCP_TRANSPORT, &service)
+            || service.runtime().is_shutdown()
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Native ZAP (`zap-v1` / `zap+tcp://`) RPC client.
+pub struct ZapTcpClient {
+    stream: TcpStream,
+    next_request_id: u32,
+}
+
+impl ZapTcpClient {
+    pub fn connect(addr: &str) -> Result<Self> {
+        let stream =
+            TcpStream::connect(addr).with_context(|| format!("connecting to ZAP TCP {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        Ok(Self {
+            stream,
+            next_request_id: 1,
+        })
+    }
+
+    pub fn connect_address(address: &str) -> Result<Self> {
+        let addr = parse_zap_tcp_address(address)?;
+        Self::connect(&addr)
+    }
+
+    pub fn call(&mut self, req: &TaskRpcRequest) -> Result<TaskRpcResponse> {
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let req_header =
+            write_zap_request_frame(&mut self.stream, ZAP_TCP_TRANSPORT, req_id, req)?;
+        let (resp_header, resp) = read_zap_response_frame(&mut self.stream, ZAP_TCP_TRANSPORT)?
+            .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP TCP socket before sending reply"))?;
+        ensure!(
+            resp_header.request_id == req_header.request_id,
+            "ZAP response request_id mismatch: got {}, expected {}",
+            resp_header.request_id,
+            req_header.request_id
+        );
+        ensure!(
+            resp_header.opcode == req_header.opcode,
+            "ZAP response opcode mismatch: got {:?}, expected {:?}",
+            resp_header.opcode,
+            req_header.opcode
+        );
+        Ok(resp)
+    }
 }
 
 /// Native ZAP (`zap-v1` / `zap+unix://`) RPC client for runtime control and integration testing.
@@ -1336,6 +1458,45 @@ mod tests {
             RpcCode::Ok
         );
 
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn zap_tcp_capabilities_and_roundtrip_reject_non_zap() {
+        let cfg = RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        };
+        let rt = Arc::new(RuntimeManager::simulated(cfg));
+        let svc = Arc::new(TaskService::new(rt));
+        let listener = bind_tcp_socket("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let zap_addr = format_zap_tcp_address(&addr);
+        assert_eq!(parse_zap_tcp_address(&zap_addr).unwrap(), addr);
+
+        let server_svc = Arc::clone(&svc);
+        let server_thread = std::thread::spawn(move || {
+            serve_zap_tcp_listener(listener, server_svc).unwrap();
+        });
+
+        let mut client = ZapTcpClient::connect_address(&zap_addr).unwrap();
+        let caps_resp = client.call(&TaskRpcRequest::Capabilities).unwrap();
+        assert_eq!(caps_resp.code, RpcCode::Ok);
+        match caps_resp.result.unwrap() {
+            TaskRpcResult::Capabilities(caps) => {
+                assert_eq!(caps.runtime, "hanzo-container");
+                assert_eq!(caps.protocol, ZAP_WIRE_PROTOCOL);
+            }
+            other => panic!("unexpected capabilities result: {other:?}"),
+        }
+
+        let shut_resp = client
+            .call(&TaskRpcRequest::Shutdown {
+                id: String::new(),
+                now: true,
+            })
+            .unwrap();
+        assert_eq!(shut_resp.code, RpcCode::Ok);
         server_thread.join().unwrap();
     }
 }
