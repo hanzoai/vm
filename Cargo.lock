@@ -2138,6 +2138,7 @@ dependencies = [
  "virtio-bindings",
  "virtio-queue",
  "vm-memory 0.18.0",
+ "vm-proto",
  "vmm-sys-util 0.15.0",
 ]
 
@@ -2204,6 +2205,7 @@ dependencies = [
  "linux-loader",
  "vm-fdt",
  "vm-memory 0.15.0",
+ "vm-proto",
  "vmm-sys-util 0.12.1",
 ]
 

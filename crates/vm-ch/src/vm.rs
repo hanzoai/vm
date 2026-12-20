@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, Receiver, Sender};
 
 use crate::api;
+use crate::cid::GuestCid;
 use crate::configuration::{ConfigData, VirtualMachineConfiguration};
 use crate::error::{Result, VzError};
 use crate::net_backend;
 
-const GUEST_CID: u32 = 3;
 static VM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct VirtualMachine {
     vsock_socket: String,
     ch_pid: Mutex<Option<i32>>,
     virtiofsd: Mutex<Vec<Child>>,
+    /// The guest's vsock address, held from before the VMM boots until stop.
+    guest_cid: Mutex<Option<GuestCid>>,
     state_tx: Sender<VmState>,
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
@@ -105,6 +107,37 @@ fn private_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where this user's VMs hold their guest addresses.
+fn cid_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("hanzo-vm-cid-{}", unsafe { libc::geteuid() }));
+    private_run_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The VM configuration a snapshot recorded.
+fn snapshot_config(dir: &Path) -> Result<serde_json::Value> {
+    let bytes = std::fs::read(dir.join("config.json"))
+        .map_err(|e| VzError::new(format!("read snapshot config.json: {}", e)))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| VzError::new(format!("parse snapshot config.json: {}", e)))
+}
+
+/// Hold the address a snapshot's guest has, if it has a vsock. The guest kernel
+/// read it at boot, so a restore keeps it, and a restore that cannot hold it
+/// would share it.
+fn hold_snapshot_cid(config: &serde_json::Value) -> Result<Option<GuestCid>> {
+    let Some(cid) = config.get("vsock").and_then(|v| v.get("cid")) else {
+        return Ok(None);
+    };
+    let cid = cid
+        .as_u64()
+        .and_then(|cid| u32::try_from(cid).ok())
+        .ok_or_else(|| VzError::new("snapshot config.json has a vsock cid that is no CID"))?;
+    GuestCid::hold(&cid_dir()?, cid)
+        .map(Some)
+        .map_err(|e| VzError::new(format!("hold the snapshot's guest CID {cid}: {e}")))
+}
+
 /// The command that starts the VMM with nothing to do: its configuration is
 /// sent afterwards over the API socket.
 fn launch_command(ch_bin: &Path, api_socket: &str) -> Command {
@@ -116,6 +149,7 @@ fn launch_command(ch_bin: &Path, api_socket: &str) -> Command {
 /// The body of `vm.create`: the whole machine, in the VMM's JSON.
 fn boot_config(
     c: &ConfigData,
+    guest_cid: Option<u32>,
     vsock_socket: &str,
     fs_sockets: &[(String, PathBuf)],
     net_socket: &Path,
@@ -152,8 +186,8 @@ fn boot_config(
         }
         cfg["disks"] = json!([d]);
     }
-    if c.has_socket {
-        cfg["vsock"] = json!({ "cid": GUEST_CID, "socket": vsock_socket });
+    if let Some(cid) = guest_cid {
+        cfg["vsock"] = json!({ "cid": cid, "socket": vsock_socket });
     }
     if !fs_sockets.is_empty() {
         cfg["fs"] = fs_sockets
@@ -265,6 +299,7 @@ impl VirtualMachine {
             vsock_socket,
             ch_pid: Mutex::new(None),
             virtiofsd: Mutex::new(Vec::new()),
+            guest_cid: Mutex::new(None),
             state_tx,
             state_rx,
             running: Arc::new(AtomicBool::new(false)),
@@ -272,14 +307,39 @@ impl VirtualMachine {
         }
     }
 
+    /// Whether each VM of this backend holds an address no other VM does.
+    pub const EXCLUSIVE_GUEST_CID: bool = true;
+
+    /// The guest's vsock address while this VM runs, if it has a vsock.
+    pub fn guest_cid(&self) -> Option<u32> {
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        self.guest_cid.lock().unwrap().as_ref().map(GuestCid::cid)
+    }
+
+    /// Hold a free address for this VM's guest, returning it. A VM without a
+    /// vsock has none.
+    fn claim_guest_cid(&self, seed: u32) -> Result<Option<u32>> {
+        if !self.config.has_socket {
+            return Ok(None);
+        }
+        let held = GuestCid::claim(&cid_dir()?, seed)
+            .map_err(|e| VzError::new(format!("claim a guest CID: {e}")))?;
+        let cid = held.cid();
+        *self.guest_cid.lock().unwrap() = Some(held);
+        Ok(Some(cid))
+    }
+
+    fn release_guest_cid(&self) {
+        *self.guest_cid.lock().unwrap() = None;
+    }
+
     /// Construct a fresh VMM and restore a paused guest snapshot from `dir`,
     /// reading the recorded vsock path from `dir/config.json` so vsock exec
     /// attaches immediately upon `resume()`.
     pub fn from_snapshot(dir: &Path) -> Result<Self> {
-        let cfg_bytes = std::fs::read(dir.join("config.json"))
-            .map_err(|e| VzError::new(format!("read snapshot config.json: {}", e)))?;
-        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes)
-            .map_err(|e| VzError::new(format!("parse snapshot config.json: {}", e)))?;
+        let cfg_json = snapshot_config(dir)?;
 
         let (state_tx, state_rx) = bounded(4);
         let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -299,6 +359,7 @@ impl VirtualMachine {
         if let Some(parent) = Path::new(&vsock_socket).parent() {
             private_run_dir(parent)?;
         }
+        let guest_cid = hold_snapshot_cid(&cfg_json)?;
         remove_stale_socket(&vsock_socket);
 
         let ch_bin = find_binary("cloud-hypervisor")
@@ -366,6 +427,7 @@ impl VirtualMachine {
             vsock_socket,
             ch_pid: Mutex::new(Some(pid)),
             virtiofsd: Mutex::new(Vec::new()),
+            guest_cid: Mutex::new(guest_cid),
             state_tx,
             state_rx,
             running,
@@ -459,15 +521,19 @@ impl VirtualMachine {
             .map_err(|e| VzError::new(format!("spawn cloud-hypervisor: {}", e)))?;
 
         let created = if wait_for_listener(&self.api_socket, Duration::from_secs(5)) {
-            let body = boot_config(c, &self.vsock_socket, &fs_sockets, &net_socket, shared);
-            api::put(&self.api_socket, "vm.create", Some(&body.to_string()))
-                .and_then(|_| api::put(&self.api_socket, "vm.boot", None))
+            self.claim_guest_cid(vm_proto::cid::seed()).and_then(|cid| {
+                let body =
+                    boot_config(c, cid, &self.vsock_socket, &fs_sockets, &net_socket, shared);
+                api::put(&self.api_socket, "vm.create", Some(&body.to_string()))
+                    .and_then(|_| api::put(&self.api_socket, "vm.boot", None))
+            })
         } else {
             Err(VzError::new("cloud-hypervisor API socket did not appear"))
         };
         if let Err(e) = created {
             let _ = child.kill();
             let _ = child.wait();
+            self.release_guest_cid();
             return Err(e);
         }
 
@@ -524,6 +590,7 @@ impl VirtualMachine {
 
         self.running.store(false, Ordering::Release);
         self.paused.store(false, Ordering::Release);
+        self.release_guest_cid();
         let _ = self.state_tx.try_send(VmState::Stopped);
         Ok(())
     }
@@ -596,6 +663,19 @@ impl VirtualMachine {
     /// the same state snapshot left it in, so resuming is the caller's move and
     /// the round trip is symmetric.
     pub fn restore(&self, dir: &Path) -> Result<()> {
+        let config = snapshot_config(dir)?;
+        // A guest restored into the VM that took the snapshot has the address
+        // that VM holds, which it gives up before it holds the snapshot's.
+        self.release_guest_cid();
+        *self.guest_cid.lock().unwrap() = hold_snapshot_cid(&config)?;
+        let restored = self.restore_from(dir);
+        if restored.is_err() {
+            self.release_guest_cid();
+        }
+        restored
+    }
+
+    fn restore_from(&self, dir: &Path) -> Result<()> {
         if self.ch_pid.lock().unwrap().is_none() {
             private_run_dir(&self.run_dir)?;
             let ch_bin = find_binary("cloud-hypervisor").ok_or_else(|| {
@@ -858,6 +938,7 @@ mod tests {
     fn the_command_line_with_the_token_goes_in_the_body_of_vm_create() {
         let cfg = boot_config(
             &machine("/d/rootfs.ext4"),
+            Some(0x8000_1000),
             "/run/x/vsock.sock",
             &[],
             Path::new("/run/x/net.sock"),
@@ -872,9 +953,83 @@ mod tests {
         assert_eq!(cfg["memory"]["shared"], false);
         assert_eq!(cfg["console"]["mode"], "File");
         assert_eq!(cfg["vsock"]["socket"], "/run/x/vsock.sock");
+        assert_eq!(cfg["vsock"]["cid"], 0x8000_1000u32);
         assert_eq!(cfg["disks"][0]["image_type"], "Raw");
         assert_eq!(cfg["disks"][0]["readonly"], true);
         assert!(cfg.get("net").is_none() && cfg.get("fs").is_none());
+    }
+
+    #[test]
+    fn a_vm_without_a_vsock_has_no_address_in_its_configuration() {
+        let mut c = machine("/d/rootfs.ext4");
+        c.has_socket = false;
+        let cfg = boot_config(
+            &c,
+            None,
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        assert!(cfg.get("vsock").is_none());
+    }
+
+    fn vm_with(config: ConfigData) -> VirtualMachine {
+        VirtualMachine::new(&VirtualMachineConfiguration {
+            inner: std::cell::RefCell::new(config),
+        })
+    }
+
+    #[test]
+    fn two_concurrent_vms_hold_distinct_guest_cids() {
+        let (a, b) = (vm_with(machine("/d/a.ext4")), vm_with(machine("/d/b.ext4")));
+        // The same seed sends both to the same first candidate, which one holds.
+        let cid_a = a.claim_guest_cid(42).unwrap().unwrap();
+        let cid_b = b.claim_guest_cid(42).unwrap().unwrap();
+        assert_ne!(cid_a, cid_b);
+        for cid in [cid_a, cid_b] {
+            assert!((vm_proto::cid::POOL_START..vm_proto::cid::POOL_END).contains(&cid));
+            assert!(GuestCid::hold(&cid_dir().unwrap(), cid).is_err());
+        }
+        a.release_guest_cid();
+        assert!(GuestCid::hold(&cid_dir().unwrap(), cid_a).is_ok());
+        assert!(GuestCid::hold(&cid_dir().unwrap(), cid_b).is_err());
+    }
+
+    #[test]
+    fn a_vm_reports_its_guest_cid_only_while_it_runs() {
+        let vm = vm_with(machine("/d/rootfs.ext4"));
+        let cid = vm.claim_guest_cid(7).unwrap().unwrap();
+        assert_eq!(vm.guest_cid(), None);
+        vm.running.store(true, Ordering::Release);
+        assert_eq!(vm.guest_cid(), Some(cid));
+        vm.running.store(false, Ordering::Release);
+        assert_eq!(vm.guest_cid(), None);
+    }
+
+    #[test]
+    fn a_vm_without_a_vsock_claims_no_address() {
+        let mut c = machine("/d/rootfs.ext4");
+        c.has_socket = false;
+        let vm = vm_with(c);
+        assert_eq!(vm.claim_guest_cid(1).unwrap(), None);
+        vm.running.store(true, Ordering::Release);
+        assert_eq!(vm.guest_cid(), None);
+    }
+
+    #[test]
+    fn a_snapshots_guest_cid_is_held_by_its_restore_and_refused_to_a_second() {
+        // Below the pool and per process, so concurrent test runs do not meet.
+        let cid = 0x7000_0000 + std::process::id();
+        let config = serde_json::json!({ "vsock": { "cid": cid, "socket": "/x" } });
+        let held = hold_snapshot_cid(&config).unwrap().unwrap();
+        assert_eq!(held.cid(), cid);
+        assert!(hold_snapshot_cid(&config).is_err());
+        drop(held);
+        assert!(hold_snapshot_cid(&config).unwrap().is_some());
+        assert!(hold_snapshot_cid(&serde_json::json!({})).unwrap().is_none());
+        let bad = serde_json::json!({ "vsock": { "cid": u64::MAX } });
+        assert!(hold_snapshot_cid(&bad).is_err());
     }
 
     #[test]
@@ -885,6 +1040,7 @@ mod tests {
         let fs = [("work".to_string(), PathBuf::from("/run/x/fs-work.sock"))];
         let cfg = boot_config(
             &c,
+            Some(0x8000_1001),
             "/run/x/vsock.sock",
             &fs,
             Path::new("/run/x/net.sock"),

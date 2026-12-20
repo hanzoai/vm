@@ -2,6 +2,7 @@ mod api;
 mod net_backend;
 
 mod bootloader;
+mod cid;
 mod configuration;
 mod directory_sharing;
 mod entropy;

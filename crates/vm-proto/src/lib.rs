@@ -11,6 +11,9 @@ pub mod frame;
 /// The per-run token that gates every connection to a guest.
 pub mod auth;
 
+/// The vsock address each guest holds, one allocator for every backend.
+pub mod cid;
+
 // --- Exec protocol ---
 
 #[derive(Serialize, Deserialize)]

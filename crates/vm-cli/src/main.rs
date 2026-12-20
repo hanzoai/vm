@@ -31,9 +31,9 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Capabilities => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            #[cfg(target_os = "linux")]
             let exclusive_guest_cid = vm::VirtualMachine::EXCLUSIVE_GUEST_CID;
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            #[cfg(not(target_os = "linux"))]
             let exclusive_guest_cid = false;
             // Every connection to a guest, on every backend and both vsock
             // ports, opens with the per-run token and a guest that does not

@@ -36,7 +36,7 @@ HIP1146_FEATURE_SPEC: List[Tuple[str, str]] = [
     ("cni_netns", "CNI network namespace & TAP wiring"),
     ("guest_seccomp", "Guest seccomp enforcement (Seccomp != 0)"),
     ("measured_boot", "SHA-384 extend-only measured boot (vm-measure)"),
-    ("exclusive_guest_cid", "Exclusive kernel-claimed guest CID (arm64)"),
+    ("exclusive_guest_cid", "Exclusive guest CID (Linux)"),
     ("aes256_gcm_s3_suspend", "AES-256-GCM sealed S3 suspend/resume (vm-store)"),
     ("memory_snapshot_restore", "Local live memory snapshot restore (~39 ms x86_64)"),
 ]
@@ -333,7 +333,7 @@ def build_report(
             "cni_netns": True,
             "guest_seccomp": True,
             "measured_boot": True,
-            "exclusive_guest_cid": arch in ("aarch64", "arm64"),
+            "exclusive_guest_cid": platform.system() == "Linux",
             "aes256_gcm_s3_suspend": True,
             "memory_snapshot_restore": arch in ("x86_64", "amd64"),
         }

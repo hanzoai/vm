@@ -473,13 +473,14 @@ impl Sandbox {
         self.vm.state()
     }
 
-    /// Return the kernel-claimed exclusive guest vsock CID when supported (Linux ARM64).
+    /// The guest's exclusive vsock CID while it runs, on Linux: no other guest
+    /// of this host holds it.
     pub fn guest_cid(&self) -> Option<u32> {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(target_os = "linux")]
         {
             self.vm.guest_cid()
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }

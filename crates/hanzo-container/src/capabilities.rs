@@ -108,13 +108,13 @@ pub struct RuntimeCapabilities {
     pub hip_1146: Hip1146Features,
 }
 
-/// Query whether this build enforces kernel-claimed exclusive guest CIDs.
+/// Query whether this build gives every guest a CID no other guest holds.
 pub const fn host_exclusive_guest_cid() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_os = "linux")]
     {
         vm::VirtualMachine::EXCLUSIVE_GUEST_CID
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
@@ -200,6 +200,8 @@ mod tests {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             assert_eq!(caps.vmm_backend, VmmBackend::VmCh);
+            assert!(caps.exclusive_guest_cid);
+            assert!(caps.hip_1146.exclusive_guest_cid);
             assert!(caps.hip_1146.memory_snapshot_restore);
         }
     }

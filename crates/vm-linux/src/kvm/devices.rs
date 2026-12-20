@@ -1101,9 +1101,6 @@ pub struct VhostVsockBackend {
 
 impl VhostVsockBackend {
     pub fn new() -> std::io::Result<Self> {
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1114,8 +1111,7 @@ impl VhostVsockBackend {
 
         // Seed only spreads contenders. The kernel owns the allocation, and
         // the file holding it remains open across virtio driver resets.
-        let seed = RandomState::new().hash_one(std::process::id()) as u32;
-        let claim = GuestVsock::claim(file, seed, |file, cid| {
+        let claim = GuestVsock::claim(file, vm_proto::cid::seed(), |file, cid| {
             let cid = u64::from(cid);
             if unsafe { libc::ioctl(file.as_raw_fd(), VHOST_VSOCK_SET_GUEST_CID, &cid) } < 0 {
                 return Err(std::io::Error::last_os_error());

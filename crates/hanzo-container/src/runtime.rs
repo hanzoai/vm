@@ -2,7 +2,7 @@
 //!
 //! Manages the CRI Pod Sandbox state machine backed by `hanzoai/vm`:
 //! - A **sandbox** container boots the microVM (with `vm-measure` SHA-384 digest
-//!   verification, exclusive guest CID on Linux arm64, optional warm restore from
+//!   verification, exclusive guest CID on Linux, optional warm restore from
 //!   local memory snapshot or `vm-store` AES-256-GCM sealed checkpoint).
 //! - **Workload** containers attach/exec inside their parent sandbox's running
 //!   microVM over `vm-proto` vsock with isolated process tracking, stdio pipes,

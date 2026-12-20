@@ -4,14 +4,6 @@ use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const CLAIM_ATTEMPTS: u32 = 64;
-
-/// Candidates lie above every address an earlier hanzo-vm registered (the
-/// fixed CID 3 and a pid-derived range ending at 0x8000_0402), so a claim never
-/// races an older instance that registers late. 0xFFFF_FFFF is the wildcard.
-const POOL_START: u32 = 0x8000_1000;
-const POOL_END: u32 = 0xFFFF_0000;
-
 #[derive(Debug)]
 pub(crate) struct GuestVsock {
     pub(super) file: File,
@@ -20,33 +12,19 @@ pub(crate) struct GuestVsock {
 }
 
 impl GuestVsock {
-    /// Try candidates on one open vhost file. Only the kernel's successful
-    /// SET_GUEST_CID grants an address: EADDRINUSE means another VM holds it,
-    /// so the next candidate is tried, up to a fixed bound. Any other error
-    /// is final.
+    /// Offer vm-proto's pool to the kernel on one open vhost file. Only the
+    /// kernel's successful SET_GUEST_CID grants an address.
     pub(super) fn claim(
         file: File,
         seed: u32,
         mut register: impl FnMut(&File, u32) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let first = POOL_START + seed % (POOL_END - POOL_START - CLAIM_ATTEMPTS);
-        for cid in first..first + CLAIM_ATTEMPTS {
-            match register(&file, cid) {
-                Ok(()) => {
-                    return Ok(Self {
-                        file,
-                        cid,
-                        ready: AtomicBool::new(false),
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "no free guest CID after bounded retries",
-        ))
+        let (cid, ()) = vm_proto::cid::claim(seed, |cid| register(&file, cid))?;
+        Ok(Self {
+            file,
+            cid,
+            ready: AtomicBool::new(false),
+        })
     }
 
     pub(super) fn cid(&self) -> u32 {
@@ -79,7 +57,6 @@ mod tests {
     fn simultaneous_guests_with_the_same_seed_never_share_a_cid() {
         let mut taken = HashSet::new();
         let mut register = |_: &File, cid: u32| {
-            assert!((POOL_START..POOL_END).contains(&cid));
             if !taken.insert(cid) {
                 return Err(io::ErrorKind::AddrInUse.into());
             }
@@ -90,37 +67,14 @@ mod tests {
         a.set_ready(true);
         b.set_ready(true);
         assert_ne!(a.active_cid(), b.active_cid());
-        assert_eq!(b.cid(), a.cid() + 1);
     }
 
     #[test]
     fn an_unclaimed_address_never_reaches_the_client() {
-        for (kind, attempts) in [
-            (io::ErrorKind::AddrInUse, CLAIM_ATTEMPTS),
-            (io::ErrorKind::PermissionDenied, 1),
-            (io::ErrorKind::InvalidInput, 1),
-        ] {
-            let mut calls = 0;
-            let result = GuestVsock::claim(dummy(), 0, |_, _| {
-                calls += 1;
-                Err(kind.into())
-            });
-            assert_eq!(result.unwrap_err().kind(), kind);
-            assert_eq!(calls, attempts);
-        }
-    }
-
-    #[test]
-    fn candidates_stay_inside_the_pool_for_every_seed() {
-        for seed in [0, 1, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
-            let mut seen = Vec::new();
-            let _ = GuestVsock::claim(dummy(), seed, |_, cid| {
-                seen.push(cid);
-                Err(io::ErrorKind::AddrInUse.into())
-            });
-            assert_eq!(seen.len() as u32, CLAIM_ATTEMPTS);
-            assert!(seen.iter().all(|c| (POOL_START..POOL_END).contains(c)));
-        }
+        let result = GuestVsock::claim(dummy(), 0, |_, _| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

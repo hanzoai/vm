@@ -185,8 +185,11 @@ record which guest the disk holds: it is refused too, until you write
 that the image it was made from is this generation. A memory snapshot restored
 with `--restore` is refused when its `config.json` carries no run token.
 
-`hanzo-vm capabilities` prints `exclusive_guest_cid` (arm64 only),
-`guest_auth` (every backend: the token, the acknowledgement, and the stamp
+`hanzo-vm capabilities` prints `exclusive_guest_cid` (Linux: each guest has a
+vsock address no other guest has; the kernel grants it on arm64, a lock held
+until the guest stops grants it on x86_64 among one user's guests, and a memory snapshot keeps the
+address it was taken with, so its restore is refused while another guest holds
+it), `guest_auth` (every backend: the token, the acknowledgement, and the stamp
 above) and `guest_image`, the guest generation it boots. To check two
 concurrent guests on a dedicated arm64 KVM worker with staged guest assets:
 
