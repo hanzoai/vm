@@ -10,6 +10,7 @@ mod substitute;
 mod tls;
 
 pub use config::{allocate_zt_vip, ProxyConfig, ZeroTrustConfig, ZtServiceMapping};
+pub use tls::{CertificateAuthority, GuestTlsPolicy};
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -20,7 +21,6 @@ use std::sync::{Arc, RwLock};
 use lru::LruCache;
 use proxy::ProxyEngine;
 use stack::NetworkStack;
-use tls::CertificateAuthority;
 use tokio::sync::mpsc;
 use tracing::info;
 
