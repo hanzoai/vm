@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.2.2
+
+- Every cloud-hypervisor VM has its own guest CID. They all had CID 3. The
+  address comes from the allocator `vm-linux` uses (`vm_proto::cid`); an
+  exclusive lock on a per-address file in a directory private to the user is the
+  claim, held until the VMM has been reaped. A snapshot keeps the address its
+  guest was given at boot, so its restore holds that address and is refused
+  while another guest holds it. Snapshots from before allocation held no
+  address and hold none now. `exclusive_guest_cid` is true on every Linux
+  backend; on cloud-hypervisor it covers one user's guests.
+- Pause, resume, snapshot, state and restore are in the Rust SDK
+  (`AsyncSandbox`) and the TypeScript SDK (`Sandbox`, `StartOptions.restore`).
+  They are the stdio methods `hanzo-vm run --stdio` already served. `vm-linux`
+  pauses but does not snapshot; the macOS backend does neither.
+- CI runs the workspace on the Linux pools and every script test; the macOS
+  checks are the `macos.yml` dispatch workflow.
+
 ## 2.0.3
 
 `vm-measure` compiles off unix. Its file identity was unix-only, so the `hanzo`
