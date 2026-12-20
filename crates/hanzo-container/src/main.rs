@@ -18,7 +18,8 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use hanzo_container::{
-    bind_unix_socket, current_capabilities, derive_socket_path, format_zap_unix_address,
+    bind_tcp_socket, bind_unix_socket, current_capabilities, derive_socket_path,
+    format_zap_tcp_address, format_zap_unix_address, serve_zap_tcp_listener,
     serve_zap_unix_listener, CheckpointParams, CreateParams, ExitOutcome, OciSpec, RestoreParams,
     RuntimeConfig, RuntimeManager, SecurityPolicy, StdioSpec, TaskRpcRequest, TaskService,
     VmAssets, VmPlan, ZapUnixClient, ZAP_UNIX_TRANSPORT, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
@@ -87,11 +88,14 @@ enum Commands {
     },
     /// containerd Runtime v2 cleanup: stop/delete orphaned container state and print exit JSON.
     Delete,
-    /// Run the native ZAP (`zap-v1` / `zap+unix://`) Task RPC server directly in the foreground.
+    /// Run the native ZAP (`zap-v1` / `zap+unix://` / `zap+tcp://`) Task RPC server directly in the foreground.
     Serve {
-        /// Optional explicit socket path override.
+        /// Optional explicit Unix socket path override (default `/run/hanzo/vm.sock` when no `--id` or `--listen` is set).
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Optional TCP listen address for `zap+tcp://` (e.g. `0.0.0.0:9654`).
+        #[arg(long)]
+        listen: Option<String>,
     },
     /// Emit machine-readable HIP-1146 capability and backend matrix JSON.
     Capabilities,
@@ -152,8 +156,11 @@ fn main() -> Result<()> {
         Some(Commands::Delete) => {
             cmd_delete(&cli)?;
         }
-        Some(Commands::Serve { ref socket }) => {
-            cmd_serve(&cli, socket.clone())?;
+        Some(Commands::Serve {
+            ref socket,
+            ref listen,
+        }) => {
+            cmd_serve(&cli, socket.clone(), listen.clone())?;
         }
         Some(Commands::Benchmark { iterations }) => {
             let report = run_benchmark(iterations.max(1))?;
@@ -163,7 +170,7 @@ fn main() -> Result<()> {
             // Default containerd runtime v2 invocation without subcommand enters serve mode
             // when `--id` is set, otherwise prints usage guidance.
             if !cli.id.is_empty() {
-                cmd_serve(&cli, None)?;
+                cmd_serve(&cli, None, None)?;
             } else {
                 bail!(
                     "no subcommand specified (use --help, capabilities, benchmark, validate, start, delete, or serve)"
@@ -282,16 +289,21 @@ fn cmd_delete(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-fn cmd_serve(cli: &Cli, socket_override: Option<PathBuf>) -> Result<()> {
-    let sock_path = match socket_override {
-        Some(p) => p,
+fn cmd_serve(
+    cli: &Cli,
+    socket_override: Option<PathBuf>,
+    listen_addr: Option<String>,
+) -> Result<()> {
+    let sock_path: Option<PathBuf> = match socket_override {
+        Some(p) => Some(p),
+        None if listen_addr.is_some() && cli.id.is_empty() => None,
         None => {
             let id = if cli.id.is_empty() {
                 "default"
             } else {
                 cli.id.as_str()
             };
-            derive_socket_path(&cli.state_dir, &cli.namespace, id)
+            Some(derive_socket_path(&cli.state_dir, &cli.namespace, id))
         }
     };
 
@@ -316,14 +328,45 @@ fn cmd_serve(cli: &Cli, socket_override: Option<PathBuf>) -> Result<()> {
         Arc::new(RuntimeManager::native(cfg))
     };
     let service = Arc::new(TaskService::new(rt));
-    let listener = bind_unix_socket(&sock_path)?;
-    tracing::info!(
-        "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
-        format_zap_unix_address(&sock_path)
-    );
-    let res = serve_zap_unix_listener(listener, service);
-    let _ = std::fs::remove_file(&sock_path);
-    res
+
+    match (sock_path, listen_addr) {
+        (Some(sock), Some(addr)) => {
+            let unix_listener = bind_unix_socket(&sock)?;
+            let tcp_listener = bind_tcp_socket(&addr)?;
+            tracing::info!(
+                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {} and {}",
+                format_zap_unix_address(&sock),
+                format_zap_tcp_address(&addr)
+            );
+            let tcp_svc = Arc::clone(&service);
+            let tcp_handle = std::thread::Builder::new()
+                .name("hc-zap-tcp".into())
+                .spawn(move || serve_zap_tcp_listener(tcp_listener, tcp_svc))?;
+            let unix_res = serve_zap_unix_listener(unix_listener, service);
+            let _ = std::fs::remove_file(&sock);
+            let _ = tcp_handle.join();
+            unix_res
+        }
+        (Some(sock), None) => {
+            let listener = bind_unix_socket(&sock)?;
+            tracing::info!(
+                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
+                format_zap_unix_address(&sock)
+            );
+            let res = serve_zap_unix_listener(listener, service);
+            let _ = std::fs::remove_file(&sock);
+            res
+        }
+        (None, Some(addr)) => {
+            let listener = bind_tcp_socket(&addr)?;
+            tracing::info!(
+                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
+                format_zap_tcp_address(&addr)
+            );
+            serve_zap_tcp_listener(listener, service)
+        }
+        (None, None) => bail!("serve requires --socket or --listen"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -592,6 +635,23 @@ mod cli_tests {
 
         let ver_cli = Cli::try_parse_from(["hanzo-container", "--version"]).unwrap();
         assert!(ver_cli.version);
+
+        let serve_cli = Cli::try_parse_from([
+            "hanzo-container",
+            "serve",
+            "--socket",
+            "/run/hanzo/vm.sock",
+            "--listen",
+            "0.0.0.0:9654",
+        ])
+        .unwrap();
+        assert!(matches!(
+            serve_cli.command,
+            Some(Commands::Serve {
+                socket: Some(_),
+                listen: Some(_)
+            })
+        ));
     }
 
     #[test]
