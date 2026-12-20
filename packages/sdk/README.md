@@ -75,6 +75,7 @@ const sb = await Sandbox.start({
 | Option | Type | Description |
 |--------|------|-------------|
 | `from` | `string` | Checkpoint name to start from |
+| `restore` | `string` | Snapshot directory to bring back instead of booting; no other option applies |
 | `cpus` | `number` | Number of vCPUs |
 | `memory` | `number` | Memory in MB |
 | `diskSize` | `number` | Disk size in MB |
@@ -190,6 +191,22 @@ Check if a path exists. Returns `true` if it does, `false` otherwise.
 ### `sandbox.checkpoint(name): Promise<void>`
 
 Save the VM's disk state and stop the VM. To continue working, call `Sandbox.start({ from: name })`.
+
+### `sandbox.pause(): Promise<void>` / `sandbox.resume(): Promise<void>`
+
+Stop the guest's CPUs without stopping the machine, and continue it. Linux
+guests (cloud-hypervisor on x86_64, KVM on arm64) pause; other backends reject.
+
+### `sandbox.snapshot(dir): Promise<void>`
+
+Write the guest's memory and devices to `dir`, pausing it first. The guest stays
+paused: `resume()` continues it, `stop()` ends it, and
+`Sandbox.start({ restore: dir })` brings the snapshot back as a new guest.
+Rejects except on x86_64 Linux.
+
+### `sandbox.state(): Promise<VmStatus>`
+
+`{ state: "running" | "paused" | "stopped" | "error" | "unknown", canPause, canResume }`.
 
 ### `sandbox.stop(): Promise<void>`
 

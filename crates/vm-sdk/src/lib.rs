@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
 // Re-exports
-pub use vm::{default_data_dir, MountConfig};
+pub use vm::{default_data_dir, MountConfig, VmState};
 pub use vm_proto::{DirEntry, ReadDirResponse, StatResponse, WatchEvent};
 pub use vm_proxy::config::{
     allocate_zt_vip, ExposeHostMapping, NetworkConfig, ProxyConfig, SecretConfig, ZeroTrustConfig,
@@ -302,6 +302,19 @@ enum SandboxCmd {
         name: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    Pause {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Resume {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Snapshot {
+        dir: std::path::PathBuf,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    State {
+        reply: oneshot::Sender<VmState>,
+    },
     Stop {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -324,12 +337,24 @@ pub struct AsyncSandbox {
 impl AsyncSandbox {
     /// Boot a new sandbox VM with the given configuration.
     pub async fn boot(config: SandboxConfig) -> Result<Self> {
+        Self::run(move || boot_vm(config)).await
+    }
+
+    /// Bring back a guest from a snapshot directory `snapshot` wrote. The guest
+    /// continues where it was taken; its disk, mounts and network are the ones
+    /// the snapshot recorded.
+    pub async fn restore(snapshot_dir: &std::path::Path) -> Result<Self> {
+        let dir = snapshot_dir.to_path_buf();
+        Self::run(move || restore_vm(&dir)).await
+    }
+
+    async fn run(start: impl FnOnce() -> Result<BootedVm> + Send + 'static) -> Result<Self> {
         let (ready_tx, ready_rx) = oneshot::channel::<Result<String>>();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
 
         std::thread::Builder::new()
             .name("hanzo-vm".into())
-            .spawn(move || match boot_vm(config) {
+            .spawn(move || match start() {
                 Ok(booted) => {
                     if ready_tx.send(Ok(booted.instance_dir.clone())).is_err() {
                         return;
@@ -637,6 +662,49 @@ impl AsyncSandbox {
             })
             .map_err(|_| anyhow::anyhow!("VM thread exited"))?;
         reply_rx.await?
+    }
+
+    /// Stop the guest's CPUs without stopping the machine. `resume` continues
+    /// it. Fails where the backend cannot pause.
+    pub async fn pause(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SandboxCmd::Pause { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("VM thread exited"))?;
+        reply_rx.await?
+    }
+
+    /// Continue a paused guest.
+    pub async fn resume(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SandboxCmd::Resume { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("VM thread exited"))?;
+        reply_rx.await?
+    }
+
+    /// Write the guest's memory and devices under `dir`, pausing it first. It
+    /// stays paused: `resume` continues it, `stop` ends it, and
+    /// [`AsyncSandbox::restore`] brings the snapshot back as a new guest.
+    /// Fails where the backend cannot snapshot.
+    pub async fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SandboxCmd::Snapshot {
+                dir: dir.to_path_buf(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("VM thread exited"))?;
+        reply_rx.await?
+    }
+
+    /// Whether the guest is running, paused or stopped.
+    pub async fn state(&self) -> Result<VmState> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SandboxCmd::State { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("VM thread exited"))?;
+        Ok(reply_rx.await?)
     }
 
     /// Watch a path inside the VM for filesystem changes (inotify-backed).
@@ -961,6 +1029,33 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
     })
 }
 
+/// A restored guest has no disk of this SDK's making, so its instance directory
+/// is empty; it only gives the SDK somewhere of its own to remove at the end.
+fn restore_vm(dir: &std::path::Path) -> Result<BootedVm> {
+    let data_dir = vm::default_data_dir();
+    let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let instance_dir = format!("{}/instances/sdk-{}-{}", data_dir, std::process::id(), seq);
+    std::fs::create_dir_all(&instance_dir)?;
+    let sandbox = match vm::Sandbox::from_snapshot(dir) {
+        Ok(sandbox) => sandbox,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&instance_dir);
+            return Err(e);
+        }
+    };
+    info!("restored VM from {}", dir.display());
+    Ok(BootedVm {
+        sandbox,
+        instance_dir,
+        data_dir,
+        proxy_handle: None,
+        fwd_handle: None,
+        #[cfg(feature = "cas")]
+        nbd_handle: None,
+        default_env: HashMap::new(),
+    })
+}
+
 fn run_vm_loop(
     sandbox: vm::Sandbox,
     instance_dir: &str,
@@ -1133,6 +1228,18 @@ fn run_vm_loop(
                     Ok(())
                 })();
                 let _ = reply.send(result);
+            }
+            SandboxCmd::Pause { reply } => {
+                let _ = reply.send(sandbox.pause());
+            }
+            SandboxCmd::Resume { reply } => {
+                let _ = reply.send(sandbox.resume());
+            }
+            SandboxCmd::Snapshot { dir, reply } => {
+                let _ = reply.send(sandbox.snapshot(&dir));
+            }
+            SandboxCmd::State { reply } => {
+                let _ = reply.send(sandbox.state());
             }
             SandboxCmd::Stop { reply } => {
                 let _ = reply.send(sandbox.stop());

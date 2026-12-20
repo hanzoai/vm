@@ -11,6 +11,7 @@ import type {
 	SpawnOptions,
 	StartOptions,
 	StatResult,
+	VmStatus,
 	WatchOptions,
 } from "./types";
 
@@ -28,6 +29,10 @@ const Method = {
 	RENAME: "rename",
 	COPY: "copy",
 	CHMOD: "chmod",
+	PAUSE: "pause",
+	RESUME: "resume",
+	SNAPSHOT: "snapshot",
+	STATE: "state",
 } as const;
 
 export class Sandbox {
@@ -183,6 +188,40 @@ export class Sandbox {
 		await this.proc.stop();
 	}
 
+	/** Stop the guest's CPUs without stopping the machine. Rejects where the backend cannot pause. */
+	async pause(): Promise<void> {
+		await this.proc.send(Method.PAUSE, {});
+	}
+
+	/** Continue a paused guest. */
+	async resume(): Promise<void> {
+		await this.proc.send(Method.RESUME, {});
+	}
+
+	/**
+	 * Write the guest's memory and devices to `dir`, pausing it first. The guest
+	 * stays paused: `resume()` continues it, `stop()` ends it, and
+	 * `Sandbox.start({ restore: dir })` brings the snapshot back as a new guest.
+	 * Rejects where the backend cannot snapshot.
+	 */
+	async snapshot(dir: string): Promise<void> {
+		await this.proc.send(Method.SNAPSHOT, { dir });
+	}
+
+	async state(): Promise<VmStatus> {
+		const resp = await this.proc.send(Method.STATE, {});
+		const r = resp.result as {
+			state: VmStatus["state"];
+			can_pause: boolean;
+			can_resume: boolean;
+		};
+		return {
+			state: r.state,
+			canPause: r.can_pause,
+			canResume: r.can_resume,
+		};
+	}
+
 	async stop(): Promise<void> {
 		if (this.stopped) return;
 		this.stopped = true;
@@ -193,6 +232,12 @@ export class Sandbox {
 /** @internal exported for testing */
 export function buildArgs(bin: string, opts: StartOptions): string[] {
 	const args = [...bin.split(/\s+/), "run", "--stdio"];
+
+	// A snapshot carries its own machine, so no boot option applies to it.
+	if (opts.restore) {
+		args.push("--restore", opts.restore);
+		return args;
+	}
 
 	if (opts.from) args.push("--from", opts.from);
 	if (opts.cpus) args.push("--cpus", String(opts.cpus));

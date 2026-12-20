@@ -11,6 +11,8 @@ export interface NetworkConfig {
 }
 
 export interface StartOptions {
+	/** Bring back a guest from a snapshot directory `sandbox.snapshot()` wrote. Every other option is ignored. */
+	restore?: string;
 	from?: string;
 	cpus?: number;
 	memory?: number;
@@ -26,6 +28,12 @@ export interface StartOptions {
 	secrets?: Record<string, SecretConfig>;
 	network?: NetworkConfig;
 	bin?: string;
+}
+
+export interface VmStatus {
+	state: "running" | "paused" | "stopped" | "error" | "unknown";
+	canPause: boolean;
+	canResume: boolean;
 }
 
 export interface ExecResult {

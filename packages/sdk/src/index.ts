@@ -13,5 +13,6 @@ export type {
 	SpawnOptions,
 	StartOptions,
 	StatResult,
+	VmStatus,
 	WatchOptions,
 } from "./types";

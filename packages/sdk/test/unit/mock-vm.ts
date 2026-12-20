@@ -13,6 +13,8 @@ function writeLine(obj: unknown) {
 // Send ready notification
 writeLine({ jsonrpc: "2.0", method: "ready" });
 
+let state: "running" | "paused" = "running";
+
 const reader = Bun.stdin.stream().getReader();
 let remainder = "";
 
@@ -308,6 +310,37 @@ async function handleMessage(msg: {
 
 		case "chmod": {
 			writeLine({ jsonrpc: "2.0", id: msg.id, result: {} });
+			break;
+		}
+
+		case "pause": {
+			state = "paused";
+			writeLine({ jsonrpc: "2.0", id: msg.id, result: {} });
+			break;
+		}
+
+		case "resume": {
+			state = "running";
+			writeLine({ jsonrpc: "2.0", id: msg.id, result: {} });
+			break;
+		}
+
+		case "snapshot": {
+			state = "paused";
+			writeLine({ jsonrpc: "2.0", id: msg.id, result: {} });
+			break;
+		}
+
+		case "state": {
+			writeLine({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: {
+					state,
+					can_pause: state === "running",
+					can_resume: state === "paused",
+				},
+			});
 			break;
 		}
 

@@ -17,6 +17,15 @@ describe("buildArgs", () => {
 		expect(args).toEqual(["bun", "mock-vm.ts", "run", "--stdio"]);
 	});
 
+	test("restore takes the snapshot and nothing else", () => {
+		const args = buildArgs("hanzo-vm", {
+			restore: "/snap/a",
+			cpus: 4,
+			from: "my-checkpoint",
+		});
+		expect(args).toEqual(["hanzo-vm", "run", "--stdio", "--restore", "/snap/a"]);
+	});
+
 	test("from checkpoint", () => {
 		const args = buildArgs("hanzo-vm", { from: "my-checkpoint" });
 		expect(args).toEqual([
