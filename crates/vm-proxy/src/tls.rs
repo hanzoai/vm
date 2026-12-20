@@ -13,28 +13,34 @@ use tokio_rustls::TlsAcceptor;
 
 /// TLS key-exchange policy for the local guest <-> host secret-injection proxy.
 ///
-/// The proxy always enforces TLS 1.3 only (no TLS 1.2) and prioritizes
-/// post-quantum key exchange (`X25519MLKEM768`) first via `aws-lc-rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The proxy always enforces TLS 1.3 only (no TLS 1.2) and defaults to strict
+/// post-quantum key exchange (`X25519MLKEM768` only, zero classical fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuestTlsPolicy {
-    /// TLS 1.3 only, prioritizing PQ `X25519MLKEM768` first with `X25519`
-    /// fallback for stock Linux guest runtimes (OpenSSL/Python/Node) whose
-    /// default trust/TLS stacks do not yet enable MLKEM768. Zero TLS 1.2 and
-    /// zero NIST P-curves.
-    PqPreferred,
-    /// Strict TLS 1.3 + PQ key exchange (`X25519MLKEM768`) only. Rejects
-    /// classical-only clients fail-closed.
+    /// Strict TLS 1.3 + PQ key exchange (`X25519MLKEM768`) only (unconditional
+    /// default). Rejects classical-only clients (including `X25519` and NIST
+    /// P-curves) fail-closed.
+    #[default]
     PqStrict,
+    /// Explicit legacy opt-out: TLS 1.3 only, prioritizing PQ `X25519MLKEM768`
+    /// first with classical `X25519` fallback (zero TLS 1.2 and zero NIST
+    /// P-curves).
+    ///
+    /// # Security Warning
+    /// Classical `X25519` key exchange is vulnerable to harvest-now-decrypt-later
+    /// quantum attacks and is disabled by default. Opt in explicitly ONLY for
+    /// legacy guest runtimes whose TLS stacks do not yet support `X25519MLKEM768`.
+    LegacyClassicalFallback,
 }
 
 fn crypto_provider_for(policy: GuestTlsPolicy) -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = match policy {
-        GuestTlsPolicy::PqPreferred => vec![
+        GuestTlsPolicy::PqStrict => vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        GuestTlsPolicy::LegacyClassicalFallback => vec![
             aws_lc_rs::kx_group::X25519MLKEM768,
             aws_lc_rs::kx_group::X25519,
         ],
-        GuestTlsPolicy::PqStrict => vec![aws_lc_rs::kx_group::X25519MLKEM768],
     };
     Arc::new(provider)
 }
@@ -49,15 +55,22 @@ pub struct CertificateAuthority {
 }
 
 impl CertificateAuthority {
-    /// Generate a new self-signed root CA with TLS 1.3-only PQ-preferred policy.
+    /// Generate a new self-signed root CA enforcing strict TLS 1.3 + PQ-only
+    /// key exchange (`X25519MLKEM768`, zero classical fallback) by default.
     pub fn new() -> anyhow::Result<Self> {
-        Self::with_policy(GuestTlsPolicy::PqPreferred)
+        Self::with_policy(GuestTlsPolicy::PqStrict)
     }
 
-    /// Generate a new self-signed root CA enforcing strict TLS 1.3 + PQ-only
-    /// key exchange (`X25519MLKEM768`, zero classical fallback).
-    pub fn new_strict_pq() -> anyhow::Result<Self> {
-        Self::with_policy(GuestTlsPolicy::PqStrict)
+    /// Explicit opt-out: generate a self-signed root CA that allows classical
+    /// `X25519` fallback alongside `X25519MLKEM768` (still TLS 1.3-only, zero
+    /// NIST P-curves).
+    ///
+    /// # Security Warning
+    /// Classical `X25519` fallback weakens post-quantum confidentiality and is
+    /// disabled by default. Use this constructor ONLY when hosting legacy
+    /// guests whose TLS stack does not yet support `X25519MLKEM768`.
+    pub fn new_with_legacy_classical_fallback() -> anyhow::Result<Self> {
+        Self::with_policy(GuestTlsPolicy::LegacyClassicalFallback)
     }
 
     /// Generate a new self-signed root CA with an explicit [`GuestTlsPolicy`].
@@ -219,9 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn test_pq_preferred_negotiates_x25519mlkem768_and_tls13() {
+    fn test_default_is_strict_pq_and_rejects_classical_x25519_fail_closed() {
         init_crypto();
+        assert_eq!(GuestTlsPolicy::default(), GuestTlsPolicy::PqStrict);
+
         let mut ca = CertificateAuthority::new().unwrap();
+        assert_eq!(ca.policy(), GuestTlsPolicy::PqStrict);
         let srv = ca.server_config_for_domain("api.example.com").unwrap();
         let ca_der = CertificateDer::from(ca.ca_cert.der().to_vec());
 
@@ -233,24 +249,38 @@ mod tests {
         let group = run_handshake(srv.clone(), pq_client, "api.example.com").unwrap();
         assert_eq!(group, NamedGroup::X25519MLKEM768);
 
-        // NIST P-256-only client is rejected (zero NIST P-curves).
+        // Classical X25519-only TLS 1.3 client is rejected fail-closed by default.
+        let classical_client = client_cfg_with_kx(ca_der.clone(), vec![aws_lc_rs::kx_group::X25519]);
+        assert!(run_handshake(srv.clone(), classical_client, "api.example.com").is_err());
+
+        // NIST P-256-only client is rejected fail-closed by default.
         let p256_client = client_cfg_with_kx(ca_der, vec![aws_lc_rs::kx_group::SECP256R1]);
         assert!(run_handshake(srv, p256_client, "api.example.com").is_err());
     }
 
     #[test]
-    fn test_strict_pq_rejects_classical_x25519_client() {
+    fn test_explicit_legacy_classical_fallback_opt_out() {
         init_crypto();
-        let mut ca = CertificateAuthority::new_strict_pq().unwrap();
+        let mut ca = CertificateAuthority::new_with_legacy_classical_fallback().unwrap();
+        assert_eq!(ca.policy(), GuestTlsPolicy::LegacyClassicalFallback);
         let srv = ca.server_config_for_domain("api.example.com").unwrap();
         let ca_der = CertificateDer::from(ca.ca_cert.der().to_vec());
 
-        let pq_client = client_cfg_with_kx(ca_der.clone(), vec![aws_lc_rs::kx_group::X25519MLKEM768]);
+        // Still prefers X25519MLKEM768 when client supports PQ.
+        let pq_client = client_cfg_with_kx(
+            ca_der.clone(),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519],
+        );
         let group = run_handshake(srv.clone(), pq_client, "api.example.com").unwrap();
         assert_eq!(group, NamedGroup::X25519MLKEM768);
 
-        // Classical X25519-only client rejected fail-closed under PqStrict.
-        let classical_client = client_cfg_with_kx(ca_der, vec![aws_lc_rs::kx_group::X25519]);
-        assert!(run_handshake(srv, classical_client, "api.example.com").is_err());
+        // Classical X25519-only client succeeds only under explicit legacy opt-out.
+        let classical_client = client_cfg_with_kx(ca_der.clone(), vec![aws_lc_rs::kx_group::X25519]);
+        let group = run_handshake(srv.clone(), classical_client, "api.example.com").unwrap();
+        assert_eq!(group, NamedGroup::X25519);
+
+        // NIST P-256-only client remains rejected even with legacy X25519 opt-out.
+        let p256_client = client_cfg_with_kx(ca_der, vec![aws_lc_rs::kx_group::SECP256R1]);
+        assert!(run_handshake(srv, p256_client, "api.example.com").is_err());
     }
 }
