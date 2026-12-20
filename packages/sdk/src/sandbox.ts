@@ -201,8 +201,10 @@ export class Sandbox {
 	/**
 	 * Write the guest's memory and devices to `dir`, pausing it first. The guest
 	 * stays paused: `resume()` continues it, `stop()` ends it, and
-	 * `Sandbox.start({ restore: dir })` brings the snapshot back as a new guest.
-	 * Rejects where the backend cannot snapshot.
+	 * `Sandbox.start({ restore: dir })` brings the snapshot back as a new guest
+	 * while the snapshot's own guest is not running. The snapshot names the
+	 * guest's disk where it lives and does not copy it, so a restore needs that
+	 * disk as the snapshot left it. Rejects where the backend cannot snapshot.
 	 */
 	async snapshot(dir: string): Promise<void> {
 		await this.proc.send(Method.SNAPSHOT, { dir });

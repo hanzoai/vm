@@ -474,7 +474,9 @@ impl Sandbox {
     }
 
     /// The guest's exclusive vsock CID while it runs, on Linux: no other guest
-    /// of this host holds it.
+    /// of its backend's arbiter holds it. That is every guest of the host for
+    /// the KVM backend with a vhost-vsock device and the user's own guests for
+    /// cloud-hypervisor.
     pub fn guest_cid(&self) -> Option<u32> {
         #[cfg(target_os = "linux")]
         {

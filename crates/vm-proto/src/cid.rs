@@ -1,14 +1,16 @@
 //! The address a guest has on its vsock. One allocator hands it out for every
-//! backend, so no two guests of a host are ever given the same one.
+//! backend, so no two guests that share its arbiter are given the same one.
 //!
 //! The pool lies above every address an earlier hanzo-vm registered (the fixed
 //! CID 3 and a pid-derived range ending at 0x8000_0402), so a claim never
 //! races an older instance that registers late. 0xFFFF_FFFF is the wildcard.
 //!
 //! Only the backend's own arbiter grants an address: the kernel's
-//! `VHOST_VSOCK_SET_GUEST_CID` on arm64, a file lock on x86_64. A candidate it
-//! reports taken (`AddrInUse`) is skipped, up to a fixed bound; any other error
-//! is final.
+//! `VHOST_VSOCK_SET_GUEST_CID` for the KVM backend, which covers every guest of
+//! the host with a vhost-vsock device, and a file lock in the user's temporary
+//! directory for cloud-hypervisor, which covers that user's cloud-hypervisor
+//! guests. A candidate it reports taken (`AddrInUse`) is skipped, up to a fixed
+//! bound; any other error is final.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;

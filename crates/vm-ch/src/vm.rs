@@ -50,7 +50,8 @@ pub struct VirtualMachine {
     ch_pid: Mutex<Option<i32>>,
     virtiofsd: Mutex<Vec<Child>>,
     /// The guest's vsock address, held from before the VMM boots until stop.
-    guest_cid: Mutex<Option<GuestCid>>,
+    /// Held until the VMM process is reaped, by whichever thread reaps it.
+    guest_cid: Arc<Mutex<Option<GuestCid>>>,
     state_tx: Sender<VmState>,
     state_rx: Receiver<VmState>,
     running: Arc<AtomicBool>,
@@ -122,20 +123,29 @@ fn snapshot_config(dir: &Path) -> Result<serde_json::Value> {
         .map_err(|e| VzError::new(format!("parse snapshot config.json: {}", e)))
 }
 
-/// Hold the address a snapshot's guest has, if it has a vsock. The guest kernel
-/// read it at boot, so a restore keeps it, and a restore that cannot hold it
-/// would share it.
-fn hold_snapshot_cid(config: &serde_json::Value) -> Result<Option<GuestCid>> {
+/// The address a snapshot's guest has, if it has a vsock. The guest kernel read
+/// it at boot, so a restore keeps it.
+fn snapshot_cid(config: &serde_json::Value) -> Result<Option<u32>> {
     let Some(cid) = config.get("vsock").and_then(|v| v.get("cid")) else {
         return Ok(None);
     };
-    let cid = cid
-        .as_u64()
+    cid.as_u64()
         .and_then(|cid| u32::try_from(cid).ok())
-        .ok_or_else(|| VzError::new("snapshot config.json has a vsock cid that is no CID"))?;
-    GuestCid::hold(&cid_dir()?, cid)
         .map(Some)
-        .map_err(|e| VzError::new(format!("hold the snapshot's guest CID {cid}: {e}")))
+        .ok_or_else(|| VzError::new("snapshot config.json has a vsock cid that is no CID"))
+}
+
+/// Hold the address a snapshot's guest has. A restore that could not hold it
+/// would share it. A snapshot from before addresses were allocated records the
+/// fixed address every guest then had, below the pool, which no guest was ever
+/// exclusive in: it holds nothing.
+fn hold_snapshot_cid(config: &serde_json::Value) -> Result<Option<GuestCid>> {
+    match snapshot_cid(config)? {
+        Some(cid) if cid >= vm_proto::cid::POOL_START => GuestCid::hold(&cid_dir()?, cid)
+            .map(Some)
+            .map_err(|e| VzError::new(format!("hold the snapshot's guest CID {cid}: {e}"))),
+        _ => Ok(None),
+    }
 }
 
 /// The command that starts the VMM with nothing to do: its configuration is
@@ -299,7 +309,7 @@ impl VirtualMachine {
             vsock_socket,
             ch_pid: Mutex::new(None),
             virtiofsd: Mutex::new(Vec::new()),
-            guest_cid: Mutex::new(None),
+            guest_cid: Arc::new(Mutex::new(None)),
             state_tx,
             state_rx,
             running: Arc::new(AtomicBool::new(false)),
@@ -390,6 +400,8 @@ impl VirtualMachine {
         let pid = child.id() as i32;
         let _ = state_tx.try_send(VmState::Running);
 
+        let guest_cid_slot = Arc::new(Mutex::new(guest_cid));
+        let mon_cid = guest_cid_slot.clone();
         let mon_running = running.clone();
         let mon_paused = paused.clone();
         let mon_tx = state_tx.clone();
@@ -397,6 +409,7 @@ impl VirtualMachine {
             .name("hanzo-vm-monitor".into())
             .spawn(move || {
                 let _ = child.wait();
+                *mon_cid.lock().unwrap() = None;
                 mon_running.store(false, Ordering::Release);
                 mon_paused.store(false, Ordering::Release);
                 let _ = mon_tx.try_send(VmState::Stopped);
@@ -427,7 +440,7 @@ impl VirtualMachine {
             vsock_socket,
             ch_pid: Mutex::new(Some(pid)),
             virtiofsd: Mutex::new(Vec::new()),
-            guest_cid: Mutex::new(guest_cid),
+            guest_cid: guest_cid_slot,
             state_tx,
             state_rx,
             running,
@@ -545,10 +558,12 @@ impl VirtualMachine {
         // shuts down (or on vmm.shutdown / kill from stop()).
         let running = self.running.clone();
         let state_tx = self.state_tx.clone();
+        let guest_cid = self.guest_cid.clone();
         std::thread::Builder::new()
             .name("hanzo-vm-monitor".into())
             .spawn(move || {
                 let _ = child.wait();
+                *guest_cid.lock().unwrap() = None;
                 running.store(false, Ordering::Release);
                 let _ = state_tx.try_send(VmState::Stopped);
             })
@@ -579,6 +594,10 @@ impl VirtualMachine {
                 }
                 if self.running.load(Ordering::Acquire) {
                     unsafe { libc::kill(pid, libc::SIGKILL) };
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while self.running.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
                 }
             }
         }
@@ -590,7 +609,6 @@ impl VirtualMachine {
 
         self.running.store(false, Ordering::Release);
         self.paused.store(false, Ordering::Release);
-        self.release_guest_cid();
         let _ = self.state_tx.try_send(VmState::Stopped);
         Ok(())
     }
@@ -664,15 +682,21 @@ impl VirtualMachine {
     /// the round trip is symmetric.
     pub fn restore(&self, dir: &Path) -> Result<()> {
         let config = snapshot_config(dir)?;
-        // A guest restored into the VM that took the snapshot has the address
-        // that VM holds, which it gives up before it holds the snapshot's.
-        self.release_guest_cid();
-        *self.guest_cid.lock().unwrap() = hold_snapshot_cid(&config)?;
-        let restored = self.restore_from(dir);
-        if restored.is_err() {
-            self.release_guest_cid();
+        // The guest this VM may already hold an address for keeps it until the
+        // restore has happened. The snapshot's address is held before it, and
+        // a snapshot of this very VM has the address this VM holds already.
+        let recorded = snapshot_cid(&config)?;
+        let own = self.guest_cid.lock().unwrap().as_ref().map(GuestCid::cid);
+        let taken = if recorded == own {
+            None
+        } else {
+            hold_snapshot_cid(&config)?
+        };
+        self.restore_from(dir)?;
+        if recorded != own {
+            *self.guest_cid.lock().unwrap() = taken;
         }
-        restored
+        Ok(())
     }
 
     fn restore_from(&self, dir: &Path) -> Result<()> {
@@ -699,10 +723,12 @@ impl VirtualMachine {
             let running = self.running.clone();
             let paused = self.paused.clone();
             let state_tx = self.state_tx.clone();
+            let guest_cid = self.guest_cid.clone();
             std::thread::Builder::new()
                 .name("hanzo-vm-monitor".into())
                 .spawn(move || {
                     let _ = child.wait();
+                    *guest_cid.lock().unwrap() = None;
                     running.store(false, Ordering::Release);
                     paused.store(false, Ordering::Release);
                     let _ = state_tx.try_send(VmState::Stopped);
@@ -984,8 +1010,8 @@ mod tests {
     fn two_concurrent_vms_hold_distinct_guest_cids() {
         let (a, b) = (vm_with(machine("/d/a.ext4")), vm_with(machine("/d/b.ext4")));
         // The same seed sends both to the same first candidate, which one holds.
-        let cid_a = a.claim_guest_cid(42).unwrap().unwrap();
-        let cid_b = b.claim_guest_cid(42).unwrap().unwrap();
+        let cid_a = a.claim_guest_cid(100_000).unwrap().unwrap();
+        let cid_b = b.claim_guest_cid(100_000).unwrap().unwrap();
         assert_ne!(cid_a, cid_b);
         for cid in [cid_a, cid_b] {
             assert!((vm_proto::cid::POOL_START..vm_proto::cid::POOL_END).contains(&cid));
@@ -999,7 +1025,7 @@ mod tests {
     #[test]
     fn a_vm_reports_its_guest_cid_only_while_it_runs() {
         let vm = vm_with(machine("/d/rootfs.ext4"));
-        let cid = vm.claim_guest_cid(7).unwrap().unwrap();
+        let cid = vm.claim_guest_cid(200_000).unwrap().unwrap();
         assert_eq!(vm.guest_cid(), None);
         vm.running.store(true, Ordering::Release);
         assert_eq!(vm.guest_cid(), Some(cid));
@@ -1017,10 +1043,14 @@ mod tests {
         assert_eq!(vm.guest_cid(), None);
     }
 
+    /// An address in the pool that no other test of this process uses.
+    fn pool_cid(offset: u32) -> u32 {
+        vm_proto::cid::POOL_START + 0x1000_0000 + std::process::id() + offset
+    }
+
     #[test]
     fn a_snapshots_guest_cid_is_held_by_its_restore_and_refused_to_a_second() {
-        // Below the pool and per process, so concurrent test runs do not meet.
-        let cid = 0x7000_0000 + std::process::id();
+        let cid = pool_cid(0);
         let config = serde_json::json!({ "vsock": { "cid": cid, "socket": "/x" } });
         let held = hold_snapshot_cid(&config).unwrap().unwrap();
         assert_eq!(held.cid(), cid);
@@ -1030,6 +1060,36 @@ mod tests {
         assert!(hold_snapshot_cid(&serde_json::json!({})).unwrap().is_none());
         let bad = serde_json::json!({ "vsock": { "cid": u64::MAX } });
         assert!(hold_snapshot_cid(&bad).is_err());
+    }
+
+    #[test]
+    fn snapshots_from_before_allocation_hold_no_address_and_do_not_exclude_each_other() {
+        for cid in [3u32, 0x8000_0402] {
+            let config = serde_json::json!({ "vsock": { "cid": cid, "socket": "/x" } });
+            assert!(hold_snapshot_cid(&config).unwrap().is_none());
+            assert!(hold_snapshot_cid(&config).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_failed_restore_leaves_the_vm_its_address_and_takes_none_of_the_snapshots() {
+        let vm = vm_with(machine("/d/rootfs.ext4"));
+        let own = vm.claim_guest_cid(300_000).unwrap().unwrap();
+        // A VMM that is there but has no API socket: the restore cannot reach it.
+        *vm.ch_pid.lock().unwrap() = Some(1);
+        let theirs = pool_cid(1);
+        let dir = scratch("failed-restore");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({ "vsock": { "cid": theirs, "socket": "/x" } }).to_string(),
+        )
+        .unwrap();
+        assert!(vm.restore(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let cids = cid_dir().unwrap();
+        assert!(GuestCid::hold(&cids, own).is_err());
+        assert!(GuestCid::hold(&cids, theirs).is_ok());
     }
 
     #[test]

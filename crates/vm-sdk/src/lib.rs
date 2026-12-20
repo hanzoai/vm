@@ -685,8 +685,10 @@ impl AsyncSandbox {
 
     /// Write the guest's memory and devices under `dir`, pausing it first. It
     /// stays paused: `resume` continues it, `stop` ends it, and
-    /// [`AsyncSandbox::restore`] brings the snapshot back as a new guest.
-    /// Fails where the backend cannot snapshot.
+    /// [`AsyncSandbox::restore`] brings the snapshot back as a new guest while
+    /// this one is not running. The snapshot names the guest's disk where it
+    /// lives and does not copy it, so a restore needs that disk as the snapshot
+    /// left it. Fails where the backend cannot snapshot.
     pub async fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx

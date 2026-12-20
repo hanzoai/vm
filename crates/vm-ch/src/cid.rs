@@ -4,7 +4,8 @@
 //! grants no address and cannot say one is taken. An address is held instead by
 //! an exclusive lock on a file named for it in a directory private to this
 //! user. The lock is the claim: the kernel drops it when the holder exits, even
-//! by a kill, so a crashed VM never strands its address.
+//! by a kill, so a crashed controller never strands its address. A VM holds it
+//! until its VMM process has been reaped.
 
 use std::fs::{File, OpenOptions};
 use std::io;
