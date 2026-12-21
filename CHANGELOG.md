@@ -30,7 +30,7 @@
   request or are dropped, never the VMM.
 - `run --mount-root DIR` holds `--mount` host paths under `DIR` (absolute and
   canonical; `/` is allowed) instead of the current directory. Command line
-  only: `vm.json` now refuses any key it does not know, `mount_root` included.
+  only: a `vm.json` that names `mount_root` is refused.
 - `run --restore` refuses `--attach`, `--net` and `--persist`.
 - A signal before the command is watched stops the VM and removes the instance
   directory. A closed or full stdout no longer ends the wait for the command's

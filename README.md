@@ -272,8 +272,8 @@ absolute paths. `DIR` is absolute and already canonical: a relative path, a
 symlink, or a path with `..` is refused, and `/` is allowed here and nowhere
 else. Mounting `/` itself stays refused, a writable mount still needs
 `--allow-host-writes`, and a wider root widens what a guest can read of the
-host, so name the narrowest one. Only the command line sets it: `vm.json` is
-refused if it names `mount_root` (any key `vm.json` does not know is an error).
+host, so name the narrowest one. Only the command line sets it: a `vm.json`
+that names `mount_root` is refused.
 
 ```sh
 hanzo-vm run --mount-root /var/lib --mount /var/lib/rancher:/var/lib/rancher -- sh

@@ -114,7 +114,9 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 ///
 /// The lock is advisory and keeps out only those that ask for it. A block
 /// device written is also opened exclusively, which the kernel refuses while
-/// the device is mounted or held by anything else that opened it so.
+/// the device is mounted or held by anything else that opened it so. The VMM
+/// that attaches it opens it plainly, as the kernel allows beside a claim:
+/// neither the arm64 backend nor cloud-hypervisor passes `O_EXCL`.
 pub(crate) fn lock(path: &str, read_only: bool) -> Result<File> {
     let block = std::fs::metadata(path)
         .with_context(|| format!("cannot lock {path}"))?

@@ -5,11 +5,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde::Deserialize;
 
-/// A key this struct does not name is refused, not skipped: a setting the
-/// command line alone may make (`--mount-root`) must not look honored in a
-/// file that cannot make it.
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub cpus: Option<usize>,
     pub memory: Option<u64>,
@@ -31,6 +27,10 @@ pub(crate) struct Config {
     /// Extra disks in the syntax of `--attach` (`PATH` or `PATH:ro`), after
     /// any given on the command line.
     pub attach: Option<Vec<String>>,
+    /// Never honored: the mount root is set by `--mount-root` on the command
+    /// line alone, so that a file in a project directory cannot widen it. The
+    /// key is read only so that [`validate`](Self::validate) can refuse it.
+    pub mount_root: Option<serde_json::Value>,
     /// Directory holding this config, used as the working directory for
     /// secret provider commands. Set on load, never deserialized.
     #[serde(skip)]
@@ -146,6 +146,12 @@ impl Config {
     /// Reject a malformed config up front, so `hanzo-vm run` fails the same way
     /// whether or not networking is enabled.
     pub fn validate(&self) -> Result<()> {
+        if self.mount_root.is_some() {
+            bail!(
+                "unknown field `mount_root`: the mount root is set with --mount-root \
+                 on the command line only"
+            );
+        }
         if let Some(ref secrets) = self.secrets {
             for (name, entry) in secrets {
                 entry.to_secret_config(name)?;
@@ -327,8 +333,15 @@ mod tests {
     fn a_config_cannot_set_the_mount_root() {
         let err = rejection(r#"{"mount_root":"/"}"#);
         assert!(err.contains("unknown field `mount_root`"), "{err}");
-        let err = rejection(r#"{"mounts":["./src:/workspace"],"mountroot":"/"}"#);
-        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("command line only"), "{err}");
+        let err = rejection(r#"{"mounts":["./src:/workspace"],"mount_root":"/home"}"#);
+        assert!(err.contains("unknown field `mount_root`"), "{err}");
+    }
+
+    #[test]
+    fn a_key_this_version_does_not_know_is_still_ignored() {
+        let cfg = config_from(r#"{"cpus":2,"written_by_a_newer_tool":{"x":1}}"#).unwrap();
+        assert_eq!(cfg.cpus, Some(2));
     }
 
     #[test]
