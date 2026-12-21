@@ -191,8 +191,8 @@ until the guest stops grants it on x86_64 among one user's guests, and a memory 
 address it was taken with, so its restore is refused while another guest holds
 it), `guest_auth` (every backend: the token, the acknowledgement, and the stamp
 above), `guest_image`, the guest generation it boots, `net_tap` and
-`attach` (Linux: `--net` and `--attach` below), and `mount_root`
-(`--mount-root`, every host). To check two
+`attach` (Linux: `--net` and `--attach` below), `mount_root`
+(`--mount-root`, every host) and `stop_timeout` (`--stop-timeout`, Unix). To check two
 concurrent guests on a dedicated arm64 KVM worker with staged guest assets:
 
 ```sh

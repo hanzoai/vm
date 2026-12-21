@@ -36,7 +36,7 @@
   directory. A closed or full stdout no longer ends the wait for the command's
   status. A command that exits with a status other than the one the stop
   asked for keeps it, even after a stop request.
-- `hanzo-vm capabilities` adds `net_tap`, `attach` and `mount_root`.
+- `hanzo-vm capabilities` adds `net_tap`, `attach`, `mount_root` and `stop_timeout`.
 
 ## 2.2.2
 

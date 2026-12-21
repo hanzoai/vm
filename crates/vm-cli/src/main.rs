@@ -56,6 +56,7 @@ fn main() -> Result<()> {
                     "net_tap": cfg!(target_os = "linux"),
                     "attach": cfg!(target_os = "linux"),
                     "mount_root": true,
+                    "stop_timeout": cfg!(unix),
                 })
             );
         }
