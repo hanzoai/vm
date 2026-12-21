@@ -27,9 +27,12 @@ pub(crate) use vm::clone_file;
 use vm::{MountConfig, PortMapping, Sandbox};
 
 use crate::assets;
+use crate::attach;
 use crate::cli::VmArgs;
 use crate::config::Config;
+use crate::net;
 use crate::stamp;
+use crate::stop;
 use crate::zt::{self, ZtPlan, ZtTunnelGuard};
 
 pub(crate) fn trace_boot(label: &str) {
@@ -64,6 +67,10 @@ pub(crate) struct Plan {
     pub verbose: bool,
     pub forwards: Vec<PortMapping>,
     pub mounts: Vec<MountConfig>,
+    /// The guest's only NIC, when it is a TAP instead of the proxy.
+    pub net: Option<vm::Tap>,
+    /// Extra disks, in the order the guest sees them after the root disk.
+    pub attach: Vec<vm::Disk>,
 }
 
 /// A plan plus the working copy it will write to.
@@ -73,7 +80,8 @@ pub(crate) struct PreparedVm {
     pub work_rootfs: String,
     /// Flush guest page cache to disk before stopping. Set for checkpoint
     /// creation, where the disk is cloned after the hard stop and unsynced
-    /// writes would silently vanish from the saved image.
+    /// writes would silently vanish from the saved image, and for every run
+    /// whose disks outlive it: a persistent disk, a writable attached one.
     pub sync_before_stop: bool,
     /// The work rootfs is thrown away when the VM stops: attach it without
     /// host durability and unlink it while the VM holds it open, so teardown
@@ -137,6 +145,9 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let allow_host_writes = vm.allow_host_writes || cfg.allow_host_writes.unwrap_or(false);
     let verbose = vm.verbose;
 
+    // What cannot be combined is refused before anything is read or fetched.
+    let net = net::resolve(vm, cfg)?;
+    let attach = attach::resolve(vm, cfg)?;
     let (proxy_config, zt_plan) = build_network_plan(vm, cfg, allow_net)?;
 
     // Merge port forwards: CLI flags + config file
@@ -244,6 +255,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         }
     };
 
+    attach::refuse_root(&attach, &source, "root image")?;
     validate_source_size(&source, cas_index.is_some(), disk_size)?;
     trace_boot("plan done (config + assets checked)");
     Ok(Plan {
@@ -259,6 +271,8 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         verbose,
         forwards,
         mounts,
+        net,
+        attach,
     })
 }
 
@@ -274,6 +288,15 @@ pub(crate) fn prepare_vm_with_persist(
     discard: bool,
     persist_name: Option<&str>,
 ) -> Result<PreparedVm> {
+    let data_dir = vm::default_data_dir();
+    if let Some(name) = persist_name {
+        vm::validate_checkpoint_name(name).map_err(|e| anyhow::anyhow!(e))?;
+        attach::refuse_root(
+            &plan.attach,
+            &format!("{}/disks/{}.ext4", data_dir, name),
+            "persistent disk",
+        )?;
+    }
     let use_cas = disk_backend(
         plan.cas_index.is_some(),
         &std::env::var("HANZO_VM_STORAGE").unwrap_or_default(),
@@ -281,14 +304,12 @@ pub(crate) fn prepare_vm_with_persist(
         vm_store::archive_required()?,
     )?;
     let (verbose, disk_size) = (plan.verbose, plan.disk_size);
-    let data_dir = vm::default_data_dir();
     // Create per-instance working copy (clean any stale dir from PID reuse)
     let instance_dir = format!("{}/instances/{}", data_dir, std::process::id());
     let _ = std::fs::remove_dir_all(&instance_dir);
     std::fs::create_dir_all(&instance_dir)?;
 
     let (mut work_rootfs, persist) = if let Some(name) = persist_name {
-        vm::validate_checkpoint_name(name).map_err(|e| anyhow::anyhow!(e))?;
         let disks_dir = format!("{}/disks", data_dir);
         std::fs::create_dir_all(&disks_dir)?;
         (format!("{}/{}.ext4", disks_dir, name), true)
@@ -355,11 +376,14 @@ pub(crate) fn prepare_vm_with_persist(
     }
 
     trace_boot("prepare_vm done (disk cloned + extended)");
+    // A disk the guest writes and the host keeps outlives the VM: what the
+    // guest has cached must be on it before the VM goes away.
+    let sync_before_stop = leaves_disks(persist, &plan.attach);
     Ok(PreparedVm {
         plan,
         instance_dir,
         work_rootfs,
-        sync_before_stop: persist,
+        sync_before_stop,
         discard_disk: discard && !persist,
         persist,
         use_cas,
@@ -540,6 +564,14 @@ pub(crate) fn build_sandbox(
         builder = builder.network_fd(fd);
     }
 
+    if let Some(tap) = &prepared.net {
+        builder = builder.tap(tap.clone());
+    }
+
+    for disk in &prepared.attach {
+        builder = builder.attach(disk.clone());
+    }
+
     if let Some(uri) = nbd_uri {
         builder = builder.nbd_uri(uri);
     }
@@ -616,7 +648,14 @@ pub(crate) fn start_networking(
     Ok((Some(vm_fd), Some(handle), zt_guard))
 }
 
-pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<RunResult> {
+/// Boot the VM and run `command` in it. With a `watch`, SIGTERM and SIGINT end
+/// the command gracefully (see [`stop`]); without one they act as they always
+/// have.
+pub(crate) fn run_command(
+    prepared: &PreparedVm,
+    command: &[String],
+    watch: Option<&stop::Watch>,
+) -> Result<RunResult> {
     if prepared.verbose {
         eprintln!("hanzo-vm: kernel={}", prepared.kernel_path);
         eprintln!("hanzo-vm: rootfs={} (work copy)", prepared.work_rootfs);
@@ -685,32 +724,152 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
         }
     }
 
-    let exit_code = if std::io::stdin().is_terminal() {
-        sandbox.shell(command, &env)?
+    let ran = if std::io::stdin().is_terminal() {
+        sandbox.shell(command, &env)
+    } else if let Some(watch) = watch {
+        supervise(&sandbox, command, &env, watch)
     } else {
         sandbox.exec_with_env(
             command,
             &env,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
-        )?
+        )
     };
     trace_boot("command done");
 
+    // However the command ended, the disks that outlive the VM are flushed
+    // and the VM is stopped before anything else is reported.
     if prepared.sync_before_stop {
         let sync = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
         drop(proxy_handle);
-        finish_checkpoint(sync, sandbox.stop())?;
+        let finished = finish_checkpoint(sync, sandbox.stop());
+        let kept = keep_disks(prepared);
+        finished?;
+        kept?;
     } else {
         drop(proxy_handle);
         let _ = sandbox.stop();
     }
+    let exit_code = ran?;
     drop(_zt_guard);
     trace_boot("vm stopped");
     Ok(RunResult {
         exit_code,
         nbd_handle,
     })
+}
+
+/// Run `command` in the guest, relaying its output, until it exits. SIGTERM or
+/// SIGINT asks it to finish (SIGTERM to its process group, the way a kill
+/// request does) and gives it `watch.timeout()`; a command still running then,
+/// or a second signal, ends the wait and leaves the command to the VM stop.
+/// The status is the command's own unless it was asked to stop: see [`stop`].
+fn supervise(
+    sandbox: &Sandbox,
+    command: &[String],
+    env: &HashMap<String, String>,
+    watch: &stop::Watch,
+) -> Result<i32> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    enum Note {
+        Signal,
+        Exited(Result<Option<i32>>),
+    }
+    impl From<stop::Signal> for Note {
+        fn from(_: stop::Signal) -> Note {
+            Note::Signal
+        }
+    }
+
+    let exec = sandbox.start_exec(command, env)?;
+    let terminator = exec.terminator()?;
+    let (tx, rx) = mpsc::channel();
+    watch.forward(tx.clone());
+    std::thread::Builder::new()
+        .name("hanzo-vm-command".into())
+        .spawn(move || {
+            let done = exec.wait(&mut std::io::stdout(), &mut std::io::stderr());
+            let _ = tx.send(Note::Exited(done));
+        })
+        .context("start the command reader")?;
+
+    let timeout = watch.timeout();
+    let mut ended = None;
+    let phase = stop::drive(
+        stop::Phase::Live,
+        timeout,
+        |wait| {
+            let note = match wait {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(wait) => rx.recv_timeout(wait),
+            };
+            match note {
+                Ok(Note::Signal) => stop::Event::Signal,
+                Ok(Note::Exited(done)) => {
+                    ended = Some(done);
+                    stop::Event::Exited
+                }
+                Err(RecvTimeoutError::Timeout) => stop::Event::Tick,
+                Err(RecvTimeoutError::Disconnected) => {
+                    ended = Some(Err(anyhow::anyhow!(
+                        "the command reader ended unexpectedly"
+                    )));
+                    stop::Event::Exited
+                }
+            }
+        },
+        |action| match action {
+            stop::Action::Nothing => {}
+            stop::Action::Terminate => {
+                eprintln!(
+                    "hanzo-vm: stop requested; giving the command {}s to finish",
+                    timeout.as_secs()
+                );
+                if let Err(e) = terminator.terminate() {
+                    eprintln!("hanzo-vm: could not ask the command to finish: {e}");
+                }
+            }
+            stop::Action::Abandon => {
+                eprintln!("hanzo-vm: command still running; stopping the VM under it");
+                terminator.abandon();
+            }
+        },
+    );
+    // `ended` is empty only when the command was left behind.
+    let code = match ended {
+        Some(done) => done?.unwrap_or(0),
+        None => 0,
+    };
+    if phase == (stop::Phase::Exited { signalled: true }) {
+        eprintln!("hanzo-vm: command exited with {code} after the stop request");
+    }
+    Ok(phase.status(code))
+}
+
+/// Whether the run leaves a disk behind that the guest wrote: a persistent
+/// root or a writable attached disk.
+fn leaves_disks(persist: bool, attach: &[vm::Disk]) -> bool {
+    persist || attach.iter().any(|disk| !disk.read_only)
+}
+
+/// Make the disks that outlive the VM durable on the host: the persistent root
+/// and every writable attached disk, after the VM that wrote them is gone.
+/// The VMM's own flushes cover what the guest asked for; this is the host's
+/// word that nothing is left in its cache either.
+pub(crate) fn keep_disks(prepared: &PreparedVm) -> Result<()> {
+    let writable = prepared.attach.iter().filter(|disk| !disk.read_only);
+    let root = prepared.persist.then_some(prepared.work_rootfs.as_str());
+    for path in root
+        .into_iter()
+        .chain(writable.map(|disk| disk.path.as_str()))
+    {
+        std::fs::File::open(path)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("flush {path} to the host's storage"))?;
+    }
+    Ok(())
 }
 
 /// Resolve proxy + Zero Trust network planning without touching host sockets or spawning subprocesses.
@@ -987,6 +1146,176 @@ mod tests {
             vm.disk_size = Some(4096);
             assert_eq!(plan(&vm, &cfg, None).unwrap().disk_size, 4096);
         }
+    }
+
+    /// A kernel and a root image that plan() will accept, and the parsed flags.
+    fn launch_args(dir: &std::path::Path, extra: &[&str]) -> (VmArgs, String) {
+        use clap::Parser;
+        let kernel = dir.join("kernel");
+        let root = dir.join("root.ext4");
+        std::fs::write(&kernel, "synthetic kernel").unwrap();
+        std::fs::File::create(&root)
+            .unwrap()
+            .set_len(8 * MIB)
+            .unwrap();
+        stamp::grant(root.to_str().unwrap()).unwrap();
+        let mut argv = vec![
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--disk-size",
+            "8",
+        ];
+        argv.extend(extra);
+        match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::Commands::Run { vm, .. } => (vm, root.to_str().unwrap().to_string()),
+            _ => unreachable!(),
+        }
+    }
+
+    fn measured_cmdline(plan: &Plan) -> String {
+        let log = crate::measure::launch(plan, false, &mut vm_measure::Cache::none()).unwrap();
+        log.events()
+            .iter()
+            .find(|e| e.name == "cmdline")
+            .unwrap()
+            .source
+            .clone()
+    }
+
+    #[test]
+    fn measure_states_the_network_a_boot_would_give_the_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, _) = launch_args(dir.path(), &[]);
+        let plain = plan(&plain, &Config::default(), None).unwrap();
+        assert!(plain.net.is_none() && plain.attach.is_empty());
+        let unnamed = measured_cmdline(&plain);
+        assert_eq!(unnamed, vm::command_line(false, false, None));
+        assert!(!unnamed.contains("hanzo.net"));
+
+        if cfg!(target_os = "linux") {
+            let spec = "tap=hvtap0,mac=02:aa:bb:cc:dd:ee,ip=10.1.2.3/24,gw=10.1.2.1,dns=10.1.2.2";
+            let (named, _) = launch_args(dir.path(), &["--net", spec]);
+            let named = plan(&named, &Config::default(), None).unwrap();
+            let line = measured_cmdline(&named);
+            assert_eq!(
+                line,
+                format!("{unnamed} hanzo.net=10.1.2.3/24,10.1.2.1,10.1.2.2")
+            );
+            // The line measured is the line the builder hands the hypervisor.
+            let tap = named.net.as_ref().unwrap();
+            assert_eq!(line, vm::command_line(false, false, Some(&tap.net)));
+        }
+    }
+
+    #[test]
+    fn a_conflicting_net_is_refused_before_anything_is_read() {
+        // Neither image exists: the refusal is of the flags, not of the files.
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            "/nonexistent/kernel",
+            "--net",
+            "tap=hvtap0,mac=02:aa:bb:cc:dd:ee,ip=10.1.2.3/24,gw=10.1.2.1",
+            "--allow-net",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = cli.command else {
+            unreachable!()
+        };
+        let err = plan(&vm, &Config::default(), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("cannot be combined with --allow-net"), "{err}");
+    }
+
+    #[test]
+    fn the_root_image_cannot_be_attached_and_other_disks_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, root) = launch_args(dir.path(), &[]);
+        let data = dir.path().join("data.img");
+        std::fs::File::create(&data).unwrap().set_len(MIB).unwrap();
+        let data = data.to_str().unwrap();
+
+        let (vm, _) = launch_args(dir.path(), &["--attach", &root]);
+        let err = plan(&vm, &Config::default(), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("root image") && err.contains("boots from"),
+            "{err}"
+        );
+
+        let (vm, _) = launch_args(
+            dir.path(),
+            &["--attach", data, "--attach", &format!("{root}x:ro")],
+        );
+        assert!(
+            plan(&vm, &Config::default(), None).is_err(),
+            "a missing disk"
+        );
+
+        if cfg!(target_os = "linux") {
+            let (vm, _) = launch_args(dir.path(), &["--attach", data]);
+            let planned = plan(&vm, &Config::default(), None).unwrap();
+            assert_eq!(planned.attach.len(), 1);
+            assert!(!planned.attach[0].read_only);
+        }
+    }
+
+    #[test]
+    fn only_a_writable_attached_disk_asks_for_a_flush() {
+        let disk = |read_only| vm::Disk {
+            path: "/d/data.img".to_string(),
+            read_only,
+        };
+        assert!(!leaves_disks(false, &[]));
+        assert!(!leaves_disks(false, &[disk(true)]));
+        assert!(leaves_disks(false, &[disk(true), disk(false)]));
+        assert!(leaves_disks(true, &[]));
+    }
+
+    #[test]
+    fn disks_the_host_keeps_are_flushed_by_the_host_and_a_missing_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vm, root) = launch_args(dir.path(), &[]);
+        let data = dir.path().join("data.img");
+        std::fs::File::create(&data).unwrap().set_len(MIB).unwrap();
+        let plan = plan(&vm, &Config::default(), None).unwrap();
+        let prepared = PreparedVm {
+            plan: Plan {
+                attach: vec![
+                    vm::Disk {
+                        path: data.to_str().unwrap().to_string(),
+                        read_only: false,
+                    },
+                    vm::Disk {
+                        path: "/nonexistent/read-only".into(),
+                        read_only: true,
+                    },
+                ],
+                ..plan
+            },
+            instance_dir: String::new(),
+            work_rootfs: root,
+            sync_before_stop: true,
+            discard_disk: false,
+            persist: true,
+            use_cas: false,
+        };
+        // The persistent root and the writable disk are flushed; the
+        // read-only one is not touched, so its absence is not the host's concern.
+        keep_disks(&prepared).unwrap();
+        std::fs::remove_file(&data).unwrap();
+        let err = format!("{:#}", keep_disks(&prepared).err().unwrap());
+        assert!(err.contains("data.img"), "{err}");
     }
 
     #[test]

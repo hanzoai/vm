@@ -66,7 +66,7 @@ pub(crate) fn create(
 
     let mut prepared = boot::prepare_vm(boot::plan(vm_args, &cfg, from)?, false)?;
     prepared.sync_before_stop = true;
-    let result = boot::run_command(&prepared, &command)?;
+    let result = boot::run_command(&prepared, &command, None)?;
 
     std::fs::create_dir_all(&checkpoints_dir)?;
     eprintln!("hanzo-vm: saving checkpoint '{}'...", name);

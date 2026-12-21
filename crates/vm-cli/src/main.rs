@@ -1,15 +1,20 @@
 mod assets;
+mod attach;
 mod boot;
 mod checkpoint;
 mod cli;
 mod config;
 mod measure;
+mod net;
 mod resize;
 mod stamp;
 mod stdio;
+mod stop;
 mod zt;
 
+use std::io::IsTerminal;
 use std::process;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -47,6 +52,9 @@ fn main() -> Result<()> {
                     "exclusive_guest_cid": exclusive_guest_cid,
                     "guest_auth": true,
                     "guest_image": vm_proto::auth::GUEST_AUTH,
+                    // `--net tap=...` and `--attach PATH[:ro]` are Linux-only.
+                    "net_tap": cfg!(target_os = "linux"),
+                    "attach": cfg!(target_os = "linux"),
                 })
             );
         }
@@ -57,6 +65,7 @@ fn main() -> Result<()> {
             restore,
             console,
             stdio,
+            stop_timeout,
             command,
         } => {
             if let Some(ref snap_dir) = restore {
@@ -82,6 +91,14 @@ fn main() -> Result<()> {
                 };
                 process::exit(code);
             }
+            // SIGTERM and SIGINT stop a run that nobody is typing into: the
+            // command is asked to finish, then the VM is stopped with its
+            // disks flushed. They are taken here, before any thread exists,
+            // so that every thread inherits them blocked.
+            let watch = (stdio || (!console && !std::io::stdin().is_terminal()))
+                .then(|| stop::Watch::install(Duration::from_secs(stop_timeout)))
+                .transpose()?;
+
             let cfg = load_config(vm.config.as_deref())?;
 
             // Command resolution: CLI args > config > default /bin/sh
@@ -108,11 +125,11 @@ fn main() -> Result<()> {
                 boot::prepare_vm_with_persist(plan, !stdio && !console, persist.as_deref())?;
 
             let result = if let Some(launch) = &launch {
-                stdio::run_stdio(&prepared, launch)
+                stdio::run_stdio(&prepared, launch, watch.as_ref())
             } else if console {
                 run_console(&prepared)
             } else {
-                boot::run_command(&prepared, &command).map(|r| r.exit_code)
+                boot::run_command(&prepared, &command, watch.as_ref()).map(|r| r.exit_code)
             };
 
             // Never delete a persistent named disk or the shared source image;

@@ -190,7 +190,8 @@ vsock address no other guest has; the kernel grants it on arm64, a lock held
 until the guest stops grants it on x86_64 among one user's guests, and a memory snapshot keeps the
 address it was taken with, so its restore is refused while another guest holds
 it), `guest_auth` (every backend: the token, the acknowledgement, and the stamp
-above) and `guest_image`, the guest generation it boots. To check two
+above), `guest_image`, the guest generation it boots, and `net_tap` and
+`attach` (Linux: `--net` and `--attach` below). To check two
 concurrent guests on a dedicated arm64 KVM worker with staged guest assets:
 
 ```sh
@@ -280,6 +281,76 @@ hanzo-vm run -p 8080:80 -p 8443:443 -- nginx
 ```
 
 Port forwards can also be listed in `vm.json`.
+
+### A network of its own
+
+`--net` puts the guest on a TAP interface as its only NIC, on whatever LAN the
+TAP is bridged to, with the address you give it. Create the TAP once, as root,
+owned by the user that runs the VM, and bring it up (bridge it, route it, as
+the LAN needs); attaching it takes no privilege and `hanzo-vm` never creates
+or configures host networking:
+
+```sh
+sudo ip tuntap add dev hvtap0 mode tap user "$USER"
+sudo ip link set hvtap0 master br0 up
+
+hanzo-vm run --net tap=hvtap0,mac=02:00:00:00:00:10,ip=10.1.2.10/24,gw=10.1.2.1,dns=10.1.2.2 -- ip addr
+```
+
+`tap`, `mac`, `ip` and `gw` are required; `dns` is optional. The MAC is the
+guest NIC's and must be unicast. The guest is told its configuration on the
+kernel command line as `hanzo.net=ADDR/PREFIX,GATEWAY[,DNS]` (so `hanzo-vm
+measure` states it), brings `eth0` up, adds the address and a default route
+(with a host route to the gateway first when it is outside the subnet) and
+writes `/etc/resolv.conf` when `dns` is given. A guest that is given
+`hanzo.net` never takes the proxy's `10.0.0.2` address.
+
+A TAP guest is not behind the filtering proxy, so `--net` cannot be combined
+with `--allow-net`, `--zt` and the other `--zt-*` flags, `--secret`,
+`--allow-host`, `--dns-resolver` or `--expose-host`, nor with `allow_net`,
+`secrets`, `network`, `expose_host` or `zero_trust` in `vm.json`: the run is
+refused before anything starts. Port forwards and mounts still work. Linux
+only. On arm64 the VMM reads and writes the TAP itself; on x86_64 the TAP is
+handed to cloud-hypervisor by name, which opens it.
+
+### Attached disks
+
+`--attach PATH` gives the guest an extra disk after the root disk: `/dev/vdb`,
+then `/dev/vdc`, in the order the flags are given (flags first, then `attach`
+in `vm.json`). `PATH:ro` attaches it read-only. The path is a regular file or a
+block device the user can open; it is written in place, never copy-on-write,
+never discarded and never deleted. A missing path, a directory, the same disk
+twice (by any link) and the disk the VM boots from (`--rootfs`, `--from`,
+`--persist`) are refused.
+
+```sh
+truncate -s 10G data.img && mke2fs -F -t ext4 data.img
+hanzo-vm run --attach data.img --attach /dev/vg0/logs:ro -- \
+  sh -c 'mount /dev/vdb /mnt && echo ok > /mnt/x && sync'
+```
+
+Disks are durable. The guest sees a write-back cache with flush support:
+every guest flush (`fsync`, `sync`, unmount) reaches the file as an `fsync`
+on arm64 (`VIRTIO_BLK_F_FLUSH`) and on x86_64 through cloud-hypervisor, which
+serves flush the same way; a run with a writable attached disk or a
+`--persist` disk makes the guest `sync` before the VM stops, and the host
+`fsync`s those files after it has.
+
+### Stopping
+
+A run with no terminal on stdin, and `--stdio`, stops on SIGTERM or SIGINT:
+the command gets SIGTERM (its whole process group), `--stop-timeout SECS`
+(default 60) to finish, and then the VM is stopped with its disks flushed as
+above. A second signal ends the wait early. The exit status is 0 when the
+command ended within the timeout after being asked to, 143 when it did not,
+and the command's own status when nobody asked. A signal that arrives before
+the command has started (during boot) acts as it always did. In `--stdio`
+mode the signal is handled between requests, since an `exec` request holds the
+loop until it returns, and it is sent to every spawned process.
+
+Under systemd the default `KillMode=control-group` also signals
+cloud-hypervisor and the file servers, which have no graceful stop: use
+`KillMode=mixed` and a `TimeoutStopSec` longer than `--stop-timeout`.
 
 ### Checkpoints
 
@@ -415,6 +486,9 @@ that mints the value and is re-run as it expires; see
   }
 }
 ```
+
+`net` and `attach` take the same strings as their flags (`"net":
+"tap=hvtap0,mac=...,ip=...,gw=..."`, `"attach": ["data.img", "/dev/vg0/logs:ro"]`).
 
 `network.allow` restricts which hosts the guest can reach; omit it to allow the
 public internet. Loopback, private and link-local ranges (including the cloud

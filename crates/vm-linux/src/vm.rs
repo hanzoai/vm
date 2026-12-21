@@ -49,6 +49,7 @@ impl VirtualMachine {
             disk_path: inner.disk_path.clone(),
             disk_read_only: inner.disk_read_only,
             disk_ephemeral: inner.disk_ephemeral,
+            attached: inner.attached.clone(),
             network_fd: inner.network_fd,
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,

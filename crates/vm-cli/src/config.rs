@@ -21,6 +21,12 @@ pub(crate) struct Config {
     pub expose_host: Option<Vec<String>>,
     /// Zero Trust dark-network configuration (hanzozt).
     pub zero_trust: Option<ZeroTrustEntry>,
+    /// The guest's only NIC, a pre-created TAP, in the syntax of `--net`
+    /// (`tap=IFACE,mac=...,ip=A.B.C.D/N,gw=...[,dns=...]`).
+    pub net: Option<String>,
+    /// Extra disks in the syntax of `--attach` (`PATH` or `PATH:ro`), after
+    /// any given on the command line.
+    pub attach: Option<Vec<String>>,
     /// Directory holding this config, used as the working directory for
     /// secret provider commands. Set on load, never deserialized.
     #[serde(skip)]

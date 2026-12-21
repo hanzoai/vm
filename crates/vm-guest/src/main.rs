@@ -7,6 +7,7 @@ mod guest {
 
     use vm_proto::auth;
     use vm_proto::frame;
+    use vm_proto::net::Net;
     use vm_proto::{
         ChmodRequest, CopyRequest, DirEntry, DiscardRequest, DownloadProgress, DownloadRequest,
         ExecRequest, ForwardRequest, ForwardResponse, FsOkResponse, MkdirRequest, MountRequest,
@@ -331,19 +332,80 @@ mod guest {
     // virtio-net device is present (--allow-net proxy), eth0 gets the static
     // proxy address. When an initramfs configured it already, this is a no-op.
 
+    /// Run `ip`, and say so when it fails: a node that came up with no address
+    /// must not read as one that has it.
+    fn ip(args: &[&str]) -> bool {
+        match Command::new("ip")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => true,
+            Ok(out) => {
+                let why = String::from_utf8_lossy(&out.stderr);
+                eprintln!("vm-guest: ip {}: {}", args.join(" "), why.trim());
+                false
+            }
+            Err(e) => {
+                eprintln!("vm-guest: ip {}: {}", args.join(" "), e);
+                false
+            }
+        }
+    }
+
     /// Static proxy network: 10.0.0.2/24, gateway + DNS at 10.0.0.1.
     fn configure_eth0() {
-        let ip = |args: &[&str]| {
-            let _ = Command::new("ip")
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        };
         ip(&["addr", "add", "10.0.0.2/24", "dev", "eth0"]);
         ip(&["link", "set", "eth0", "up"]);
         ip(&["route", "add", "default", "via", "10.0.0.1"]);
         let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.0.1\n");
+    }
+
+    /// The `ip` invocations that give eth0 the address the host named. A
+    /// gateway outside the subnet is reached through a host route of its own,
+    /// added first, so the default route never names an unreachable next hop.
+    fn static_commands(net: &Net) -> Vec<Vec<String>> {
+        let words = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let mut cmds = vec![
+            words(&["link", "set", "eth0", "up"]),
+            words(&["-4", "addr", "flush", "dev", "eth0"]),
+            words(&[
+                "addr",
+                "add",
+                &format!("{}/{}", net.addr, net.prefix),
+                "dev",
+                "eth0",
+            ]),
+        ];
+        let gw = net.gw.to_string();
+        if !net.on_link() {
+            cmds.push(words(&["route", "add", &format!("{gw}/32"), "dev", "eth0"]));
+        }
+        cmds.push(words(&[
+            "route", "add", "default", "via", &gw, "dev", "eth0",
+        ]));
+        cmds
+    }
+
+    /// Give eth0 the network the host named, and nothing else: never the
+    /// proxy address, whatever fails.
+    fn configure_static(net: &Net) {
+        for cmd in static_commands(net) {
+            let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            if !ip(&args) {
+                return;
+            }
+        }
+        if let Some(dns) = net.dns {
+            if let Err(e) = std::fs::write("/etc/resolv.conf", format!("nameserver {dns}\n")) {
+                eprintln!("vm-guest: /etc/resolv.conf: {e}");
+            }
+        }
+        stage(&format!(
+            "eth0 configured ({}/{} via {})",
+            net.addr, net.prefix, net.gw
+        ));
     }
 
     fn setup_networking() {
@@ -367,6 +429,27 @@ mod guest {
                 libc::close(sock);
                 eprintln!("vm-guest: no network device (sandbox mode)");
                 return;
+            }
+
+            // A host that names a network has attached a NIC to a real one.
+            // That is applied or nothing is: the proxy address would put this
+            // guest on a network it is not on.
+            match std::fs::read_to_string("/proc/cmdline")
+                .map_err(|e| e.to_string())
+                .and_then(|cmdline| Net::from_cmdline(&cmdline))
+            {
+                Ok(Some(net)) => {
+                    libc::close(sock);
+                    configure_static(&net);
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    bring_up_interface(sock, b"eth0\0");
+                    libc::close(sock);
+                    eprintln!("vm-guest: eth0 left unconfigured: {e}");
+                    return;
+                }
             }
 
             // Check if eth0 already has an IP (configured by initramfs)
@@ -1909,6 +1992,61 @@ mod guest {
             assert_eq!(token(), Some([1; auth::TOKEN_LEN]));
             set_token([2; auth::TOKEN_LEN]);
             assert_eq!(token(), Some([2; auth::TOKEN_LEN]));
+        }
+
+        fn cmds(cmdline: &str) -> Vec<String> {
+            let net = Net::from_cmdline(cmdline).unwrap().unwrap();
+            static_commands(&net)
+                .iter()
+                .map(|args| args.join(" "))
+                .collect()
+        }
+
+        #[test]
+        fn a_named_network_is_applied_with_an_on_link_default_route() {
+            assert_eq!(
+                cmds("quiet hanzo.net=192.168.1.50/24,192.168.1.1,192.168.1.2"),
+                [
+                    "link set eth0 up",
+                    "-4 addr flush dev eth0",
+                    "addr add 192.168.1.50/24 dev eth0",
+                    "route add default via 192.168.1.1 dev eth0",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_gateway_outside_the_subnet_is_given_a_host_route_first() {
+            assert_eq!(
+                cmds("hanzo.net=203.0.113.9/32,198.51.100.1"),
+                [
+                    "link set eth0 up",
+                    "-4 addr flush dev eth0",
+                    "addr add 203.0.113.9/32 dev eth0",
+                    "route add 198.51.100.1/32 dev eth0",
+                    "route add default via 198.51.100.1 dev eth0",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_named_network_never_carries_the_proxy_address() {
+            for line in [
+                "hanzo.net=192.168.1.50/24,192.168.1.1",
+                "hanzo.net=10.0.0.9/24,10.0.0.254,10.0.0.1",
+            ] {
+                let all = cmds(line).join("\n");
+                assert!(
+                    !all.contains("10.0.0.2/24") && !all.contains("via 10.0.0.1 "),
+                    "{all}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_unreadable_parameter_yields_no_network_at_all() {
+            assert!(Net::from_cmdline("hanzo.net=10.0.0.5/24").is_err());
+            assert_eq!(Net::from_cmdline("root=/dev/vda quiet"), Ok(None));
         }
 
         #[test]

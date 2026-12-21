@@ -84,6 +84,18 @@ pub(crate) struct VmArgs {
     #[arg(long = "zt-service", value_name = "SPEC")]
     pub zt_service: Vec<String>,
 
+    /// Put the guest on a pre-created TAP as its only NIC:
+    /// tap=IFACE,mac=AA:BB:CC:DD:EE:FF,ip=A.B.C.D/N,gw=A.B.C.D[,dns=A.B.C.D].
+    /// Not combinable with --allow-net, --zt*, --secret, --allow-host,
+    /// --dns-resolver or --expose-host.
+    #[arg(long, value_name = "SPEC")]
+    pub net: Option<String>,
+
+    /// Attach a host file or block device as an extra disk (/dev/vdb, /dev/vdc,
+    /// ... in flag order), written in place; PATH:ro attaches it read-only
+    #[arg(long, value_name = "PATH[:ro]")]
+    pub attach: Vec<String>,
+
     /// Path to config file (default: ./vm.json)
     #[arg(long)]
     pub config: Option<String>,
@@ -129,6 +141,16 @@ pub(crate) enum Commands {
         /// Run in stdio mode (JSON-lines protocol over stdin/stdout)
         #[arg(long, hide = true)]
         stdio: bool,
+
+        /// On SIGTERM or SIGINT, wait this long for the command to finish
+        /// before stopping the VM (exit 0 if it did, 143 if not)
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = 60,
+            value_parser = clap::value_parser!(u64).range(0..=86_400)
+        )]
+        stop_timeout: u64,
 
         /// Command and arguments to run inside the VM
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -344,6 +366,79 @@ mod tests {
                 assert_eq!(disk_mb, 65536);
             }
             _ => panic!("expected Resize"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_net_attach_and_stop_timeout() {
+        let run = Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--net",
+            "tap=hvtap0,mac=02:00:00:00:00:01,ip=10.1.2.3/24,gw=10.1.2.1,dns=10.1.2.2",
+            "--attach",
+            "/var/lib/a.img",
+            "--attach",
+            "/dev/vg/data:ro",
+            "--stop-timeout",
+            "90",
+            "--",
+            "k3s",
+            "agent",
+        ])
+        .expect("run with --net, --attach and --stop-timeout parses");
+        match run.command {
+            Commands::Run {
+                vm,
+                stop_timeout,
+                command,
+                ..
+            } => {
+                assert_eq!(
+                    vm.net.as_deref(),
+                    Some(
+                        "tap=hvtap0,mac=02:00:00:00:00:01,ip=10.1.2.3/24,gw=10.1.2.1,dns=10.1.2.2"
+                    )
+                );
+                assert_eq!(vm.attach, ["/var/lib/a.img", "/dev/vg/data:ro"]);
+                assert_eq!(stop_timeout, 90);
+                assert_eq!(command, ["k3s", "agent"]);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn stop_timeout_defaults_to_a_minute_and_takes_zero() {
+        for (argv, want) in [
+            (vec!["hanzo-vm", "run", "true"], 60),
+            (vec!["hanzo-vm", "run", "--stop-timeout", "0", "true"], 0),
+            (
+                vec!["hanzo-vm", "run", "--stop-timeout", "86400", "true"],
+                86_400,
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Run { stop_timeout, .. } => assert_eq!(stop_timeout, want),
+                _ => panic!("expected Run"),
+            }
+        }
+        for bad in ["-1", "86401", "soon", ""] {
+            assert!(
+                Cli::try_parse_from(["hanzo-vm", "run", "--stop-timeout", bad, "true"]).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_without_net_or_attach_asks_for_neither() {
+        match Cli::try_parse_from(["hanzo-vm", "run", "true"])
+            .unwrap()
+            .command
+        {
+            Commands::Run { vm, .. } => assert!(vm.net.is_none() && vm.attach.is_empty()),
+            _ => panic!("expected Run"),
         }
     }
 

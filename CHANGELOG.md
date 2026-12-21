@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.2.3
+
+- `run --net tap=IFACE,mac=...,ip=A.B.C.D/N,gw=...[,dns=...]` puts the guest on
+  a pre-created TAP as its only NIC, with that MAC and address. The TAP is
+  attached without privilege and never created. The guest is told on the kernel
+  command line (`hanzo.net=`), so `measure` states it. Refused beside every
+  proxy flag and `vm.json` setting. arm64 reads and writes the TAP; x86_64
+  hands it to cloud-hypervisor by name.
+- `run --attach PATH[:ro]` (repeatable) attaches extra disks after the root, in
+  order, written in place. The arm64 block device now negotiates
+  `VIRTIO_BLK_F_FLUSH` and serves flush with `fsync` (other request types it
+  does not serve answer `UNSUPP`), so a guest's `fsync` reaches the file; this
+  covers `--persist` disks too. The host `fsync`s persistent and attached disks
+  after the VM stops.
+- `run --stop-timeout SECS` (default 60): SIGTERM or SIGINT asks the command
+  to finish, then stops the VM with its disks flushed. Exit 0 if the command
+  finished in time, 143 if not.
+- `hanzo-vm capabilities` adds `net_tap` and `attach`.
+
 ## 2.2.2
 
 - Every cloud-hypervisor VM has its own guest CID. They all had CID 3. The
