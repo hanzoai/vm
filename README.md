@@ -190,8 +190,9 @@ vsock address no other guest has; the kernel grants it on arm64, a lock held
 until the guest stops grants it on x86_64 among one user's guests, and a memory snapshot keeps the
 address it was taken with, so its restore is refused while another guest holds
 it), `guest_auth` (every backend: the token, the acknowledgement, and the stamp
-above), `guest_image`, the guest generation it boots, and `net_tap` and
-`attach` (Linux: `--net` and `--attach` below). To check two
+above), `guest_image`, the guest generation it boots, `net_tap` and
+`attach` (Linux: `--net` and `--attach` below), and `mount_root`
+(`--mount-root`, every host). To check two
 concurrent guests on a dedicated arm64 KVM worker with staged guest assets:
 
 ```sh
@@ -247,6 +248,8 @@ Host directories are shared into the guest over VirtioFS. A mount is read-only
 by default; guest writes land in a tmpfs overlay that disappears with the vm.
 Append `:rw` to write through to the host, which also needs
 `--allow-host-writes`. Only paths under the current directory can be mounted.
+`--mount-root DIR` names another directory to hold them in, and `/` to mount
+any absolute path (see below).
 
 ```sh
 # Read-only: the write stays in the overlay
@@ -262,6 +265,19 @@ hanzo-vm run --mount ./src:/workspace --mount ./data:/data -- sh
 ```
 
 Mounts can also be listed in `vm.json` (see [Config file](#config-file)).
+
+`--mount-root DIR` replaces the current directory as the one every mount's host
+path must lie under, so a run started from `/` or from elsewhere can mount
+absolute paths. `DIR` is absolute and already canonical: a relative path, a
+symlink, or a path with `..` is refused, and `/` is allowed here and nowhere
+else. Mounting `/` itself stays refused, a writable mount still needs
+`--allow-host-writes`, and a wider root widens what a guest can read of the
+host, so name the narrowest one. Only the command line sets it: `vm.json` is
+refused if it names `mount_root` (any key `vm.json` does not know is an error).
+
+```sh
+hanzo-vm run --mount-root /var/lib --mount /var/lib/rancher:/var/lib/rancher -- sh
+```
 
 ### Port forwarding
 
@@ -305,6 +321,19 @@ measure` states it), brings `eth0` up, adds the address and a default route
 writes `/etc/resolv.conf` when `dns` is given. A guest that is given
 `hanzo.net` never takes the proxy's `10.0.0.2` address.
 
+A guest image from before `hanzo.net` ignores it and keeps `10.0.0.2`, which on
+a LAN is an address nobody gave it. So after boot `hanzo-vm` asks the guest
+for its `eth0` address and default route; one that does not show the address
+and gateway it was given is stopped and the run fails, before any command
+runs. Boot an image that reads `hanzo.net` (or recreate the persistent disk
+from one).
+
+The NIC drops any frame whose source MAC is not its own, so the guest cannot
+send as another host. It can still claim another IP on the LAN, and anything
+the bridge shares with other machines should be held to the TAP's MAC and IP
+there: nftables `bridge` rules (or `ebtables`) on the TAP's port that accept
+only the MAC and address given here.
+
 A TAP guest is not behind the filtering proxy, so `--net` cannot be combined
 with `--allow-net`, `--zt` and the other `--zt-*` flags, `--secret`,
 `--allow-host`, `--dns-resolver` or `--expose-host`, nor with `allow_net`,
@@ -323,6 +352,14 @@ never discarded and never deleted. A missing path, a directory, the same disk
 twice (by any link) and the disk the VM boots from (`--rootfs`, `--from`,
 `--persist`) are refused.
 
+Each attached disk, and a `--persist` root, is held with `flock` for as long as
+the VM runs: exclusively when the guest can write it, shared when it is `:ro`.
+A second `hanzo-vm` that would write it, or attach it beside a writer, is
+refused before anything starts, because two guests on one ext4 corrupt it. The
+lock is advisory and binds `hanzo-vm`s, not other programs; a block device the
+guest can write is also opened `O_EXCL`, which the kernel refuses while it is
+mounted. The guest sees a block device at its real size.
+
 ```sh
 truncate -s 10G data.img && mke2fs -F -t ext4 data.img
 hanzo-vm run --attach data.img --attach /dev/vg0/logs:ro -- \
@@ -334,7 +371,10 @@ every guest flush (`fsync`, `sync`, unmount) reaches the file as an `fsync`
 on arm64 (`VIRTIO_BLK_F_FLUSH`) and on x86_64 through cloud-hypervisor, which
 serves flush the same way; a run with a writable attached disk or a
 `--persist` disk makes the guest `sync` before the VM stops, and the host
-`fsync`s those files after it has.
+`fsync`s those files after it has. On arm64 the `fsync` is made while the VMM
+holds its device bus, so a slow disk stalls the guest's other virtio devices
+for the length of the flush; that is the price of a flush that is simple and
+ordered.
 
 ### Stopping
 
@@ -342,11 +382,20 @@ A run with no terminal on stdin, and `--stdio`, stops on SIGTERM or SIGINT:
 the command gets SIGTERM (its whole process group), `--stop-timeout SECS`
 (default 60) to finish, and then the VM is stopped with its disks flushed as
 above. A second signal ends the wait early. The exit status is 0 when the
-command ended within the timeout after being asked to, 143 when it did not,
-and the command's own status when nobody asked. A signal that arrives before
-the command has started (during boot) acts as it always did. In `--stdio`
+command ended within the timeout after being asked to and its status was the
+stop itself (0, 143, or death by the signal), its own status if it ended with
+another, 143 when it did not end, and the command's own status when nobody
+asked. A write to a closed or full stdout loses output and nothing else: the
+status still comes. A signal that arrives while the VM boots, before the
+command is watched, stops the VM and removes the run's instance directory,
+then ends the process as it always did; one that arrives while the VM is being
+started still ends the process at once. In `--stdio`
 mode the signal is handled between requests, since an `exec` request holds the
 loop until it returns, and it is sent to every spawned process.
+
+`--restore DIR` brings back the devices its snapshot was taken with, so
+`--attach`, `--net` and `--persist` are refused beside it, and `vm.json` is not
+read.
 
 Under systemd the default `KillMode=control-group` also signals
 cloud-hypervisor and the file servers, which have no graceful stop: use

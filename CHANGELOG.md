@@ -17,7 +17,26 @@
 - `run --stop-timeout SECS` (default 60): SIGTERM or SIGINT asks the command
   to finish, then stops the VM with its disks flushed. Exit 0 if the command
   finished in time, 143 if not.
-- `hanzo-vm capabilities` adds `net_tap` and `attach`.
+- A TAP guest is checked after boot: it must show the address and default
+  route it was given, or the VM is stopped and the run fails. An image from
+  before `hanzo.net` keeps the proxy's `10.0.0.2` otherwise. The NIC drops
+  frames whose source MAC is not its own.
+- Attached disks and a `--persist` root are `flock`ed for the life of the VM
+  (exclusive when writable, shared when `:ro`); a second writer is refused. A
+  writable block device is opened `O_EXCL`. A block device is attached at its
+  real size, not size 0. The block and network devices bound every guest
+  address, length and descriptor chain: a transfer past the disk, a chain that
+  loops, a queue that is not a power of two and an oversize packet end that
+  request or are dropped, never the VMM.
+- `run --mount-root DIR` holds `--mount` host paths under `DIR` (absolute and
+  canonical; `/` is allowed) instead of the current directory. Command line
+  only: `vm.json` now refuses any key it does not know, `mount_root` included.
+- `run --restore` refuses `--attach`, `--net` and `--persist`.
+- A signal before the command is watched stops the VM and removes the instance
+  directory. A closed or full stdout no longer ends the wait for the command's
+  status. A command that exits with a status other than the one the stop
+  asked for keeps it, even after a stop request.
+- `hanzo-vm capabilities` adds `net_tap`, `attach` and `mount_root`.
 
 ## 2.2.2
 

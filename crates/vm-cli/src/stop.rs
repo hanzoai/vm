@@ -71,10 +71,16 @@ impl Phase {
     }
 
     /// The status to exit with, given the command's own when it has one.
+    ///
+    /// A command asked to stop that ends the way a stopped command does, with
+    /// success, SIGTERM's own 143, or by the signal itself (the guest reports
+    /// that as -1), stopped as asked: 0. One that ends with any other status
+    /// went wrong on its way out, and says so.
     pub(crate) fn status(self, code: i32) -> i32 {
         match self {
             Phase::Live | Phase::Exited { signalled: false } => code,
-            Phase::Exited { signalled: true } => 0,
+            Phase::Exited { signalled: true } if matches!(code, 0 | -1 | STATUS) => 0,
+            Phase::Exited { signalled: true } => code,
             Phase::Draining(_) | Phase::Abandoned => STATUS,
         }
     }
@@ -126,6 +132,15 @@ pub(crate) fn drive(
 }
 
 type Sink = Box<dyn Fn() -> bool + Send>;
+type Undo = Box<dyn Fn() + Send>;
+
+#[derive(Default)]
+struct Shared {
+    /// Where stop requests go once a run is supervising.
+    sink: Mutex<Option<Sink>>,
+    /// What to undo if a stop request ends the process before that.
+    early: Mutex<Vec<Undo>>,
+}
 
 /// The signals that stop a run, taken out of the process's hands.
 ///
@@ -133,32 +148,43 @@ type Sink = Box<dyn Fn() -> bool + Send>;
 /// inherits that and none is interrupted mid-syscall (a vCPU in `KVM_RUN`
 /// would see `EINTR`); one thread waits for them. Install it before anything
 /// else starts a thread. Until a run is [forwarded](Self::forward) a signal
-/// does what it always did and ends the process; once the run is over, while
-/// the VM is stopped and its disks flushed, it is taken and ignored.
+/// ends the process as it always did, after the [`early`](Self::early) undoes
+/// have run; once the run is over, while the VM is stopped and its disks
+/// flushed, it is taken and ignored.
 pub(crate) struct Watch {
     timeout: Duration,
-    sink: Arc<Mutex<Option<Sink>>>,
+    shared: Arc<Shared>,
 }
 
 impl Watch {
     pub(crate) fn install(timeout: Duration) -> Result<Watch> {
         let set = block(&SIGNALS).context("block stop signals")?;
-        let sink: Arc<Mutex<Option<Sink>>> = Arc::default();
-        let waiting = sink.clone();
+        let shared: Arc<Shared> = Arc::default();
+        let waiting = shared.clone();
         std::thread::Builder::new()
             .name("hanzo-vm-signals".into())
-            .spawn(move || serve(set, &waiting))
+            .spawn(move || serve(set, &waiting, |signal| die(signal)))
             .context("start the stop signal thread")?;
-        Ok(Watch { timeout, sink })
+        Ok(Watch { timeout, shared })
     }
 
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
+    /// Run `undo` if a stop request arrives before the run is forwarded: the
+    /// instance directory and the VM that were started are not left behind
+    /// by the process ending. Undoes run newest first.
+    pub(crate) fn early(&self, undo: impl Fn() + Send + 'static) {
+        self.shared.early.lock().unwrap().push(Box::new(undo));
+    }
+
     /// Deliver every stop request from now on to `tx`, as `T::from(Signal)`.
+    /// The run now answers for its own cleanup, so the early undoes are dropped.
     pub(crate) fn forward<T: From<Signal> + Send + 'static>(&self, tx: Sender<T>) {
-        *self.sink.lock().unwrap() = Some(Box::new(move || tx.send(T::from(Signal)).is_ok()));
+        *self.shared.sink.lock().unwrap() =
+            Some(Box::new(move || tx.send(T::from(Signal)).is_ok()));
+        self.shared.early.lock().unwrap().clear();
     }
 }
 
@@ -179,19 +205,25 @@ fn block(signals: &[libc::c_int]) -> std::io::Result<libc::sigset_t> {
     }
 }
 
-/// Wait for the signals in `set` and hand each to the sink, if there is one.
-fn serve(set: libc::sigset_t, sink: &Mutex<Option<Sink>>) {
+/// Wait for the signals in `set` and hand each to the sink. With no sink yet,
+/// run the early undoes and then `end` the process.
+fn serve(set: libc::sigset_t, shared: &Shared, end: impl Fn(libc::c_int)) {
     loop {
         let mut signal = 0;
         // SAFETY: `set` was initialised by `block`; `signal` is a valid out-pointer.
         if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
             return;
         }
-        match &*sink.lock().unwrap() {
+        match &*shared.sink.lock().unwrap() {
             Some(send) => {
                 send();
             }
-            None => die(signal),
+            None => {
+                for undo in shared.early.lock().unwrap().iter().rev() {
+                    undo();
+                }
+                end(signal);
+            }
         }
     }
 }
@@ -323,10 +355,16 @@ mod tests {
         assert_eq!(Phase::Exited { signalled: false }.status(0), 0);
         assert_eq!(Phase::Exited { signalled: false }.status(7), 7);
         assert_eq!(Phase::Live.status(0), 0);
-        // Asked, and it stopped inside the timeout: success, even if the
-        // command reports 143 or 1 for having been interrupted.
-        assert_eq!(Phase::Exited { signalled: true }.status(143), 0);
-        assert_eq!(Phase::Exited { signalled: true }.status(1), 0);
+        // Asked, and it stopped inside the timeout: success, however a
+        // stopped command reports it: 0, SIGTERM's 143, or -1 for the signal.
+        for stopped in [0, 143, -1] {
+            assert_eq!(Phase::Exited { signalled: true }.status(stopped), 0);
+        }
+        // Asked, and it ended any other way: its own status, which says it
+        // went wrong on the way out.
+        for failed in [1, 2, 7, 137, 255] {
+            assert_eq!(Phase::Exited { signalled: true }.status(failed), failed);
+        }
         // Asked, and it did not.
         assert_eq!(Phase::Abandoned.status(0), 143);
         assert_eq!(Phase::Draining(now).status(0), 143);
@@ -388,37 +426,84 @@ mod tests {
         assert_eq!(waits, [None]);
     }
 
-    /// A signal sent to the waiting thread reaches the run as an event,
-    /// and not as the signal's default effect on the process.
-    #[test]
-    fn a_signal_reaches_the_run_through_the_waiting_thread() {
-        struct Note;
-        impl From<Signal> for Note {
-            fn from(_: Signal) -> Note {
-                Note
-            }
+    struct Note;
+
+    impl From<Signal> for Note {
+        fn from(_: Signal) -> Note {
+            Note
         }
-        let (tx, rx) = mpsc::channel::<Note>();
+    }
+
+    /// A thread waiting on SIGUSR2 as `Watch::install` starts one waiting on
+    /// SIGTERM and SIGINT, with `end` where the process would end. It has a
+    /// thread of its own: the block applies to it and what it starts, not to
+    /// the rest of the test process.
+    fn waiter(
+        shared: &Arc<Shared>,
+        end: impl Fn(libc::c_int) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
         let (ready_tx, ready_rx) = mpsc::channel();
-        let sink: Arc<Mutex<Option<Sink>>> = Arc::default();
-        let waiting = sink.clone();
-        // A thread of its own: the block applies to it and what it starts,
-        // not to the rest of the test process.
-        let waiter = std::thread::spawn(move || {
+        let waiting = shared.clone();
+        let handle = std::thread::spawn(move || {
             let set = block(&[libc::SIGUSR2]).unwrap();
             ready_tx.send(()).unwrap();
-            serve(set, &waiting);
+            serve(set, &waiting, end);
         });
         ready_rx.recv().unwrap();
-        *sink.lock().unwrap() = Some(Box::new(move || tx.send(Note).is_ok()));
-        // SAFETY: the thread is running and SIGUSR2 is blocked in it, so the
-        // signal waits there for `sigwait` and is delivered to nothing else.
+        handle
+    }
+
+    /// SAFETY: the thread is running and SIGUSR2 is blocked in it, so the
+    /// signal waits there for `sigwait` and is delivered to nothing else.
+    fn signal(thread: &std::thread::JoinHandle<()>) {
         assert_eq!(
-            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR2) },
+            unsafe { libc::pthread_kill(thread.as_pthread_t(), libc::SIGUSR2) },
             0
         );
-        rx.recv_timeout(Duration::from_secs(10))
+    }
+
+    /// A signal sent to the waiting thread reaches the run as an event, and
+    /// neither undoes what was started nor ends the process.
+    #[test]
+    fn a_signal_reaches_the_run_through_the_waiting_thread() {
+        let shared: Arc<Shared> = Arc::default();
+        let watch = Watch {
+            timeout: SECS,
+            shared: shared.clone(),
+        };
+        let (note_tx, note_rx) = mpsc::channel::<Note>();
+        let (log_tx, log_rx) = mpsc::channel::<&'static str>();
+        let undo_tx = log_tx.clone();
+        watch.early(move || undo_tx.send("undo").unwrap());
+        watch.forward(note_tx);
+        let thread = waiter(&shared, move |_| log_tx.send("end").unwrap());
+        signal(&thread);
+        note_rx
+            .recv_timeout(Duration::from_secs(10))
             .expect("the signal became an event");
+        assert!(log_rx.try_recv().is_err(), "nothing was undone or ended");
+    }
+
+    /// Before a run is forwarded, a signal undoes what the run had started,
+    /// newest first, and then ends the process as it always did.
+    #[test]
+    fn a_signal_before_a_run_undoes_what_was_started_and_then_ends() {
+        let shared: Arc<Shared> = Arc::default();
+        let watch = Watch {
+            timeout: SECS,
+            shared: shared.clone(),
+        };
+        let (log_tx, log_rx) = mpsc::channel::<&'static str>();
+        for name in ["instance", "vm"] {
+            let tx = log_tx.clone();
+            watch.early(move || tx.send(name).unwrap());
+        }
+        let thread = waiter(&shared, move |_| log_tx.send("end").unwrap());
+        signal(&thread);
+        let order: Vec<_> = (0..3)
+            .map(|_| log_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        assert_eq!(order, ["vm", "instance", "end"]);
     }
 
     /// The VMM, the file servers and every helper are children of this

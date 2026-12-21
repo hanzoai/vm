@@ -5,7 +5,11 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde::Deserialize;
 
+/// A key this struct does not name is refused, not skipped: a setting the
+/// command line alone may make (`--mount-root`) must not look honored in a
+/// file that cannot make it.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub cpus: Option<usize>,
     pub memory: Option<u64>,
@@ -317,6 +321,14 @@ mod tests {
 
         let empty = rejection(r#"{"secrets":{"GH":{"command":[],"hosts":["api.github.com"]}}}"#);
         assert!(empty.contains("empty"), "{empty}");
+    }
+
+    #[test]
+    fn a_config_cannot_set_the_mount_root() {
+        let err = rejection(r#"{"mount_root":"/"}"#);
+        assert!(err.contains("unknown field `mount_root`"), "{err}");
+        let err = rejection(r#"{"mounts":["./src:/workspace"],"mountroot":"/"}"#);
+        assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]

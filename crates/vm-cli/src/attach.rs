@@ -7,7 +7,8 @@
 //! then `vm.json`).
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 
 use anyhow::{bail, Context, Result};
 use vm::Disk;
@@ -102,6 +103,56 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
         (false, false) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
     }
+}
+
+/// Hold `path` against every other `hanzo-vm`: alone if the guest writes it,
+/// with other readers if it is read-only. The hold lasts as long as the file
+/// that is returned, so it is kept for the whole life of the VM and goes with
+/// the process however it ends. A VM that would write a disk another holds, or
+/// read one another writes, is refused here; two guests mounting one ext4
+/// corrupt it.
+///
+/// The lock is advisory and keeps out only those that ask for it. A block
+/// device written is also opened exclusively, which the kernel refuses while
+/// the device is mounted or held by anything else that opened it so.
+pub(crate) fn lock(path: &str, read_only: bool) -> Result<File> {
+    let block = std::fs::metadata(path)
+        .with_context(|| format!("cannot lock {path}"))?
+        .file_type()
+        .is_block_device();
+    let mut open = OpenOptions::new();
+    open.read(true).write(!read_only);
+    if block && !read_only {
+        open.custom_flags(libc::O_EXCL);
+    }
+    let file = open.open(path).with_context(|| {
+        if block && !read_only {
+            format!("cannot open {path} exclusively: it is mounted or in use")
+        } else {
+            format!("cannot open {path}")
+        }
+    })?;
+    let how = if read_only {
+        libc::LOCK_SH
+    } else {
+        libc::LOCK_EX
+    };
+    // SAFETY: the descriptor is open for as long as `file` is.
+    if unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            bail!(
+                "{path} is in use by another VM: {}",
+                if read_only {
+                    "it is written there, so it cannot be attached here"
+                } else {
+                    "a disk the guest writes is held by one VM alone"
+                }
+            );
+        }
+        return Err(err).with_context(|| format!("cannot lock {path}"));
+    }
+    Ok(file)
 }
 
 /// Refuse a disk that is also the one the VM boots from: the guest would hold
@@ -298,6 +349,44 @@ mod tests {
             assert!(err.contains("append :ro to attach it read-only"), "{err}");
         }
         assert!(resolve(&args(&["--attach", &format!("{a}:ro")]), &Config::default()).is_ok());
+    }
+
+    #[test]
+    fn a_disk_written_by_one_vm_is_held_against_every_other() {
+        let dir = TempDir::new().unwrap();
+        let path = disk(&dir, "a.img");
+        let held = lock(&path, false).unwrap();
+        for read_only in [false, true] {
+            let err = format!("{:#}", lock(&path, read_only).err().expect("refused"));
+            assert!(err.contains("in use by another VM"), "{err}");
+        }
+        drop(held);
+        // Letting go frees it, to a writer again.
+        drop(lock(&path, false).unwrap());
+    }
+
+    #[test]
+    fn a_disk_read_by_several_vms_is_held_against_a_writer() {
+        let dir = TempDir::new().unwrap();
+        let path = disk(&dir, "a.img");
+        let first = lock(&path, true).unwrap();
+        let second = lock(&path, true).unwrap();
+        let err = format!("{:#}", lock(&path, false).err().expect("refused"));
+        assert!(err.contains("in use by another VM"), "{err}");
+        drop(first);
+        assert!(lock(&path, false).is_err(), "one reader still holds it");
+        drop(second);
+        lock(&path, false).unwrap();
+    }
+
+    #[test]
+    fn a_lock_is_a_property_of_the_disk_not_of_the_path_to_it() {
+        let dir = TempDir::new().unwrap();
+        let path = disk(&dir, "a.img");
+        let link = dir.path().join("link.img");
+        symlink(&path, &link).unwrap();
+        let _held = lock(&path, false).unwrap();
+        assert!(lock(link.to_str().unwrap(), false).is_err());
     }
 
     #[test]

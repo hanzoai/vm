@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::IsTerminal;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
@@ -92,6 +93,27 @@ pub(crate) struct PreparedVm {
     pub persist: bool,
     /// Resolve the disk backend once, before touching a persistent disk.
     pub use_cas: bool,
+    /// The holds on every disk that outlives the run: kept open so that no
+    /// other VM takes them, released when the process ends.
+    #[allow(dead_code)]
+    pub locks: Vec<std::fs::File>,
+}
+
+impl PreparedVm {
+    /// The working copy a run throws away. A persistent disk and the shared
+    /// source image are never it.
+    pub(crate) fn scratch(&self) -> Option<String> {
+        (!self.persist && self.work_rootfs != self.plan.source_rootfs)
+            .then(|| self.work_rootfs.clone())
+    }
+}
+
+/// Remove what a run leaves behind: its throwaway disk and instance directory.
+pub(crate) fn clean(scratch: Option<&str>, instance_dir: &str) {
+    if let Some(path) = scratch {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(instance_dir);
 }
 
 /// A prepared VM answers for its plan: `prepared.cpus` is the plan's, and
@@ -177,8 +199,8 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         mounts.push(mc);
     }
 
-    if !mounts.is_empty() {
-        validate_mounts(&mounts, allow_host_writes)?;
+    if !mounts.is_empty() || vm.mount_root.is_some() {
+        validate_mounts(&mounts, allow_host_writes, vm.mount_root.as_deref())?;
     }
 
     let data_dir = vm::default_data_dir();
@@ -297,6 +319,12 @@ pub(crate) fn prepare_vm_with_persist(
             "persistent disk",
         )?;
     }
+    // Each attached disk is held before anything is created: a disk another
+    // VM has is refused here, with nothing left behind.
+    let mut locks = Vec::new();
+    for disk in &plan.attach {
+        locks.push(attach::lock(&disk.path, disk.read_only)?);
+    }
     let use_cas = disk_backend(
         plan.cas_index.is_some(),
         &std::env::var("HANZO_VM_STORAGE").unwrap_or_default(),
@@ -328,6 +356,7 @@ pub(crate) fn prepare_vm_with_persist(
     //   - x86_64 (vm-ch): creates a 256 KiB qcow2 v3 thin overlay backed by source_rootfs
     if plan.cas_index.is_none() {
         if persist && std::path::Path::new(&work_rootfs).exists() {
+            locks.push(attach::lock(&work_rootfs, false)?);
             stamp::require(&work_rootfs, &format!("persistent disk {}", work_rootfs))?;
             if verbose {
                 eprintln!("hanzo-vm: reusing persistent disk {}", work_rootfs);
@@ -344,6 +373,7 @@ pub(crate) fn prepare_vm_with_persist(
             clone_rootfs(&plan.source_rootfs, &mut work_rootfs, !persist, target)?;
             if persist {
                 stamp::grant(&work_rootfs)?;
+                locks.push(attach::lock(&work_rootfs, false)?);
             }
             // The clone is a fresh vnode: its pages are cold even when the source
             // is cached, and the guest's root mount pays for that in disk reads.
@@ -387,6 +417,7 @@ pub(crate) fn prepare_vm_with_persist(
         discard_disk: discard && !persist,
         persist,
         use_cas,
+        locks,
     })
 }
 
@@ -648,6 +679,31 @@ pub(crate) fn start_networking(
     Ok((Some(vm_fd), Some(handle), zt_guard))
 }
 
+/// Refuse a guest that did not take the network it was given: the VM is
+/// stopped and its disks kept before the refusal is returned.
+pub(crate) fn require_net(prepared: &PreparedVm, sandbox: &Sandbox) -> Result<()> {
+    let Some(tap) = &prepared.net else {
+        return Ok(());
+    };
+    if let Err(refusal) = net::verify(sandbox, tap) {
+        let _ = sandbox.stop();
+        let _ = keep_disks(prepared);
+        return Err(refusal);
+    }
+    Ok(())
+}
+
+/// A stop request that arrives while the VM is booting, before the command is
+/// being watched, stops the VM before the process ends.
+pub(crate) fn stop_early(watch: Option<&stop::Watch>, sandbox: &Arc<Sandbox>) {
+    if let Some(watch) = watch {
+        let sandbox = sandbox.clone();
+        watch.early(move || {
+            let _ = sandbox.stop();
+        });
+    }
+}
+
 /// Boot the VM and run `command` in it. With a `watch`, SIGTERM and SIGINT end
 /// the command gracefully (see [`stop`]); without one they act as they always
 /// have.
@@ -672,13 +728,14 @@ pub(crate) fn run_command(
     let nbd_uri = nbd_handle.as_ref().map(|h| h.uri());
     trace_boot("proxy + storage ready");
 
-    let sandbox = build_sandbox(prepared, false, vm_fd, nbd_uri.as_deref())?;
+    let sandbox = Arc::new(build_sandbox(prepared, false, vm_fd, nbd_uri.as_deref())?);
     if prepared.verbose {
         eprintln!("hanzo-vm: VM created and validated successfully");
     }
     trace_boot("sandbox built + validated");
 
     sandbox.start()?;
+    stop_early(watch, &sandbox);
     if prepared.verbose {
         eprintln!("hanzo-vm: VM started, waiting for guest...");
     }
@@ -695,6 +752,7 @@ pub(crate) fn run_command(
     if std::env::var("HANZO_VM_BOOT_TRACE").is_ok() && sandbox.wait_ready().is_ok() {
         trace_boot("guest vsock ready");
     }
+    require_net(prepared, &sandbox)?;
 
     let _fwd = if !prepared.forwards.is_empty() {
         Some(sandbox.start_port_forwarding(&prepared.forwards)?)
@@ -1026,7 +1084,16 @@ fn parse_mount_spec(s: &str) -> Result<MountConfig> {
     parse_mount_parts(&host_path, guest, mode)
 }
 
-fn validate_mounts(mounts: &[MountConfig], allow_host_writes: bool) -> Result<()> {
+/// Mounts stay inside `--mount-root` when it is given, else inside the
+/// current directory.
+fn validate_mounts(
+    mounts: &[MountConfig],
+    allow_host_writes: bool,
+    mount_root: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Some(root) = mount_root {
+        return validate_mounts_in_root(mounts, allow_host_writes, root);
+    }
     let cwd = std::env::current_dir().context("failed to determine current working directory")?;
     let cwd =
         std::fs::canonicalize(&cwd).context("failed to canonicalize current working directory")?;
@@ -1044,7 +1111,57 @@ fn validate_mounts_with_cwd(
              Change to a project directory first."
         );
     }
+    contain(
+        mounts,
+        allow_host_writes,
+        cwd,
+        "the current working directory",
+        "CWD",
+    )
+}
 
+/// The root is a directory the caller named outright: absolute, and already
+/// the path the filesystem resolves it to, so no link or `..` stands between
+/// what was typed and what is allowed. `/` passes here and only here.
+fn validate_mounts_in_root(
+    mounts: &[MountConfig],
+    allow_host_writes: bool,
+    root: &std::path::Path,
+) -> Result<()> {
+    if !root.is_absolute() {
+        bail!("--mount-root '{}' is not an absolute path", root.display());
+    }
+    let real = std::fs::canonicalize(root)
+        .with_context(|| format!("--mount-root '{}' cannot be used", root.display()))?;
+    if real.as_path() != root {
+        bail!(
+            "--mount-root '{}' is not canonical: it resolves to '{}'",
+            root.display(),
+            real.display()
+        );
+    }
+    if !real.is_dir() {
+        bail!("--mount-root '{}' is not a directory", root.display());
+    }
+    contain(
+        mounts,
+        allow_host_writes,
+        &real,
+        "the mount root",
+        "the mount root",
+    )
+}
+
+/// Every mount lies inside `root` (`name` says what that is, `short` is how
+/// the refusal calls it), is not `/` itself, and is read-only unless host
+/// writes were allowed.
+fn contain(
+    mounts: &[MountConfig],
+    allow_host_writes: bool,
+    root: &std::path::Path,
+    name: &str,
+    short: &str,
+) -> Result<()> {
     for mc in mounts {
         let host = std::path::Path::new(&mc.host_path);
 
@@ -1052,12 +1169,14 @@ fn validate_mounts_with_cwd(
             bail!("mounting '/' as a host path is not allowed. Mount a specific subdirectory instead.");
         }
 
-        if !host.starts_with(cwd) {
+        if !host.starts_with(root) {
             bail!(
-                "mount host path '{}' is outside the current working directory '{}'. \
-                 Only paths within CWD can be mounted.",
+                "mount host path '{}' is outside {} '{}'. \
+                 Only paths within {} can be mounted.",
                 mc.host_path,
-                cwd.display()
+                name,
+                root.display(),
+                short
             );
         }
 
@@ -1309,6 +1428,7 @@ mod tests {
             discard_disk: false,
             persist: true,
             use_cas: false,
+            locks: Vec::new(),
         };
         // The persistent root and the writable disk are flushed; the
         // read-only one is not touched, so its absence is not the host's concern.
@@ -1471,6 +1591,125 @@ mod tests {
         }];
         let err = validate_mounts_with_cwd(&mounts, false, std::path::Path::new("/")).unwrap_err();
         assert!(err.to_string().contains("current working directory is '/'"));
+    }
+
+    fn mount_of(host: &str, read_only: bool) -> Vec<MountConfig> {
+        vec![MountConfig {
+            host_path: host.to_string(),
+            guest_path: "/data".to_string(),
+            read_only,
+        }]
+    }
+
+    fn refused_in_root(mounts: &[MountConfig], allow: bool, root: &std::path::Path) -> String {
+        format!(
+            "{:#}",
+            validate_mounts_in_root(mounts, allow, root)
+                .err()
+                .expect("refused")
+        )
+    }
+
+    #[test]
+    fn mount_root_slash_allows_an_absolute_host_path() {
+        use clap::Parser;
+        let slash = std::path::Path::new("/");
+        validate_mounts_in_root(&mount_of("/usr", true), false, slash).unwrap();
+        // The flag moves the root; the current directory stays out of it.
+        let parsed = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--mount-root",
+            "/",
+            "--mount",
+            "/usr:/data",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(vm.mount_root.as_deref(), Some(slash));
+        validate_mounts(&mount_of("/usr", true), false, vm.mount_root.as_deref()).unwrap();
+    }
+
+    #[test]
+    fn a_mount_root_holds_every_mount_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let inside = root.join("data");
+        std::fs::create_dir(&inside).unwrap();
+        validate_mounts_in_root(&mount_of(inside.to_str().unwrap(), true), false, &root).unwrap();
+        validate_mounts_in_root(&mount_of(root.to_str().unwrap(), true), false, &root).unwrap();
+
+        let outside = refused_in_root(&mount_of("/usr", true), false, &root);
+        assert!(outside.contains("outside the mount root"), "{outside}");
+        let parent = root.parent().unwrap().to_str().unwrap().to_string();
+        let above = refused_in_root(&mount_of(&parent, true), false, &root);
+        assert!(above.contains("outside the mount root"), "{above}");
+    }
+
+    #[test]
+    fn a_mount_root_still_needs_host_writes_for_a_writable_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let host = root.to_str().unwrap();
+        let refused = refused_in_root(&mount_of(host, false), false, &root);
+        assert!(refused.contains("--allow-host-writes"), "{refused}");
+        validate_mounts_in_root(&mount_of(host, false), true, &root).unwrap();
+        let slash = std::path::Path::new("/");
+        let refused = refused_in_root(&mount_of("/usr", false), false, slash);
+        assert!(refused.contains("--allow-host-writes"), "{refused}");
+    }
+
+    #[test]
+    fn the_whole_filesystem_is_never_a_mount() {
+        let slash = std::path::Path::new("/");
+        let refused = refused_in_root(&mount_of("/", true), true, slash);
+        assert!(refused.contains("mounting '/'"), "{refused}");
+    }
+
+    #[test]
+    fn a_mount_root_must_be_absolute_and_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        std::fs::write(root.join("file"), b"x").unwrap();
+        let mounts = mount_of(root.to_str().unwrap(), true);
+
+        let relative = refused_in_root(&mounts, false, std::path::Path::new("usr"));
+        assert!(relative.contains("not an absolute path"), "{relative}");
+        let dots = root.join("real").join("..").join("real");
+        let dotted = refused_in_root(&mounts, false, &dots);
+        assert!(dotted.contains("not canonical"), "{dotted}");
+        let link = refused_in_root(&mounts, false, &root.join("link"));
+        assert!(link.contains("not canonical"), "{link}");
+        let file = refused_in_root(&mounts, false, &root.join("file"));
+        assert!(file.contains("not a directory"), "{file}");
+        let missing = refused_in_root(&mounts, false, &root.join("absent"));
+        assert!(missing.contains("cannot be used"), "{missing}");
+    }
+
+    #[test]
+    fn without_a_mount_root_the_current_directory_still_rules() {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = std::fs::canonicalize(cwd).unwrap();
+        validate_mounts(&mount_of(cwd.to_str().unwrap(), true), false, None).unwrap();
+        let err = validate_mounts(&mount_of("/", true), false, None).unwrap_err();
+        assert!(err.to_string().contains("mounting '/'"));
+        let outside = validate_mounts_with_cwd(
+            &mount_of("/tmp", true),
+            false,
+            std::path::Path::new("/Users/testuser/project"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            outside,
+            "mount host path '/tmp' is outside the current working directory \
+             '/Users/testuser/project'. Only paths within CWD can be mounted."
+        );
     }
 
     #[test]

@@ -298,6 +298,13 @@ pub struct VirtioQueueState {
 }
 
 impl VirtioQueueState {
+    /// Whether the size the driver wrote is one a ring can have: a power of
+    /// two, at least one and at most the device's maximum. Ring indices are
+    /// taken modulo it, so a size of zero is a division by zero.
+    fn sized(&self) -> bool {
+        self.size != 0 && self.size <= self.max_size && self.size.is_power_of_two()
+    }
+
     fn new(max_size: u16) -> Self {
         VirtioQueueState {
             max_size,
@@ -443,7 +450,7 @@ impl MmioDevice for VirtioMmioDevice {
             }
             VIRTIO_MMIO_QUEUE_READY => {
                 if let Some(q) = self.selected_queue_mut() {
-                    q.ready = val == 1;
+                    q.ready = val == 1 && q.sized();
                 }
             }
             VIRTIO_MMIO_QUEUE_NOTIFY => {
@@ -581,6 +588,13 @@ pub fn write_used(
 // ===========================================================================
 
 use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom};
+
+/// The most one data descriptor of a block request may carry. Linux merges
+/// contiguous pages into one segment up to its request limit (1.25 MiB by
+/// default); this is far above that and far below what a guest could ask the
+/// host to allocate.
+const MAX_BLOCK_IO: usize = 16 << 20;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
@@ -613,7 +627,9 @@ impl BlockBackend {
     ) -> std::io::Result<Self> {
         let open_rw = !read_only && !ephemeral_cow;
         let disk = OpenOptions::new().read(true).write(open_rw).open(path)?;
-        let disk_len = disk.metadata()?.len();
+        // A block device has no length in its metadata; seeking to the end
+        // is the size of a file and of a device alike.
+        let disk_len = (&disk).seek(SeekFrom::End(0))?;
         let capacity = disk_len / 512;
         Ok(BlockBackend {
             disk,
@@ -731,6 +747,11 @@ impl BlockBackend {
     }
 
     /// Serve every request the guest has queued.
+    ///
+    /// The guest is not trusted. A transfer that would run past the end of
+    /// the disk, whose offset does not fit, or whose data descriptor is
+    /// bigger than `MAX_BLOCK_IO` is an IOERR; a chain longer than the queue
+    /// (a loop) is cut off.
     fn drain(&mut self, q: &mut VirtioQueueState, mem: &GuestMemoryMmap) {
         let current_avail = avail_idx(mem, q.avail_addr);
 
@@ -742,7 +763,7 @@ impl BlockBackend {
                 .read_obj::<u32>(GuestAddress(header_desc.addr))
                 .unwrap_or(u32::MAX);
             let sector = mem
-                .read_obj::<u64>(GuestAddress(header_desc.addr + 8))
+                .read_obj::<u64>(GuestAddress(header_desc.addr.wrapping_add(8)))
                 .unwrap_or(0);
 
             // Walk the descriptor chain inline — no Vec allocation.
@@ -750,7 +771,7 @@ impl BlockBackend {
             // A flush has no data descriptor; any type this device does not
             // serve is answered UNSUPP, which is not a failed transfer.
             let transfer = matches!(req_type, VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT);
-            let mut disk_offset = sector * 512;
+            let mut disk_offset = sector.checked_mul(512);
             let mut total_data_len: u32 = 0;
             let mut status = match req_type {
                 VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT => VIRTIO_BLK_S_OK,
@@ -763,8 +784,15 @@ impl BlockBackend {
             let mut status_addr: Option<u64> = None;
             let mut next = header_desc.next;
             let mut has_next = header_desc.flags & VRING_DESC_F_NEXT != 0;
+            let mut walked = 0u16;
 
             while has_next {
+                walked += 1;
+                if walked > q.size {
+                    // A chain cannot be longer than the queue: this one loops.
+                    status = VIRTIO_BLK_S_IOERR;
+                    break;
+                }
                 let desc = read_desc(mem, q.desc_addr, next);
                 let is_last = desc.flags & VRING_DESC_F_NEXT == 0;
 
@@ -772,34 +800,44 @@ impl BlockBackend {
                     status_addr = Some(desc.addr);
                 } else if transfer && status == VIRTIO_BLK_S_OK {
                     let len = desc.len as usize;
-                    let mut scratch = std::mem::take(&mut self.buf);
-                    if scratch.len() < len {
-                        scratch.resize(len, 0);
-                    }
-                    let buf = &mut scratch[..len];
+                    let span = disk_offset
+                        .and_then(|at| at.checked_add(u64::from(desc.len)).map(|end| (at, end)));
+                    match span {
+                        Some((at, end)) if len <= MAX_BLOCK_IO && end <= self.capacity * 512 => {
+                            let mut scratch = std::mem::take(&mut self.buf);
+                            if scratch.len() < len {
+                                scratch.resize(len, 0);
+                            }
+                            let buf = &mut scratch[..len];
 
-                    match req_type {
-                        VIRTIO_BLK_T_IN => {
-                            if self.read_bytes(disk_offset, buf).is_err() {
-                                status = VIRTIO_BLK_S_IOERR;
-                            } else {
-                                let _ = mem.write_slice(buf, GuestAddress(desc.addr));
+                            match req_type {
+                                VIRTIO_BLK_T_IN => {
+                                    if self.read_bytes(at, buf).is_err() {
+                                        status = VIRTIO_BLK_S_IOERR;
+                                    } else {
+                                        let _ = mem.write_slice(buf, GuestAddress(desc.addr));
+                                    }
+                                }
+                                VIRTIO_BLK_T_OUT if !self.read_only => {
+                                    if mem.read_slice(buf, GuestAddress(desc.addr)).is_err()
+                                        || self.write_bytes(at, buf).is_err()
+                                    {
+                                        status = VIRTIO_BLK_S_IOERR;
+                                    }
+                                }
+                                _ => {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                }
                             }
+                            self.buf = scratch;
+                            disk_offset = Some(end);
                         }
-                        VIRTIO_BLK_T_OUT if !self.read_only => {
-                            if mem.read_slice(buf, GuestAddress(desc.addr)).is_err()
-                                || self.write_bytes(disk_offset, buf).is_err()
-                            {
-                                status = VIRTIO_BLK_S_IOERR;
-                            }
-                        }
-                        _ => {
-                            status = VIRTIO_BLK_S_IOERR;
-                        }
+                        _ => status = VIRTIO_BLK_S_IOERR,
                     }
-                    self.buf = scratch;
-                    disk_offset += len as u64;
-                    total_data_len += desc.len;
+                    match total_data_len.checked_add(desc.len) {
+                        Some(total) => total_data_len = total,
+                        None => status = VIRTIO_BLK_S_IOERR,
+                    }
                 }
 
                 next = desc.next;
@@ -815,7 +853,7 @@ impl BlockBackend {
                 q.size,
                 q.last_avail_idx,
                 head as u32,
-                total_data_len + 1,
+                total_data_len.saturating_add(1),
             );
             q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
         }
@@ -887,6 +925,8 @@ impl VirtioBackend for BlockBackend {
 
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_HDR_SIZE: usize = 12;
+/// The largest packet a guest may send: a frame of 65535 bytes behind its header.
+const MAX_NET_PACKET: usize = VIRTIO_NET_HDR_SIZE + 65535;
 
 pub struct NetBackend {
     fd: RawFd,
@@ -912,6 +952,12 @@ impl NetBackend {
     /// Guest to host: send every frame the guest has queued, one write each.
     /// The descriptor is a socketpair end or a TAP, so frames move with
     /// `write` and `read`, which both take; `send` and `recv` would not.
+    ///
+    /// The guest is not trusted. A chain longer than the queue (a loop) or a
+    /// packet bigger than the largest an interface carries is dropped, and so
+    /// is a frame whose source address is not the guest's own: the NIC speaks
+    /// for one address, and on a TAP that is what keeps it from speaking for
+    /// another host's.
     fn transmit(&mut self, q: &mut VirtioQueueState, mem: &GuestMemoryMmap) {
         let current_avail = avail_idx(mem, q.avail_addr);
         while q.last_avail_idx != current_avail {
@@ -919,10 +965,18 @@ impl NetBackend {
 
             let mut packet = Vec::new();
             let mut desc = read_desc(mem, q.desc_addr, head);
+            let mut walked = 0u16;
+            let mut sound = true;
             loop {
-                let mut buf = vec![0u8; desc.len as usize];
-                let _ = mem.read_slice(&mut buf, GuestAddress(desc.addr));
-                packet.extend_from_slice(&buf);
+                walked += 1;
+                let len = desc.len as usize;
+                if walked > q.size || packet.len() + len > MAX_NET_PACKET {
+                    sound = false;
+                    break;
+                }
+                let at = packet.len();
+                packet.resize(at + len, 0);
+                let _ = mem.read_slice(&mut packet[at..], GuestAddress(desc.addr));
                 if desc.flags & VRING_DESC_F_NEXT == 0 {
                     break;
                 }
@@ -931,10 +985,10 @@ impl NetBackend {
 
             // Skip virtio-net header, send raw Ethernet frame. A full host
             // queue drops the frame, as a NIC would.
-            if packet.len() > VIRTIO_NET_HDR_SIZE {
+            if sound && packet.len() > VIRTIO_NET_HDR_SIZE {
                 let frame = &packet[VIRTIO_NET_HDR_SIZE..];
-                unsafe {
-                    libc::write(self.fd, frame.as_ptr() as *const _, frame.len());
+                if frame.len() >= 14 && frame[6..12] == self.mac {
+                    emit(self.fd, frame);
                 }
             }
 
@@ -1048,6 +1102,24 @@ impl Drop for NetBackend {
     }
 }
 
+/// Put one frame on `fd`. A socket takes `send`, which never raises SIGPIPE; a
+/// TAP or a pipe is not a socket and takes `write`.
+fn emit(fd: RawFd, frame: &[u8]) {
+    // SAFETY: `frame` is a valid buffer of the length given.
+    let sent = unsafe {
+        libc::send(
+            fd,
+            frame.as_ptr() as *const _,
+            frame.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSOCK) {
+        // SAFETY: as above.
+        unsafe { libc::write(fd, frame.as_ptr() as *const _, frame.len()) };
+    }
+}
+
 /// Read one frame from `fd`: a datagram from a socketpair, a whole Ethernet
 /// frame from a TAP. `None` when nothing is waiting.
 fn read_frame(fd: RawFd, buf: &mut [u8]) -> Option<usize> {
@@ -1081,7 +1153,10 @@ fn deliver(
     // Write virtio-net header (zeros) + frame
     let header = [0u8; VIRTIO_NET_HDR_SIZE];
     let _ = mem.write_slice(&header, GuestAddress(desc.addr));
-    let _ = mem.write_slice(frame, GuestAddress(desc.addr + VIRTIO_NET_HDR_SIZE as u64));
+    let _ = mem.write_slice(
+        frame,
+        GuestAddress(desc.addr.wrapping_add(VIRTIO_NET_HDR_SIZE as u64)),
+    );
 
     write_used(
         mem,
@@ -1126,6 +1201,15 @@ fn net_rx_loop(
             },
         ];
         let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+        if ret > 0 && pfds[0].revents & libc::POLLIN == 0 {
+            // The interface is gone (a TAP deleted or detached): poll would
+            // report it at once, forever, so the loop ends instead of spinning.
+            let gone = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+            if pfds[0].revents & gone != 0 {
+                eprintln!("hanzo-vm: network device closed; the guest receives nothing more");
+                return;
+            }
+        }
         if ret <= 0 || pfds[0].revents & libc::POLLIN == 0 {
             continue; // timeout, or the shutdown eventfd woke us
         }
@@ -1542,6 +1626,22 @@ mod tests {
         sector: u64,
         data: Option<&[u8]>,
     ) -> u8 {
+        request_claiming(mem, blk, q, n, req_type, sector, data, None)
+    }
+
+    /// As `request`, with the data descriptor claiming `claim` bytes whatever
+    /// buffer is behind it, as a guest that lies would.
+    #[allow(clippy::too_many_arguments)]
+    fn request_claiming(
+        mem: &GuestMemoryMmap,
+        blk: &mut BlockBackend,
+        q: &mut VirtioQueueState,
+        n: u16,
+        req_type: u32,
+        sector: u64,
+        data: Option<&[u8]>,
+        claim: Option<u32>,
+    ) -> u8 {
         let header = HEADERS + n as u64 * 0x20;
         let status = STATUS + n as u64;
         mem.write_obj(req_type, GuestAddress(header)).unwrap();
@@ -1565,7 +1665,7 @@ mod tests {
                     mem,
                     first + 1,
                     at,
-                    bytes.len() as u32,
+                    claim.unwrap_or(bytes.len() as u32),
                     VRING_DESC_F_NEXT | dir,
                     first + 2,
                 );
@@ -1848,5 +1948,199 @@ mod tests {
         assert!(!deliver(&mem, &small, &mut last, &mut used, &frame));
         assert_eq!((last, used), (0, 0));
         assert_eq!(used_idx(&mem), 0);
+    }
+
+    #[test]
+    fn capacity_is_the_size_of_the_file_in_sectors() {
+        // A block device reports no length in its metadata, so the size is
+        // found by seeking to the end, which is what this checks on a file.
+        let path = scratch("capacity", (3 << 20) + 700);
+        let blk = BlockBackend::new_with_mode(&path, false, false).unwrap();
+        assert_eq!(blk.disk_len, (3 << 20) + 700);
+        assert_eq!(blk.capacity, (3 << 20) / 512 + 1);
+        assert_eq!(blk.config_read(0), blk.capacity as u32);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_transfer_past_the_end_of_the_disk_is_an_io_error_and_changes_nothing() {
+        let path = scratch("bounds", 1 << 20);
+        let sectors = (1u64 << 20) / 512;
+        let mut blk = BlockBackend::new_with_mode(&path, false, false).unwrap();
+        let (mem, mut q) = (memory(), queue());
+        let chunk = [0xa5u8; 1024];
+
+        // The last two sectors fit; one sector further does not.
+        let ok = request(
+            &mem,
+            &mut blk,
+            &mut q,
+            0,
+            VIRTIO_BLK_T_OUT,
+            sectors - 2,
+            Some(&chunk),
+        );
+        let straddle = request(
+            &mem,
+            &mut blk,
+            &mut q,
+            1,
+            VIRTIO_BLK_T_OUT,
+            sectors - 1,
+            Some(&chunk),
+        );
+        let beyond = request(
+            &mem,
+            &mut blk,
+            &mut q,
+            2,
+            VIRTIO_BLK_T_OUT,
+            sectors,
+            Some(&chunk),
+        );
+        let read_past = request(
+            &mem,
+            &mut blk,
+            &mut q,
+            3,
+            VIRTIO_BLK_T_IN,
+            sectors - 1,
+            Some(&chunk),
+        );
+        assert_eq!(
+            (ok, straddle, beyond, read_past),
+            (
+                VIRTIO_BLK_S_OK,
+                VIRTIO_BLK_S_IOERR,
+                VIRTIO_BLK_S_IOERR,
+                VIRTIO_BLK_S_IOERR
+            )
+        );
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(on_disk.len(), 1 << 20, "the file did not grow");
+        assert_eq!(&on_disk[(1 << 20) - 1024..], &chunk[..]);
+        assert!(on_disk[..(1 << 20) - 1024].iter().all(|&b| b == 0));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_sector_number_that_overflows_is_an_io_error() {
+        let path = scratch("overflow", 1 << 20);
+        let mut blk = BlockBackend::new_with_mode(&path, false, false).unwrap();
+        let (mem, mut q) = (memory(), queue());
+        for (n, sector) in [u64::MAX / 512 + 1, u64::MAX, u64::MAX / 512]
+            .into_iter()
+            .enumerate()
+        {
+            let status = request(
+                &mem,
+                &mut blk,
+                &mut q,
+                n as u16,
+                VIRTIO_BLK_T_IN,
+                sector,
+                Some(&[0u8; 512]),
+            );
+            assert_eq!(status, VIRTIO_BLK_S_IOERR, "sector {sector}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_data_descriptor_bigger_than_any_request_is_an_io_error_and_allocates_nothing() {
+        let path = scratch("oversize", 1 << 20);
+        let mut blk = BlockBackend::new_with_mode(&path, false, false).unwrap();
+        let (mem, mut q) = (memory(), queue());
+        let before = blk.buf.len();
+        // Claims 4 GiB - 1 behind a 512-byte buffer.
+        let status = request_claiming(
+            &mem,
+            &mut blk,
+            &mut q,
+            0,
+            VIRTIO_BLK_T_IN,
+            0,
+            Some(&[0u8; 512]),
+            Some(u32::MAX),
+        );
+        assert_eq!(status, VIRTIO_BLK_S_IOERR);
+        assert_eq!(blk.buf.len(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_descriptor_chain_that_loops_ends_instead_of_hanging() {
+        let path = scratch("loop", 1 << 20);
+        let mut blk = BlockBackend::new_with_mode(&path, false, false).unwrap();
+        let (mem, mut q) = (memory(), queue());
+        mem.write_obj(VIRTIO_BLK_T_IN, GuestAddress(HEADERS))
+            .unwrap();
+        mem.write_obj(0u64, GuestAddress(HEADERS + 8)).unwrap();
+        // Descriptor 0 chains to itself, so no status descriptor is ever reached.
+        desc(&mem, 0, HEADERS, 16, VRING_DESC_F_NEXT, 0);
+        post(&mem, 0, 0);
+        blk.drain(&mut q, &mem);
+        assert_eq!(used_idx(&mem), 1, "the request was completed");
+        assert_eq!(q.last_avail_idx, 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_ring_has_a_size_a_ring_can_have() {
+        let sized = |size| VirtioQueueState { size, ..queue() }.sized();
+        assert!(!sized(0), "zero is a division by zero");
+        assert!(!sized(3) && !sized(12) && !sized(17));
+        assert!(!sized(32), "above the device's maximum of 16");
+        assert!(sized(1) && sized(2) && sized(8) && sized(16));
+    }
+
+    #[test]
+    fn a_frame_from_another_address_never_leaves_the_guest() {
+        let (vm_end, host_end) = socketpair();
+        nonblocking(&vm_end);
+        nonblocking(&host_end);
+        let mut net = NetBackend::new(vm_end.as_raw_fd(), [2, 0, 0, 0, 0, 1]);
+        let mem = memory();
+
+        let mut spoofed = ethernet(0x11, 64);
+        spoofed[6..12].copy_from_slice(&[0x02, 0xde, 0xad, 0xbe, 0xef, 0x01]);
+        guest_sends(&mut net, &mem, &spoofed);
+        let mut got = [0u8; 2048];
+        assert_eq!(read_frame(host_end.as_raw_fd(), &mut got), None);
+
+        // Too short to carry a source address at all.
+        guest_sends(&mut net, &mem, &[0x22u8; 10]);
+        assert_eq!(read_frame(host_end.as_raw_fd(), &mut got), None);
+
+        // Its own address goes through.
+        let own = ethernet(0x33, 64);
+        guest_sends(&mut net, &mem, &own);
+        let n = read_frame(host_end.as_raw_fd(), &mut got).expect("the guest's own frame");
+        assert_eq!(&got[..n], &own[..]);
+    }
+
+    #[test]
+    fn a_packet_too_big_or_a_chain_that_loops_is_dropped() {
+        let (vm_end, host_end) = socketpair();
+        nonblocking(&vm_end);
+        nonblocking(&host_end);
+        let mut net = NetBackend::new(vm_end.as_raw_fd(), [2, 0, 0, 0, 0, 1]);
+        let mem = memory();
+        let mut got = [0u8; 2048];
+
+        // One descriptor claiming more than any packet can be.
+        let mut q = queue();
+        desc(&mem, 0, DATA, (MAX_NET_PACKET + 1) as u32, 0, 0);
+        post(&mem, 0, 0);
+        net.transmit(&mut q, &mem);
+        assert_eq!(used_idx(&mem), 1);
+        assert_eq!(read_frame(host_end.as_raw_fd(), &mut got), None);
+
+        // A descriptor that chains to itself.
+        let mut q = queue();
+        desc(&mem, 0, DATA, 16, VRING_DESC_F_NEXT, 0);
+        post(&mem, 0, 0);
+        net.transmit(&mut q, &mem);
+        assert_eq!(read_frame(host_end.as_raw_fd(), &mut got), None);
     }
 }

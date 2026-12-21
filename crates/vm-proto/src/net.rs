@@ -40,16 +40,27 @@ impl Net {
         if !usable(addr) {
             return Err(format!("{addr} cannot be a guest address"));
         }
+        if !usable(gw) || gw == addr {
+            return Err(format!("{gw} cannot be this guest's gateway"));
+        }
         if prefix <= 30 {
-            let host = u32::from(addr) & (u32::MAX >> prefix);
-            if host == 0 || host == u32::MAX >> prefix {
+            // A subnet's first and last addresses name the subnet, not a host.
+            let hosts = u32::MAX >> prefix;
+            let edge = |ip: Ipv4Addr| {
+                let host = u32::from(ip) & hosts;
+                host == 0 || host == hosts
+            };
+            if edge(addr) {
                 return Err(format!(
                     "{addr}/{prefix} is the network or broadcast address"
                 ));
             }
-        }
-        if !usable(gw) || gw == addr {
-            return Err(format!("{gw} cannot be this guest's gateway"));
+            let same_subnet = (u32::from(addr) ^ u32::from(gw)) & !hosts == 0;
+            if same_subnet && edge(gw) {
+                return Err(format!(
+                    "{gw} is the network or broadcast address of {addr}/{prefix}, not a gateway"
+                ));
+            }
         }
         if let Some(dns) = dns {
             if !usable(dns) {
@@ -62,6 +73,19 @@ impl Net {
             gw,
             dns,
         })
+    }
+
+    /// A prefix length as written: one or two digits and no sign or leading
+    /// zero, so that one value has one spelling.
+    pub fn prefix(text: &str) -> Result<u8, String> {
+        let plain = !text.is_empty()
+            && text.len() <= 2
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && !text.starts_with('0');
+        match text.parse() {
+            Ok(prefix) if plain => Ok(prefix),
+            _ => Err("the prefix length is not a number".to_string()),
+        }
     }
 
     /// Whether the gateway is reachable without a route of its own.
@@ -107,9 +131,7 @@ fn parse(value: &str) -> Result<Net, String> {
         .and_then(|cidr| cidr.split_once('/'))
         .ok_or_else(|| bad("expected A.B.C.D/N,GW[,DNS]"))?;
     let addr = addr.parse().map_err(|_| bad("the address is not IPv4"))?;
-    let prefix = prefix
-        .parse()
-        .map_err(|_| bad("the prefix length is not a number"))?;
+    let prefix = Net::prefix(prefix).map_err(|e| bad(&e))?;
     let gw = parts
         .next()
         .ok_or_else(|| bad("the gateway is missing"))?
@@ -183,6 +205,13 @@ mod tests {
             "hanzo.net=10.0.0.5/x,10.0.0.1",
             "hanzo.net=10.0.0.5/33,10.0.0.1",
             "hanzo.net=10.0.0.5/0,10.0.0.1",
+            "hanzo.net=10.0.0.5/+24,10.0.0.1",
+            "hanzo.net=10.0.0.5/024,10.0.0.1",
+            "hanzo.net=10.0.0.5/-1,10.0.0.1",
+            "hanzo.net=10.0.0.5/ 24,10.0.0.1",
+            "hanzo.net=10.0.0.5/00,10.0.0.1",
+            "hanzo.net=10.0.0.5/24,10.0.0.0",
+            "hanzo.net=10.0.0.5/24,10.0.0.255",
             "hanzo.net=10.0.0.500/24,10.0.0.1",
             "hanzo.net=fe80::1/64,fe80::2",
             "hanzo.net=10.0.0.5/24,10.0.0.1,",
@@ -213,6 +242,41 @@ mod tests {
         assert!(Net::new(ip("10.0.0.0"), 30, ip("10.0.0.1"), None).is_err());
         assert!(Net::new(ip("10.0.0.3"), 30, ip("10.0.0.1"), None).is_err());
         assert!(Net::new(ip("10.0.0.1"), 30, ip("10.0.0.2"), None).is_ok());
+    }
+
+    #[test]
+    fn a_gateway_is_not_the_name_of_its_subnet() {
+        assert!(Net::new(ip("10.0.0.5"), 24, ip("10.0.0.0"), None).is_err());
+        assert!(Net::new(ip("10.0.0.5"), 24, ip("10.0.0.255"), None).is_err());
+        assert!(Net::new(ip("10.0.0.5"), 16, ip("10.0.255.255"), None).is_err());
+        // Interior addresses that end in .0 or .255 of a wider subnet are hosts.
+        assert!(Net::new(ip("10.0.1.5"), 16, ip("10.0.1.0"), None).is_ok());
+        assert!(Net::new(ip("10.0.0.5"), 16, ip("10.0.0.255"), None).is_ok());
+        // Off the subnet, the gateway's host bits mean nothing here.
+        assert!(Net::new(ip("10.0.0.5"), 24, ip("192.168.1.0"), None).is_ok());
+        assert!(Net::new(ip("10.0.0.0"), 31, ip("10.0.0.1"), None).is_ok());
+    }
+
+    #[test]
+    fn a_prefix_has_one_spelling() {
+        for good in ["1", "8", "24", "32"] {
+            assert_eq!(Net::prefix(good), Ok(good.parse().unwrap()));
+        }
+        for bad in [
+            "",
+            "+24",
+            "-1",
+            "024",
+            "00",
+            "0x18",
+            "24 ",
+            " 24",
+            "100",
+            "256",
+            "\u{662}\u{664}",
+        ] {
+            assert!(Net::prefix(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

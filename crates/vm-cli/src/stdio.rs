@@ -440,6 +440,8 @@ pub(crate) fn run_stdio(
         nbd_uri.as_deref(),
     )?);
     sandbox.start()?;
+    boot::stop_early(watch, &sandbox);
+    boot::require_net(prepared, &sandbox)?;
 
     // Inject CA cert and secret placeholders when MITM is needed
     let secret_env: HashMap<String, String> = if let Some(ref handle) = proxy_handle {

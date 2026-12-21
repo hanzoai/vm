@@ -1315,17 +1315,23 @@ impl Exec {
     /// Relay the command's output until it exits. `Some(code)` is its exit
     /// status; `None` means the connection ended without one, because the
     /// guest went away or the wait was [abandoned](Terminator::abandon).
+    /// A writer that fails (a closed pipe, a full disk) loses the output and
+    /// nothing else: the wait goes on, so the command's status still arrives.
     pub fn wait(mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<Option<i32>> {
         loop {
             match frame::read_frame(&mut self.0).context("reading vsock response")? {
-                Some((frame::STDOUT, payload)) => stdout.write_all(&payload)?,
-                Some((frame::STDERR, payload)) => stderr.write_all(&payload)?,
+                Some((frame::STDOUT, payload)) => {
+                    let _ = stdout.write_all(&payload);
+                }
+                Some((frame::STDERR, payload)) => {
+                    let _ = stderr.write_all(&payload);
+                }
                 Some((frame::EXIT, payload)) => {
                     return Ok(Some(frame::parse_exit_code(&payload).unwrap_or(0)))
                 }
                 Some((frame::ERROR, payload)) => {
                     let msg = String::from_utf8_lossy(&payload);
-                    write!(stderr, "guest error: {}", msg)?;
+                    let _ = write!(stderr, "guest error: {}", msg);
                     return Ok(Some(1));
                 }
                 Some(_) => {}            // unknown type, skip

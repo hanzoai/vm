@@ -9,7 +9,7 @@
 use std::net::Ipv4Addr;
 
 use anyhow::{bail, Context, Result};
-use vm::Tap;
+use vm::{Sandbox, Tap};
 use vm_proto::net::Net;
 
 use crate::cli::VmArgs;
@@ -82,6 +82,11 @@ fn conflicts(vm: &VmArgs, cfg: &Config) -> Vec<&'static str> {
         .collect()
 }
 
+/// A required key's value, or the error that names the key.
+fn need<'a>(value: Option<&'a str>, key: &str) -> Result<&'a str> {
+    value.with_context(|| format!("'{key}' is missing"))
+}
+
 /// Read `tap=IFACE,mac=...,ip=A.B.C.D/N,gw=...[,dns=...]`. Every key but
 /// `dns` is required; none may repeat; an unknown key is an error.
 pub(crate) fn parse(spec: &str) -> Result<Tap> {
@@ -102,8 +107,6 @@ pub(crate) fn parse(spec: &str) -> Result<Tap> {
             bail!("'{key}' is given more than once");
         }
     }
-    let need =
-        |value: Option<&str>, key: &str| value.with_context(|| format!("'{key}' is missing"));
 
     let iface = interface(need(tap, "tap")?)?;
     let mac = hardware(need(mac, "mac")?)?;
@@ -111,7 +114,9 @@ pub(crate) fn parse(spec: &str) -> Result<Tap> {
         .split_once('/')
         .context("'ip' is not A.B.C.D/N")?;
     let addr: Ipv4Addr = addr.parse().context("'ip' is not an IPv4 address")?;
-    let prefix: u8 = prefix.parse().context("'ip' has no prefix length")?;
+    let prefix = Net::prefix(prefix)
+        .map_err(anyhow::Error::msg)
+        .context("'ip' has no valid prefix length")?;
     let gw: Ipv4Addr = need(gw, "gw")?
         .parse()
         .context("'gw' is not an IPv4 address")?;
@@ -168,6 +173,60 @@ fn hardware(text: &str) -> Result<[u8; 6]> {
     Ok(mac)
 }
 
+/// Ask the running guest whether it took the network it was told to.
+///
+/// A guest from before `hanzo.net` does not read the word: it keeps the proxy
+/// address, 10.0.0.2, which on a LAN TAP is an address nobody gave it, and
+/// the channel the host talks over is up all the same. Only the guest's own
+/// answer shows it, so a guest that does not show the address and the default
+/// route it was given is refused.
+pub(crate) fn verify(sandbox: &Sandbox, tap: &Tap) -> Result<()> {
+    let net = &tap.net;
+    let addresses = ask(sandbox, &["ip", "-4", "addr", "show", "dev", "eth0"])?;
+    let routes = ask(sandbox, &["ip", "-4", "route", "show"])?;
+    if shows_address(&addresses, net) && shows_default_route(&routes, net) {
+        return Ok(());
+    }
+    bail!(
+        "the guest did not take {}/{} via {} on eth0: its image predates --net, \
+         or the network could not be set; boot an image that reads hanzo.net",
+        net.addr,
+        net.prefix,
+        net.gw
+    )
+}
+
+/// What `argv` prints in the guest, whatever its status.
+fn ask(sandbox: &Sandbox, argv: &[&str]) -> Result<String> {
+    let mut out = Vec::new();
+    sandbox
+        .exec(argv, &mut out, &mut std::io::sink())
+        .with_context(|| format!("asking the guest `{}`", argv.join(" ")))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Whether `ip addr show` lists `inet ADDR/PREFIX`, exactly: another prefix
+/// on the same address, or the same prefix on another address, is not it.
+fn shows_address(listing: &str, net: &Net) -> bool {
+    let want = format!("{}/{}", net.addr, net.prefix);
+    let words: Vec<&str> = listing.split_whitespace().collect();
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "inet" && pair[1] == want)
+}
+
+/// Whether `ip route show` has a default route through the gateway.
+fn shows_default_route(listing: &str, net: &Net) -> bool {
+    let gw = net.gw.to_string();
+    listing.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words.first() == Some(&"default")
+            && words
+                .windows(2)
+                .any(|pair| pair[0] == "via" && pair[1] == gw)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +245,71 @@ mod tests {
 
     fn refusal(spec: &str) -> String {
         format!("{:#}", parse(spec).err().expect(spec))
+    }
+
+    fn net() -> Net {
+        parse(GOOD).unwrap().net
+    }
+
+    #[test]
+    fn a_guest_that_took_the_address_shows_it() {
+        let listing =
+            "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP\n\
+                       \x20   link/ether 02:aa:bb:cc:dd:ee brd ff:ff:ff:ff:ff:ff\n\
+                       \x20   inet 10.1.2.3/24 scope global eth0\n\
+                       \x20      valid_lft forever preferred_lft forever\n";
+        assert!(shows_address(listing, &net()));
+        let oneline = "2: eth0    inet 10.1.2.3/24 brd 10.1.2.255 scope global eth0\\       valid_lft forever";
+        assert!(shows_address(oneline, &net()));
+    }
+
+    #[test]
+    fn a_guest_that_ignored_hanzo_net_is_not_taken_for_one_that_did_not() {
+        // What a guest from before `hanzo.net` keeps on its NIC.
+        let old = "2: eth0    inet 10.0.0.2/24 brd 10.0.0.255 scope global eth0\\       valid_lft forever";
+        assert!(!shows_address(old, &net()));
+        assert!(!shows_address("", &net()));
+        // The same address with another prefix, or another address with the
+        // same prefix, is not the one that was asked for.
+        assert!(!shows_address("inet 10.1.2.3/2 scope global eth0", &net()));
+        assert!(!shows_address(
+            "inet 10.1.2.3/240 scope global eth0",
+            &net()
+        ));
+        assert!(!shows_address(
+            "inet 10.1.2.30/24 scope global eth0",
+            &net()
+        ));
+        assert!(!shows_address("inet6 10.1.2.3/24", &net()));
+        assert!(!shows_address("inet", &net()));
+    }
+
+    #[test]
+    fn the_default_route_goes_through_the_gateway_that_was_given() {
+        assert!(shows_default_route(
+            "default via 10.1.2.1 dev eth0\n",
+            &net()
+        ));
+        assert!(shows_default_route(
+            "10.1.2.0/24 dev eth0 proto kernel scope link src 10.1.2.3\n\
+             default via 10.1.2.1 dev eth0 metric 100\n",
+            &net()
+        ));
+        // The proxy's gateway, another gateway, a route that is not the
+        // default one, and a longer address that starts the same.
+        assert!(!shows_default_route(
+            "default via 10.0.0.1 dev eth0\n",
+            &net()
+        ));
+        assert!(!shows_default_route(
+            "default via 10.1.2.10 dev eth0\n",
+            &net()
+        ));
+        assert!(!shows_default_route(
+            "10.9.0.0/16 via 10.1.2.1 dev eth0\n",
+            &net()
+        ));
+        assert!(!shows_default_route("", &net()));
     }
 
     #[test]
@@ -288,8 +412,10 @@ mod tests {
     fn the_address_is_a_cidr_the_guest_can_take() {
         for (bad, why) in [
             ("ip=10.1.2.3,", "is not A.B.C.D/N"),
-            ("ip=10.1.2.3/,", "no prefix length"),
-            ("ip=10.1.2.3/x,", "no prefix length"),
+            ("ip=10.1.2.3/,", "no valid prefix length"),
+            ("ip=10.1.2.3/x,", "no valid prefix length"),
+            ("ip=10.1.2.3/+24,", "no valid prefix length"),
+            ("ip=10.1.2.3/024,", "no valid prefix length"),
             ("ip=10.1.2.3/33,", "prefix length /33"),
             ("ip=10.1.2.3/0,", "prefix length /0"),
             ("ip=10.1.2/24,", "not an IPv4 address"),
@@ -304,6 +430,8 @@ mod tests {
             assert!(refusal(&spec).contains(why), "{bad}: {}", refusal(&spec));
         }
         assert!(refusal(&GOOD.replace("gw=10.1.2.1", "gw=10.1.2.3")).contains("gateway"));
+        assert!(refusal(&GOOD.replace("gw=10.1.2.1", "gw=10.1.2.0")).contains("not a gateway"));
+        assert!(refusal(&GOOD.replace("gw=10.1.2.1", "gw=10.1.2.255")).contains("not a gateway"));
         assert!(refusal(&GOOD.replace("gw=10.1.2.1", "gw=nope")).contains("'gw' is not"));
         assert!(refusal(&format!("{GOOD},dns=nope")).contains("'dns' is not"));
         assert!(refusal(&format!("{GOOD},dns=0.0.0.0")).contains("resolver"));

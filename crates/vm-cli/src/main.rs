@@ -55,6 +55,7 @@ fn main() -> Result<()> {
                     // `--net tap=...` and `--attach PATH[:ro]` are Linux-only.
                     "net_tap": cfg!(target_os = "linux"),
                     "attach": cfg!(target_os = "linux"),
+                    "mount_root": true,
                 })
             );
         }
@@ -123,6 +124,11 @@ fn main() -> Result<()> {
             };
             let prepared =
                 boot::prepare_vm_with_persist(plan, !stdio && !console, persist.as_deref())?;
+            let (scratch, instance_dir) = (prepared.scratch(), prepared.instance_dir.clone());
+            if let Some(watch) = &watch {
+                let (scratch, instance_dir) = (scratch.clone(), instance_dir.clone());
+                watch.early(move || boot::clean(scratch.as_deref(), &instance_dir));
+            }
 
             let result = if let Some(launch) = &launch {
                 stdio::run_stdio(&prepared, launch, watch.as_ref())
@@ -134,10 +140,7 @@ fn main() -> Result<()> {
 
             // Never delete a persistent named disk or the shared source image;
             // only clean ephemeral per-run working copies.
-            if !prepared.persist && prepared.work_rootfs != prepared.plan.source_rootfs {
-                let _ = std::fs::remove_file(&prepared.work_rootfs);
-            }
-            let _ = std::fs::remove_dir_all(&prepared.instance_dir);
+            boot::clean(scratch.as_deref(), &instance_dir);
             boot::trace_boot("instance dir removed");
             process::exit(result?);
         }

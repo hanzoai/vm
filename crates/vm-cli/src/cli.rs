@@ -51,6 +51,12 @@ pub(crate) struct VmArgs {
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro|:rw]")]
     pub mount: Vec<String>,
 
+    /// Hold --mount host paths inside DIR instead of the current directory.
+    /// DIR is absolute and canonical; "/" is allowed here and nowhere else.
+    /// Only the command line sets it, never a config file.
+    #[arg(long = "mount-root", value_name = "DIR")]
+    pub mount_root: Option<PathBuf>,
+
     /// Inject a secret via proxy (NAME=ENV_VAR@host1,host2)
     #[arg(long = "secret", value_name = "NAME=ENV@HOSTS")]
     pub secret: Vec<String>,
@@ -130,8 +136,10 @@ pub(crate) enum Commands {
         #[arg(long)]
         persist: Option<String>,
 
-        /// Restore a live memory+device snapshot directory (x86_64) instead of cold booting
-        #[arg(long)]
+        /// Restore a live memory+device snapshot directory (x86_64) instead of
+        /// cold booting. The snapshot brings the devices it was taken with, so
+        /// --attach, --net and --persist are refused beside it.
+        #[arg(long, conflicts_with_all = ["attach", "net", "persist"])]
         restore: Option<PathBuf>,
 
         /// Attach to raw serial console instead of running a command
@@ -429,6 +437,27 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_restore_refuses_the_devices_it_would_drop() {
+        let spec = "tap=hvtap0,mac=02:00:00:00:00:01,ip=10.0.0.5/24,gw=10.0.0.1";
+        for extra in [
+            ["--attach", "/var/lib/a.img"],
+            ["--net", spec],
+            ["--persist", "disk0"],
+        ] {
+            let mut argv = vec!["hanzo-vm", "run", "--restore", "/snap"];
+            argv.extend(extra);
+            let err = Cli::try_parse_from(argv).err().expect("refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{extra:?}"
+            );
+        }
+        Cli::try_parse_from(["hanzo-vm", "run", "--restore", "/snap", "true"])
+            .expect("a restore alone parses");
     }
 
     #[test]
