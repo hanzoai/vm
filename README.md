@@ -273,7 +273,8 @@ symlink, or a path with `..` is refused, and `/` is allowed here and nowhere
 else. Mounting `/` itself stays refused, a writable mount still needs
 `--allow-host-writes`, and a wider root widens what a guest can read of the
 host, so name the narrowest one. Only the command line sets it: a `vm.json`
-that names `mount_root` is refused.
+that names `mount_root` is refused, and beside `--mount-root` so is one that
+names `mounts`, `allow_host_writes` or `attach`.
 
 ```sh
 hanzo-vm run --mount-root /var/lib --mount /var/lib/rancher:/var/lib/rancher -- sh
@@ -328,11 +329,12 @@ and gateway it was given is stopped and the run fails, before any command
 runs. Boot an image that reads `hanzo.net` (or recreate the persistent disk
 from one).
 
-The NIC drops any frame whose source MAC is not its own, so the guest cannot
-send as another host. It can still claim another IP on the LAN, and anything
-the bridge shares with other machines should be held to the TAP's MAC and IP
-there: nftables `bridge` rules (or `ebtables`) on the TAP's port that accept
-only the MAC and address given here.
+On arm64 the NIC drops any frame whose Ethernet source MAC is not its own,
+and that is all it checks: not ARP, not the IP source. On x86_64
+cloud-hypervisor checks nothing. So a guest can claim another IP on the LAN,
+and on x86_64 another MAC, and anything the bridge shares with other machines
+must be held to the TAP's MAC and IP there: nftables `bridge` rules (or
+`ebtables`) on the TAP's port that accept only the MAC and address given here.
 
 A TAP guest is not behind the filtering proxy, so `--net` cannot be combined
 with `--allow-net`, `--zt` and the other `--zt-*` flags, `--secret`,
@@ -358,7 +360,9 @@ A second `hanzo-vm` that would write it, or attach it beside a writer, is
 refused before anything starts, because two guests on one ext4 corrupt it. The
 lock is advisory and binds `hanzo-vm`s, not other programs; a block device the
 guest can write is also opened `O_EXCL`, which the kernel refuses while it is
-mounted. The guest sees a block device at its real size.
+mounted. The guest sees a block device at its real size. Two first runs of one
+new `--persist NAME` at once race to create its disk: at most one proceeds and
+the other fails, so make the first run alone.
 
 ```sh
 truncate -s 10G data.img && mke2fs -F -t ext4 data.img
@@ -382,16 +386,22 @@ A run with no terminal on stdin, and `--stdio`, stops on SIGTERM or SIGINT:
 the command gets SIGTERM (its whole process group), `--stop-timeout SECS`
 (default 60) to finish, and then the VM is stopped with its disks flushed as
 above. A second signal ends the wait early. The exit status is 0 when the
-command ended within the timeout after being asked to and its status was the
-stop itself (0, 143, or death by the signal), its own status if it ended with
-another, 143 when it did not end, and the command's own status when nobody
-asked. A write to a closed or full stdout loses output and nothing else: the
-status still comes. A signal that arrives while the VM boots, before the
-command is watched, stops the VM and removes the run's instance directory,
-then ends the process as it always did; one that arrives while the VM is being
-started still ends the process at once. In `--stdio`
-mode the signal is handled between requests, since an `exec` request holds the
-loop until it returns, and it is sent to every spawned process.
+command ended within the timeout after being asked to with 0 or 143, its own
+status if it ended with another, 143 when it did not end, and the command's own
+status when nobody asked. A command the guest reports killed by a signal
+(including one the kernel killed for memory) exits 137, never 0, and a guest
+that goes away without reporting a status exits 255. A write to a closed or
+full stdout loses output and nothing else: the status still comes. The
+guest's `sync` before the VM stops is waited for at most five minutes, and a
+run still going `--stop-timeout` plus a minute after the first signal is ended
+by the signal itself. The signals are taken by handlers that block nothing, so
+the VMM and every other process started keeps the default action. A signal that
+arrives while the VM boots, before the command is watched, stops the VM and
+removes the run's instance directory, then ends the process as it always did;
+one that arrives while the VM is being started still ends the process at once.
+In `--stdio` mode the signal is handled between requests, since an `exec`
+request holds the loop until it returns, and it is sent to every spawned
+process.
 
 `--restore DIR` brings back the devices its snapshot was taken with, so
 `--attach`, `--net` and `--persist` are refused beside it, and `vm.json` is not
@@ -399,7 +409,8 @@ read.
 
 Under systemd the default `KillMode=control-group` also signals
 cloud-hypervisor and the file servers, which have no graceful stop: use
-`KillMode=mixed` and a `TimeoutStopSec` longer than `--stop-timeout`.
+`KillMode=mixed` and a `TimeoutStopSec` longer than `--stop-timeout` plus a
+minute.
 
 ### Checkpoints
 

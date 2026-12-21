@@ -745,7 +745,7 @@ fn serve_stdio_loop(
                                 });
                             }
                             Ok(Some((frame::EXIT, data))) => {
-                                let code = frame::parse_exit_code(&data).unwrap_or(0);
+                                let code = frame::exit_status(&data);
                                 let _ = tx.send(Event::Exit {
                                     pid: pid_for_read.clone(),
                                     code,
@@ -1150,7 +1150,7 @@ fn serve_stdio_loop(
     }
 
     if prepared.is_some_and(|p| p.sync_before_stop) && sandbox.state() == vm::VmState::Running {
-        let _ = sandbox.exec(&["sync"], &mut io::sink(), &mut io::sink());
+        let _ = boot::sync_guest(&sandbox);
     }
     stop(&sandbox, event_tx);
     if let Some(prepared) = prepared {

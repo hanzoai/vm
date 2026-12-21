@@ -665,7 +665,43 @@ impl Sandbox {
         Ok(self
             .start_exec(argv, env)?
             .wait(stdout, stderr)?
-            .unwrap_or(0))
+            .unwrap_or(frame::LOST))
+    }
+
+    /// Run a command as [`exec`](Self::exec) does, and give up on it after
+    /// `limit`: the wait ends and the command is left to the guest. `None` is
+    /// no status, because the limit passed or the guest went away. A guest
+    /// that has stopped answering cannot hold the caller.
+    pub fn exec_within(
+        &self,
+        argv: &[impl AsRef<str>],
+        limit: Duration,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Result<Option<i32>> {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        let exec = self.start_exec(argv, &HashMap::new())?;
+        let terminator = exec.terminator()?;
+        let (done, finished) = mpsc::channel::<()>();
+        let watchdog = std::thread::Builder::new()
+            .name("hanzo-vm-limit".into())
+            .spawn(move || {
+                let late = finished.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+                if late {
+                    terminator.abandon();
+                }
+                late
+            })
+            .context("start the command's time limit")?;
+        let ended = exec.wait(stdout, stderr);
+        drop(done);
+        let late = watchdog.join().unwrap_or(false);
+        match ended {
+            Ok(Some(code)) => Ok(Some(code)),
+            _ if late => Ok(None),
+            other => other,
+        }
     }
 
     /// Start a command in the guest and return before it finishes, so that
@@ -1129,8 +1165,7 @@ impl Sandbox {
                     }
                     Ok(Some((frame::EXIT, payload))) => {
                         let _ = stdout.flush();
-                        *exit_code_b.lock().unwrap() =
-                            frame::parse_exit_code(&payload).unwrap_or(0);
+                        *exit_code_b.lock().unwrap() = frame::exit_status(&payload);
                         break;
                     }
                     Ok(Some((frame::ERROR, payload))) => {
@@ -1313,8 +1348,10 @@ impl Exec {
     }
 
     /// Relay the command's output until it exits. `Some(code)` is its exit
-    /// status; `None` means the connection ended without one, because the
-    /// guest went away or the wait was [abandoned](Terminator::abandon).
+    /// status ([`frame::exit_status`]: a command killed by a signal is 137);
+    /// `None` means the connection ended without one, because the guest went
+    /// away or the wait was [abandoned](Terminator::abandon), and whoever
+    /// hands on a status for it hands on [`frame::LOST`].
     /// A writer that fails (a closed pipe, a full disk) loses the output and
     /// nothing else: the wait goes on, so the command's status still arrives.
     pub fn wait(mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<Option<i32>> {
@@ -1326,9 +1363,7 @@ impl Exec {
                 Some((frame::STDERR, payload)) => {
                     let _ = stderr.write_all(&payload);
                 }
-                Some((frame::EXIT, payload)) => {
-                    return Ok(Some(frame::parse_exit_code(&payload).unwrap_or(0)))
-                }
+                Some((frame::EXIT, payload)) => return Ok(Some(frame::exit_status(&payload))),
                 Some((frame::ERROR, payload)) => {
                     let msg = String::from_utf8_lossy(&payload);
                     let _ = write!(stderr, "guest error: {}", msg);

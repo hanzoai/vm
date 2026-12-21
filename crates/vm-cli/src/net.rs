@@ -6,7 +6,9 @@
 //! that configures the proxy, in the command line or in `vm.json`, is refused
 //! next to it before anything starts.
 
+use std::io::Write;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use vm::{Sandbox, Tap};
@@ -196,13 +198,45 @@ pub(crate) fn verify(sandbox: &Sandbox, tap: &Tap) -> Result<()> {
     )
 }
 
-/// What `argv` prints in the guest, whatever its status.
+/// The most of an answer that is kept: a listing of one NIC is a few hundred
+/// bytes, and a guest that never stops talking is not read past this.
+const ANSWER: usize = 64 * 1024;
+
+/// How long the guest has to answer one question.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// A writer that keeps the first [`ANSWER`] bytes and takes the rest without
+/// keeping it, so the sender is never told to stop.
+#[derive(Default)]
+struct Capped(Vec<u8>);
+
+impl Write for Capped {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = ANSWER.saturating_sub(self.0.len());
+        self.0.extend_from_slice(&data[..data.len().min(room)]);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What `argv` prints in the guest, whatever its status: the first
+/// [`ANSWER`] bytes of it, within [`PATIENCE`].
 fn ask(sandbox: &Sandbox, argv: &[&str]) -> Result<String> {
-    let mut out = Vec::new();
-    sandbox
-        .exec(argv, &mut out, &mut std::io::sink())
+    let mut out = Capped::default();
+    let said = sandbox
+        .exec_within(argv, PATIENCE, &mut out, &mut std::io::sink())
         .with_context(|| format!("asking the guest `{}`", argv.join(" ")))?;
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    if said.is_none() {
+        bail!(
+            "the guest did not answer `{}` within {}s",
+            argv.join(" "),
+            PATIENCE.as_secs()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.0).into_owned())
 }
 
 /// Whether `ip addr show` lists `inet ADDR/PREFIX`, exactly: another prefix
@@ -244,11 +278,27 @@ mod tests {
     }
 
     fn refusal(spec: &str) -> String {
-        format!("{:#}", parse(spec).err().expect(spec))
+        format!("{:#}", parse(spec).expect_err(spec))
     }
 
     fn net() -> Net {
         parse(GOOD).unwrap().net
+    }
+
+    #[test]
+    fn an_answer_is_kept_to_a_bounded_size_and_the_sender_is_never_stopped() {
+        let mut out = Capped::default();
+        let chunk = [b'x'; 10_000];
+        for _ in 0..20 {
+            assert_eq!(out.write(&chunk).unwrap(), chunk.len());
+        }
+        assert_eq!(out.0.len(), ANSWER);
+        // What is kept is the start of what was said.
+        let mut out = Capped::default();
+        out.write_all(b"inet 10.1.2.3/24 ").unwrap();
+        out.write_all(&vec![b' '; 2 * ANSWER]).unwrap();
+        assert!(shows_address(&String::from_utf8_lossy(&out.0), &net()));
+        assert_eq!(out.0.len(), ANSWER);
     }
 
     #[test]

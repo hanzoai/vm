@@ -452,7 +452,7 @@ impl AsyncSandbox {
                             }
                         }
                         Ok(Some((vm_proto::frame::EXIT, payload))) => {
-                            let code = vm_proto::frame::parse_exit_code(&payload).unwrap_or(0);
+                            let code = vm_proto::frame::exit_status(&payload);
                             let _ = event_tx.send(ShellEvent::Exit(code));
                             break;
                         }

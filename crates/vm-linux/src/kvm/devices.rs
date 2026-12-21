@@ -301,8 +301,33 @@ impl VirtioQueueState {
     /// Whether the size the driver wrote is one a ring can have: a power of
     /// two, at least one and at most the device's maximum. Ring indices are
     /// taken modulo it, so a size of zero is a division by zero.
-    fn sized(&self) -> bool {
+    pub fn sized(&self) -> bool {
         self.size != 0 && self.size <= self.max_size && self.size.is_power_of_two()
+    }
+
+    /// Whether the device may take buffers from this queue: the driver made
+    /// it ready, and a ring of its size can exist.
+    pub fn usable(&self) -> bool {
+        self.ready && self.sized()
+    }
+
+    /// The driver writes QUEUE_NUM. A ring cannot be resized under the device,
+    /// so once the queue is ready the write is ignored.
+    fn set_size(&mut self, size: u32) {
+        if !self.ready {
+            self.size = size as u16;
+        }
+    }
+
+    /// The driver writes QUEUE_READY. Only a 1 for a ring that can exist makes
+    /// the queue ready.
+    fn set_ready(&mut self, value: u32) {
+        self.ready = value == 1 && self.sized();
+    }
+
+    /// What a device reset leaves: nothing the driver set.
+    fn clear(&mut self) {
+        *self = VirtioQueueState::new(self.max_size);
     }
 
     fn new(max_size: u16) -> Self {
@@ -445,12 +470,12 @@ impl MmioDevice for VirtioMmioDevice {
             VIRTIO_MMIO_QUEUE_SEL => self.queue_sel = val,
             VIRTIO_MMIO_QUEUE_NUM => {
                 if let Some(q) = self.selected_queue_mut() {
-                    q.size = val as u16;
+                    q.set_size(val);
                 }
             }
             VIRTIO_MMIO_QUEUE_READY => {
                 if let Some(q) = self.selected_queue_mut() {
-                    q.ready = val == 1 && q.sized();
+                    q.set_ready(val);
                 }
             }
             VIRTIO_MMIO_QUEUE_NOTIFY => {
@@ -476,6 +501,9 @@ impl MmioDevice for VirtioMmioDevice {
                     self.backend.reset();
                     self.activated = false;
                     self.interrupt_status.store(0, Ordering::Release);
+                    for q in &mut self.queues {
+                        q.clear();
+                    }
                 }
                 if !self.activated
                     && (val & VIRTIO_STATUS_DRIVER_OK) != 0
@@ -911,7 +939,7 @@ impl VirtioBackend for BlockBackend {
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
     ) {
-        if let Some(q) = queues.get_mut(0).filter(|q| q.ready) {
+        if let Some(q) = queues.get_mut(0).filter(|q| q.usable()) {
             self.drain(q, mem);
         }
     }
@@ -1040,7 +1068,7 @@ impl VirtioBackend for NetBackend {
 
         // Spawn RX polling thread
         let rx_q = match queues.first() {
-            Some(q) if q.ready => q.clone(),
+            Some(q) if q.usable() => q.clone(),
             _ => return,
         };
 
@@ -1081,7 +1109,7 @@ impl VirtioBackend for NetBackend {
         if queue_idx != 1 {
             return; // RX handled by thread
         }
-        if let Some(q) = queues.get_mut(1).filter(|q| q.ready) {
+        if let Some(q) = queues.get_mut(1).filter(|q| q.usable()) {
             self.transmit(q, mem);
         }
     }
@@ -1421,7 +1449,7 @@ impl VirtioBackend for VhostVsockBackend {
             }
 
             // Set up vrings — only RX (0) and TX (1)
-            if queues.len() < 2 || queues[..2].iter().any(|q| !q.ready || q.size == 0) {
+            if queues.len() < 2 || queues[..2].iter().any(|q| !q.usable()) {
                 return;
             }
             for (i, q) in queues.iter().enumerate().take(2) {
@@ -2092,6 +2120,64 @@ mod tests {
         assert!(!sized(3) && !sized(12) && !sized(17));
         assert!(!sized(32), "above the device's maximum of 16");
         assert!(sized(1) && sized(2) && sized(8) && sized(16));
+    }
+
+    #[test]
+    fn a_ring_cannot_be_resized_once_it_is_ready() {
+        let path = scratch("resize", 1 << 20);
+        let mut blk = BlockBackend::new_with_mode(&path, false, false).unwrap();
+        let (mem, mut q) = (memory(), queue());
+        // The driver readies a valid queue, writes QUEUE_NUM = 0, and notifies.
+        q.set_size(0);
+        assert_eq!(q.size, 16, "the write is ignored while the queue is ready");
+        assert!(q.usable());
+        let status = request(
+            &mem,
+            &mut blk,
+            &mut q,
+            0,
+            VIRTIO_BLK_T_IN,
+            0,
+            Some(&[0u8; 512]),
+        );
+        assert_eq!(status, VIRTIO_BLK_S_OK);
+        // Whatever state a queue is in, the device takes nothing from one that
+        // is not ready or has no ring to take it from.
+        assert!(!VirtioQueueState { size: 0, ..queue() }.usable());
+        assert!(!VirtioQueueState {
+            ready: false,
+            ..queue()
+        }
+        .usable());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_queue_is_ready_only_for_a_ring_that_can_exist() {
+        let mut q = VirtioQueueState::new(16);
+        q.set_size(3);
+        q.set_ready(1);
+        assert!(!q.ready, "three is not a ring size");
+        q.set_size(8);
+        q.set_ready(2);
+        assert!(!q.ready, "only a 1 readies it");
+        q.set_ready(1);
+        assert!(q.usable());
+        q.set_ready(0);
+        assert!(!q.ready);
+        q.set_size(32);
+        q.set_ready(1);
+        assert!(!q.ready, "above the device's maximum");
+    }
+
+    #[test]
+    fn a_reset_leaves_a_queue_as_new() {
+        let mut q = queue();
+        q.last_avail_idx = 9;
+        q.clear();
+        assert!(!q.ready && !q.usable());
+        assert_eq!((q.size, q.last_avail_idx, q.desc_addr), (0, 0, 0));
+        assert_eq!(q.max_size, 16, "the device's own maximum stays");
     }
 
     #[test]

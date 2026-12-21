@@ -199,7 +199,7 @@ mod tests {
     }
 
     fn refusal(vm: &VmArgs, cfg: &Config) -> String {
-        format!("{:#}", resolve(vm, cfg).err().expect("refused"))
+        format!("{:#}", resolve(vm, cfg).expect_err("refused"))
     }
 
     #[test]
@@ -359,7 +359,7 @@ mod tests {
         let path = disk(&dir, "a.img");
         let held = lock(&path, false).unwrap();
         for read_only in [false, true] {
-            let err = format!("{:#}", lock(&path, read_only).err().expect("refused"));
+            let err = format!("{:#}", lock(&path, read_only).expect_err("refused"));
             assert!(err.contains("in use by another VM"), "{err}");
         }
         drop(held);
@@ -373,7 +373,7 @@ mod tests {
         let path = disk(&dir, "a.img");
         let first = lock(&path, true).unwrap();
         let second = lock(&path, true).unwrap();
-        let err = format!("{:#}", lock(&path, false).err().expect("refused"));
+        let err = format!("{:#}", lock(&path, false).expect_err("refused"));
         assert!(err.contains("in use by another VM"), "{err}");
         drop(first);
         assert!(lock(&path, false).is_err(), "one reader still holds it");

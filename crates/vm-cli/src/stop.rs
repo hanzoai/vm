@@ -11,6 +11,10 @@
 //! (128 + SIGTERM) when it had to be left behind, and the command's own
 //! status when nobody asked.
 
+use std::io::{ErrorKind, Read};
+use std::os::unix::io::{IntoRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +26,11 @@ pub(crate) const STATUS: i32 = 128 + libc::SIGTERM;
 
 /// The signals that ask a run to stop.
 const SIGNALS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGINT];
+
+/// What the VM's teardown is given past the command's own timeout, in each of
+/// its two parts: the guest's `sync`, and then the VM's stop and the host's
+/// flush of the disks it leaves.
+pub(crate) const GRACE: Duration = Duration::from_secs(30);
 
 /// A stop request, as an event for whoever supervises the command.
 pub(crate) struct Signal;
@@ -73,13 +82,13 @@ impl Phase {
     /// The status to exit with, given the command's own when it has one.
     ///
     /// A command asked to stop that ends the way a stopped command does, with
-    /// success, SIGTERM's own 143, or by the signal itself (the guest reports
-    /// that as -1), stopped as asked: 0. One that ends with any other status
-    /// went wrong on its way out, and says so.
+    /// success or SIGTERM's own 143, stopped as asked: 0. One that ends with
+    /// any other status, a command killed outright (137) among them, went
+    /// wrong on its way out, and says so.
     pub(crate) fn status(self, code: i32) -> i32 {
         match self {
             Phase::Live | Phase::Exited { signalled: false } => code,
-            Phase::Exited { signalled: true } if matches!(code, 0 | -1 | STATUS) => 0,
+            Phase::Exited { signalled: true } if matches!(code, 0 | STATUS) => 0,
             Phase::Exited { signalled: true } => code,
             Phase::Draining(_) | Phase::Abandoned => STATUS,
         }
@@ -142,15 +151,20 @@ struct Shared {
     early: Mutex<Vec<Undo>>,
 }
 
-/// The signals that stop a run, taken out of the process's hands.
+/// The signals that stop a run, taken by handlers that only write a byte.
 ///
-/// They are blocked in the installing thread, so every thread started after
-/// inherits that and none is interrupted mid-syscall (a vCPU in `KVM_RUN`
-/// would see `EINTR`); one thread waits for them. Install it before anything
-/// else starts a thread. Until a run is [forwarded](Self::forward) a signal
-/// ends the process as it always did, after the [`early`](Self::early) undoes
-/// have run; once the run is over, while the VM is stopped and its disks
-/// flushed, it is taken and ignored.
+/// A handler does the one thing a signal handler may: write the signal's
+/// number to a pipe, which a thread of its own reads. Nothing is blocked, so
+/// no thread's mask is passed on to the VMM, the file servers and every other
+/// process this one starts, and handlers do not survive `exec`. A vCPU in
+/// `KVM_RUN` that happens to take the signal sees `EINTR` and goes round
+/// again, as it does for the signal that stops it. Install it before the VM
+/// starts. Until a run is [forwarded](Self::forward) a signal ends the
+/// process as it always did, after the [`early`](Self::early) undoes have
+/// run; once it is, a run that has not finished `--stop-timeout` plus two
+/// [`GRACE`]s after the first request is ended the same way; and once the run
+/// is over, while the VM is stopped and its disks flushed, further requests
+/// are taken and ignored.
 pub(crate) struct Watch {
     timeout: Duration,
     shared: Arc<Shared>,
@@ -158,12 +172,17 @@ pub(crate) struct Watch {
 
 impl Watch {
     pub(crate) fn install(timeout: Duration) -> Result<Watch> {
-        let set = block(&SIGNALS).context("block stop signals")?;
+        let (reader, writer) = UnixStream::pair().context("open the stop signal pipe")?;
+        writer
+            .set_nonblocking(true)
+            .context("open the stop signal pipe")?;
+        take(&SIGNALS, writer.into_raw_fd()).context("take the stop signals")?;
         let shared: Arc<Shared> = Arc::default();
         let waiting = shared.clone();
+        let window = timeout.saturating_add(GRACE * 2);
         std::thread::Builder::new()
             .name("hanzo-vm-signals".into())
-            .spawn(move || serve(set, &waiting, |signal| die(signal)))
+            .spawn(move || serve(reader, &waiting, window, |signal| die(signal)))
             .context("start the stop signal thread")?;
         Ok(Watch { timeout, shared })
     }
@@ -188,57 +207,97 @@ impl Watch {
     }
 }
 
-/// Block `signals` in this thread (and so in every thread it starts) and
-/// return them as the set to wait for.
-fn block(signals: &[libc::c_int]) -> std::io::Result<libc::sigset_t> {
-    // SAFETY: the set is initialised by `sigemptyset` before anything reads it.
+/// The write end of the pipe the handlers report to; -1 before [`take`].
+static PIPE: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use libc::__errno_location as errno;
+#[cfg(target_os = "macos")]
+use libc::__error as errno;
+
+/// The handler: one byte, the signal's number, into the pipe. A full pipe
+/// already holds a request, so a failed write loses nothing. `errno` is put
+/// back, since the handler may have interrupted code that is about to read it.
+extern "C" fn report(signal: libc::c_int) {
+    // SAFETY: an atomic load, `write` and this thread's own `errno` are all
+    // that is touched, and all of them are safe in a signal handler.
     unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for &signal in signals {
-            libc::sigaddset(&mut set, signal);
+        let saved = *errno();
+        let pipe = PIPE.load(Ordering::Relaxed);
+        if pipe >= 0 {
+            let byte = signal as u8;
+            libc::write(pipe, (&byte as *const u8).cast(), 1);
         }
-        match libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) {
-            0 => Ok(set),
-            err => Err(std::io::Error::from_raw_os_error(err)),
-        }
+        *errno() = saved;
     }
 }
 
-/// Wait for the signals in `set` and hand each to the sink. With no sink yet,
-/// run the early undoes and then `end` the process.
-fn serve(set: libc::sigset_t, shared: &Shared, end: impl Fn(libc::c_int)) {
+/// Handle each of `signals` by [`report`]ing it to `pipe`. The handler restarts
+/// the system calls it interrupts and is reset by `exec`.
+fn take(signals: &[libc::c_int], pipe: RawFd) -> std::io::Result<()> {
+    PIPE.store(pipe, Ordering::SeqCst);
+    for &signal in signals {
+        // SAFETY: the action is zeroed and then given a handler, flags and an
+        // empty mask before `sigaction` reads it.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = report as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read the requests `report` writes and hand each to the sink. With no sink
+/// yet, run the early undoes and then `end` the process. A request that the
+/// sink took starts a clock of `window`; a run still going when it runs out is
+/// ended the same way, once.
+fn serve(mut pipe: UnixStream, shared: &Shared, window: Duration, end: impl Fn(libc::c_int)) {
+    let mut due: Option<Instant> = None;
     loop {
-        let mut signal = 0;
-        // SAFETY: `set` was initialised by `block`; `signal` is a valid out-pointer.
-        if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+        let wait = due.map(|at| {
+            at.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        if pipe.set_read_timeout(wait).is_err() {
             return;
         }
-        match &*shared.sink.lock().unwrap() {
-            Some(send) => {
-                send();
-            }
-            None => {
-                for undo in shared.early.lock().unwrap().iter().rev() {
-                    undo();
+        let mut byte = [0u8; 1];
+        match pipe.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => match &*shared.sink.lock().unwrap() {
+                Some(send) => {
+                    send();
+                    due.get_or_insert_with(|| deadline(Instant::now(), window));
                 }
-                end(signal);
+                None => {
+                    for undo in shared.early.lock().unwrap().iter().rev() {
+                        undo();
+                    }
+                    end(libc::c_int::from(byte[0]));
+                }
+            },
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                due = None;
+                end(libc::SIGTERM);
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
         }
     }
 }
 
-/// End the process as `signal` would have if it had never been blocked.
+/// End the process as `signal` would have if nothing had taken it.
 fn die(signal: libc::c_int) -> ! {
-    // SAFETY: restoring the default action, unblocking this one signal in this
-    // thread and raising it is how a process takes a signal's default effect;
-    // `_exit` is only reached if that somehow did not end it.
+    // SAFETY: restoring the default action and raising the signal is how a
+    // process takes a signal's default effect (nothing is blocked); `_exit` is
+    // only reached if that somehow did not end it.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, signal);
-        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
         libc::raise(signal);
         libc::_exit(128 + signal)
     }
@@ -247,7 +306,6 @@ fn die(signal: libc::c_int) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::thread::JoinHandleExt;
     use std::sync::mpsc;
 
     const SECS: Duration = Duration::from_secs(60);
@@ -356,12 +414,12 @@ mod tests {
         assert_eq!(Phase::Exited { signalled: false }.status(7), 7);
         assert_eq!(Phase::Live.status(0), 0);
         // Asked, and it stopped inside the timeout: success, however a
-        // stopped command reports it: 0, SIGTERM's 143, or -1 for the signal.
-        for stopped in [0, 143, -1] {
+        // stopped command reports it: 0 or SIGTERM's 143.
+        for stopped in [0, 143] {
             assert_eq!(Phase::Exited { signalled: true }.status(stopped), 0);
         }
         // Asked, and it ended any other way: its own status, which says it
-        // went wrong on the way out.
+        // went wrong on the way out. One killed outright is 137, not a stop.
         for failed in [1, 2, 7, 137, 255] {
             assert_eq!(Phase::Exited { signalled: true }.status(failed), failed);
         }
@@ -426,6 +484,24 @@ mod tests {
         assert_eq!(waits, [None]);
     }
 
+    /// The ends of a stop pipe, as `Watch::install` makes them.
+    fn pipe() -> (UnixStream, UnixStream) {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        (reader, writer)
+    }
+
+    /// `serve` on its own thread, with `end` where the process would end.
+    fn waiter(
+        reader: UnixStream,
+        shared: &Arc<Shared>,
+        window: Duration,
+        end: impl Fn(libc::c_int) + Send + 'static,
+    ) {
+        let waiting = shared.clone();
+        std::thread::spawn(move || serve(reader, &waiting, window, end));
+    }
+
     struct Note;
 
     impl From<Signal> for Note {
@@ -434,94 +510,144 @@ mod tests {
         }
     }
 
-    /// A thread waiting on SIGUSR2 as `Watch::install` starts one waiting on
-    /// SIGTERM and SIGINT, with `end` where the process would end. It has a
-    /// thread of its own: the block applies to it and what it starts, not to
-    /// the rest of the test process.
-    fn waiter(
-        shared: &Arc<Shared>,
-        end: impl Fn(libc::c_int) + Send + 'static,
-    ) -> std::thread::JoinHandle<()> {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let waiting = shared.clone();
-        let handle = std::thread::spawn(move || {
-            let set = block(&[libc::SIGUSR2]).unwrap();
-            ready_tx.send(()).unwrap();
-            serve(set, &waiting, end);
-        });
-        ready_rx.recv().unwrap();
-        handle
-    }
-
-    /// SAFETY: the thread is running and SIGUSR2 is blocked in it, so the
-    /// signal waits there for `sigwait` and is delivered to nothing else.
-    fn signal(thread: &std::thread::JoinHandle<()>) {
-        assert_eq!(
-            unsafe { libc::pthread_kill(thread.as_pthread_t(), libc::SIGUSR2) },
-            0
-        );
-    }
-
-    /// A signal sent to the waiting thread reaches the run as an event, and
-    /// neither undoes what was started nor ends the process.
-    #[test]
-    fn a_signal_reaches_the_run_through_the_waiting_thread() {
+    fn watched() -> (Watch, Arc<Shared>) {
         let shared: Arc<Shared> = Arc::default();
         let watch = Watch {
             timeout: SECS,
             shared: shared.clone(),
         };
+        (watch, shared)
+    }
+
+    /// A request on the pipe reaches the run as an event, and neither undoes
+    /// what was started nor ends the process.
+    #[test]
+    fn a_request_reaches_the_run_through_the_pipe() {
+        use std::io::Write;
+        let (watch, shared) = watched();
         let (note_tx, note_rx) = mpsc::channel::<Note>();
         let (log_tx, log_rx) = mpsc::channel::<&'static str>();
         let undo_tx = log_tx.clone();
         watch.early(move || undo_tx.send("undo").unwrap());
         watch.forward(note_tx);
-        let thread = waiter(&shared, move |_| log_tx.send("end").unwrap());
-        signal(&thread);
+        let (reader, mut writer) = pipe();
+        waiter(reader, &shared, SECS, move |_| log_tx.send("end").unwrap());
+        writer.write_all(&[libc::SIGTERM as u8]).unwrap();
         note_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("the signal became an event");
+            .expect("the request became an event");
         assert!(log_rx.try_recv().is_err(), "nothing was undone or ended");
     }
 
-    /// Before a run is forwarded, a signal undoes what the run had started,
+    /// Before a run is forwarded, a request undoes what the run had started,
     /// newest first, and then ends the process as it always did.
     #[test]
-    fn a_signal_before_a_run_undoes_what_was_started_and_then_ends() {
-        let shared: Arc<Shared> = Arc::default();
-        let watch = Watch {
-            timeout: SECS,
-            shared: shared.clone(),
-        };
-        let (log_tx, log_rx) = mpsc::channel::<&'static str>();
+    fn a_request_before_a_run_undoes_what_was_started_and_then_ends() {
+        use std::io::Write;
+        let (watch, shared) = watched();
+        let (log_tx, log_rx) = mpsc::channel::<String>();
         for name in ["instance", "vm"] {
             let tx = log_tx.clone();
-            watch.early(move || tx.send(name).unwrap());
+            watch.early(move || tx.send(name.to_string()).unwrap());
         }
-        let thread = waiter(&shared, move |_| log_tx.send("end").unwrap());
-        signal(&thread);
+        let (reader, mut writer) = pipe();
+        waiter(reader, &shared, SECS, move |signal| {
+            log_tx.send(format!("end {signal}")).unwrap()
+        });
+        writer.write_all(&[libc::SIGINT as u8]).unwrap();
         let order: Vec<_> = (0..3)
             .map(|_| log_rx.recv_timeout(Duration::from_secs(10)).unwrap())
             .collect();
-        assert_eq!(order, ["vm", "instance", "end"]);
+        let ended = format!("end {}", libc::SIGINT);
+        assert_eq!(order, ["vm", "instance", ended.as_str()]);
     }
 
-    /// The VMM, the file servers and every helper are children of this
-    /// process: they must not start with the stop signals blocked.
+    /// A run that was asked to stop and has not finished when the window ends
+    /// is ended by the thread that heard the request, once.
+    #[test]
+    fn a_run_that_outlasts_its_window_is_ended() {
+        use std::io::Write;
+        let (watch, shared) = watched();
+        let (note_tx, note_rx) = mpsc::channel::<Note>();
+        let (end_tx, end_rx) = mpsc::channel::<libc::c_int>();
+        watch.forward(note_tx);
+        let (reader, mut writer) = pipe();
+        waiter(reader, &shared, Duration::from_millis(100), move |signal| {
+            end_tx.send(signal).unwrap()
+        });
+        writer.write_all(&[libc::SIGTERM as u8]).unwrap();
+        note_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the run heard the request");
+        assert_eq!(
+            end_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            libc::SIGTERM
+        );
+        assert!(
+            end_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "it ends once, not again and again"
+        );
+    }
+
+    /// A run that finishes inside its window is not touched by the clock.
+    #[test]
+    fn a_run_that_has_not_been_asked_has_no_window() {
+        let (watch, shared) = watched();
+        let (note_tx, _note_rx) = mpsc::channel::<Note>();
+        let (end_tx, end_rx) = mpsc::channel::<libc::c_int>();
+        watch.forward(note_tx);
+        let (reader, _writer) = pipe();
+        waiter(reader, &shared, Duration::from_millis(50), move |signal| {
+            end_tx.send(signal).unwrap()
+        });
+        assert!(end_rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    /// The mask of signals named by `key` (`SigBlk`, `SigCgt`) in the text of a
+    /// `/proc/.../status`.
+    #[cfg(target_os = "linux")]
+    fn signals(status: &str, key: &str) -> u64 {
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or_else(|| panic!("{key} is not in {status}"));
+        u64::from_str_radix(line.trim(), 16).unwrap()
+    }
+
+    /// The handler reports through the pipe, blocks nothing, and is not
+    /// inherited: a process this one starts has every signal unblocked and no
+    /// handler of ours, so the VMM and the file servers take SIGTERM as they
+    /// always did.
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_child_does_not_inherit_the_blocked_signals() {
-        let blocked = std::thread::spawn(|| {
-            block(&SIGNALS).unwrap();
-            let out = std::process::Command::new("grep")
-                .args(["^SigBlk:", "/proc/self/status"])
-                .output()
-                .unwrap();
-            String::from_utf8(out.stdout).unwrap()
-        })
-        .join()
-        .unwrap();
-        let mask = blocked.trim().trim_start_matches("SigBlk:").trim();
-        assert_eq!(u64::from_str_radix(mask, 16).unwrap(), 0, "SigBlk: {mask}");
+    fn a_handled_signal_reaches_the_pipe_and_a_child_inherits_nothing() {
+        use std::process::{Command, Stdio};
+        let (mut reader, writer) = pipe();
+        take(&[libc::SIGUSR2], writer.into_raw_fd()).unwrap();
+        // SAFETY: SIGUSR2 has a handler now; raising it runs `report` here.
+        assert_eq!(unsafe { libc::raise(libc::SIGUSR2) }, 0);
+        reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(libc::c_int::from(byte[0]), libc::SIGUSR2);
+
+        let bit = 1u64 << (libc::SIGUSR2 - 1);
+        let own = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        assert_eq!(signals(&own, "SigBlk:"), 0, "nothing is blocked here");
+        assert_ne!(signals(&own, "SigCgt:") & bit, 0, "the handler is here");
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let theirs = std::fs::read_to_string(format!("/proc/{}/status", child.id()));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let theirs = theirs.unwrap();
+        assert_eq!(signals(&theirs, "SigBlk:"), 0, "{theirs}");
+        assert_eq!(signals(&theirs, "SigCgt:") & bit, 0, "{theirs}");
     }
 }

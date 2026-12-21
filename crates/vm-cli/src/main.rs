@@ -95,8 +95,9 @@ fn main() -> Result<()> {
             }
             // SIGTERM and SIGINT stop a run that nobody is typing into: the
             // command is asked to finish, then the VM is stopped with its
-            // disks flushed. They are taken here, before any thread exists,
-            // so that every thread inherits them blocked.
+            // disks flushed. They are taken here, before the VM starts, by
+            // handlers that block nothing, so that the VMM and every other
+            // process started later keeps the default action.
             let watch = (stdio || (!console && !std::io::stdin().is_terminal()))
                 .then(|| stop::Watch::install(Duration::from_secs(stop_timeout)))
                 .transpose()?;

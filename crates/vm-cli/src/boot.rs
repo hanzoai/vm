@@ -168,6 +168,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let verbose = vm.verbose;
 
     // What cannot be combined is refused before anything is read or fetched.
+    refuse_config_beside_root(vm, cfg)?;
     let net = net::resolve(vm, cfg)?;
     let attach = attach::resolve(vm, cfg)?;
     let (proxy_config, zt_plan) = build_network_plan(vm, cfg, allow_net)?;
@@ -799,7 +800,7 @@ pub(crate) fn run_command(
     // However the command ended, the disks that outlive the VM are flushed
     // and the VM is stopped before anything else is reported.
     if prepared.sync_before_stop {
-        let sync = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
+        let sync = sync_guest(&sandbox);
         drop(proxy_handle);
         let finished = finish_checkpoint(sync, sandbox.stop());
         let kept = keep_disks(prepared);
@@ -897,13 +898,26 @@ fn supervise(
     );
     // `ended` is empty only when the command was left behind.
     let code = match ended {
-        Some(done) => done?.unwrap_or(0),
-        None => 0,
+        Some(done) => done?.unwrap_or(vm_proto::frame::LOST),
+        None => vm_proto::frame::LOST,
     };
     if phase == (stop::Phase::Exited { signalled: true }) {
         eprintln!("hanzo-vm: command exited with {code} after the stop request");
     }
     Ok(phase.status(code))
+}
+
+/// How long the guest's `sync` before the VM stops is waited for. A stop
+/// request has its own, shorter bound: see [`stop::GRACE`].
+const SYNC: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Ask the guest to write what it holds to its disks, and wait for the answer,
+/// but not forever: a guest that cannot finish is reported, and the VM is
+/// stopped all the same. The result is the status of `sync`.
+pub(crate) fn sync_guest(sandbox: &Sandbox) -> Result<i32> {
+    sandbox
+        .exec_within(&["sync"], SYNC, &mut std::io::sink(), &mut std::io::sink())?
+        .with_context(|| format!("the guest's sync did not finish within {}s", SYNC.as_secs()))
 }
 
 /// Whether the run leaves a disk behind that the guest wrote: a persistent
@@ -1082,6 +1096,32 @@ fn parse_mount_spec(s: &str) -> Result<MountConfig> {
     let mode = parts.get(2).copied();
 
     parse_mount_parts(&host_path, guest, mode)
+}
+
+/// A root named on the command line is not widened by a file in the project
+/// directory: beside `--mount-root`, the mounts, the permission to write them
+/// and the disks come from the command line too, and `vm.json` naming any of
+/// them is refused.
+fn refuse_config_beside_root(vm: &VmArgs, cfg: &Config) -> Result<()> {
+    if vm.mount_root.is_none() {
+        return Ok(());
+    }
+    let named: Vec<&str> = [
+        ("mounts", cfg.mounts.is_some()),
+        ("allow_host_writes", cfg.allow_host_writes.is_some()),
+        ("attach", cfg.attach.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(key, present)| present.then_some(key))
+    .collect();
+    if !named.is_empty() {
+        bail!(
+            "--mount-root takes --mount, --allow-host-writes and --attach from the \
+             command line only, and vm.json names {}",
+            named.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Mounts stay inside `--mount-root` when it is given, else inside the
@@ -1604,9 +1644,7 @@ mod tests {
     fn refused_in_root(mounts: &[MountConfig], allow: bool, root: &std::path::Path) -> String {
         format!(
             "{:#}",
-            validate_mounts_in_root(mounts, allow, root)
-                .err()
-                .expect("refused")
+            validate_mounts_in_root(mounts, allow, root).expect_err("refused")
         )
     }
 
@@ -1689,6 +1727,44 @@ mod tests {
         assert!(file.contains("not a directory"), "{file}");
         let missing = refused_in_root(&mounts, false, &root.join("absent"));
         assert!(missing.contains("cannot be used"), "{missing}");
+    }
+
+    #[test]
+    fn beside_a_mount_root_vm_json_cannot_add_mounts_writes_or_disks() {
+        use clap::Parser;
+        let vm_of = |extra: &[&str]| {
+            let mut argv = vec!["hanzo-vm", "run"];
+            argv.extend(extra);
+            argv.push("true");
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Commands::Run { vm, .. } => vm,
+                _ => unreachable!(),
+            }
+        };
+        let rooted = vm_of(&["--mount-root", "/"]);
+        let plain = vm_of(&[]);
+        for key in ["mounts", "allow_host_writes", "attach"] {
+            let json = match key {
+                "allow_host_writes" => format!(r#"{{"{key}":true}}"#),
+                _ => format!(r#"{{"{key}":["/x"]}}"#),
+            };
+            let cfg: Config = serde_json::from_str(&json).unwrap();
+            let err = refuse_config_beside_root(&rooted, &cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(key), "{key}: {err}");
+            // Without a root named on the command line, the file is as before.
+            refuse_config_beside_root(&plain, &cfg).unwrap();
+        }
+        let both: Config =
+            serde_json::from_str(r#"{"mounts":["/x"],"attach":["/y"],"cpus":2}"#).unwrap();
+        let err = refuse_config_beside_root(&rooted, &both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mounts, attach"), "{err}");
+        // Settings that expose no host path are the file's to make.
+        let cpus: Config = serde_json::from_str(r#"{"cpus":2,"memory":512}"#).unwrap();
+        refuse_config_beside_root(&rooted, &cpus).unwrap();
     }
 
     #[test]

@@ -449,7 +449,9 @@ mod tests {
         ] {
             let mut argv = vec!["hanzo-vm", "run", "--restore", "/snap"];
             argv.extend(extra);
-            let err = Cli::try_parse_from(argv).err().expect("refused");
+            let Err(err) = Cli::try_parse_from(argv) else {
+                panic!("{extra:?} was accepted");
+            };
             assert_eq!(
                 err.kind(),
                 clap::error::ErrorKind::ArgumentConflict,
