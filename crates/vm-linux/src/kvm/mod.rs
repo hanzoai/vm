@@ -60,6 +60,8 @@ pub struct VmCreateConfig {
     pub disk_path: Option<String>,
     pub disk_read_only: bool,
     pub disk_ephemeral: bool,
+    /// Disks after the root disk: (path, read_only).
+    pub attached: Vec<(String, bool)>,
     pub network_fd: Option<i32>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
@@ -143,14 +145,19 @@ impl KvmVm {
         // (otherwise TLS certs are "not yet valid" since 1970-01-01).
         bus.add(RTC_BASE, RTC_SIZE, Box::new(Pl031::new()));
 
-        // Virtio block
-        if let Some(ref disk_path) = config.disk_path {
-            let blk = BlockBackend::new_with_mode(
-                disk_path,
-                config.disk_read_only,
-                config.disk_ephemeral,
-            )
-            .map_err(|e| VzError::new(format!("failed to open disk: {}", e)))?;
+        // Virtio block: the root disk first, then the attached disks in the
+        // order given, so the guest names them vda, vdb, vdc, ... by it.
+        let root = config
+            .disk_path
+            .iter()
+            .map(|path| (path, config.disk_read_only, config.disk_ephemeral));
+        let attached = config
+            .attached
+            .iter()
+            .map(|(path, read_only)| (path, *read_only, false));
+        for (disk_path, read_only, ephemeral) in root.chain(attached) {
+            let blk = BlockBackend::new_with_mode(disk_path, read_only, ephemeral)
+                .map_err(|e| VzError::new(format!("failed to open disk {disk_path}: {e}")))?;
             let spi = VIRTIO_SPI_BASE + virtio_idx;
             let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
             bus.add(

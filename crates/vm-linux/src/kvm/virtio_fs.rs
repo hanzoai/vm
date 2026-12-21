@@ -792,7 +792,7 @@ impl VirtioBackend for VirtioFsBackend {
         // Both queues (hiprio = 0, request = 1) are handled the same way.
         for q_idx in 0..queues.len() {
             let q = match queues.get_mut(q_idx) {
-                Some(q) if q.ready && q.size > 0 => q,
+                Some(q) if q.usable() => q,
                 _ => continue,
             };
 

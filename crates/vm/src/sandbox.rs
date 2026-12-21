@@ -14,6 +14,7 @@ use crate::backend::terminal;
 use crate::backend::*;
 
 use vm_proto::auth::{self, Token};
+use vm_proto::net::Net;
 use vm_proto::{
     frame, ChmodRequest, CopyRequest, DiscardRequest, ExecRequest, ForwardRequest, ForwardResponse,
     FsOkResponse, MkdirRequest, MountRequest, MountResponse, PortMapping, ReadDirRequest,
@@ -34,17 +35,25 @@ use vm_proto::{
 /// plus the log replay, and a plain exec run has nowhere to show it (dmesg
 /// still works).
 ///
+/// A guest attached to a TAP is told its address on the same line
+/// (`hanzo.net=`, see [`vm_proto::net`]): where the guest is on the network is
+/// part of what it is.
+///
 /// It is a function, not a literal inside the builder, because the command
 /// line is part of what a guest IS: a measurement has to state the same string
 /// the hypervisor is handed, and two spellings of it would be two guests.
-pub fn command_line(verbose: bool, console: bool) -> String {
+pub fn command_line(verbose: bool, console: bool, net: Option<&Net>) -> String {
     let base = "root=/dev/vda rw init=/usr/bin/vm-guest mitigations=off printk.time=1";
-    if verbose {
+    let line = if verbose {
         format!("console={} {}", CONSOLE_DEVICE, base)
     } else if console {
         format!("console={} {} quiet", CONSOLE_DEVICE, base)
     } else {
         format!("{} quiet", base)
+    };
+    match net {
+        Some(net) => format!("{line} {}", net.arg()),
+        None => line,
     }
 }
 
@@ -54,6 +63,28 @@ pub fn command_line(verbose: bool, console: bool) -> String {
 pub struct MountConfig {
     pub host_path: String,
     pub guest_path: String,
+    pub read_only: bool,
+}
+
+/// A pre-created persistent TAP that is the guest's only NIC.
+///
+/// The interface exists before the run and is owned by the user running it
+/// (`ip tuntap add dev IFACE mode tap user USER`); attaching it takes no
+/// privilege. The guest's NIC has exactly `mac`, and `net` is what the guest
+/// is told to configure on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tap {
+    pub iface: String,
+    pub mac: [u8; 6],
+    pub net: Net,
+}
+
+/// An extra disk after the root disk, in the order it is attached: the guest
+/// sees `/dev/vdb`, `/dev/vdc`, and so on. It is written in place, never
+/// copied, and nothing deletes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disk {
+    pub path: String,
     pub read_only: bool,
 }
 
@@ -71,6 +102,8 @@ pub struct VmConfigBuilder {
     nbd_uri: Option<String>,
     mounts: Vec<MountConfig>,
     sync_disk: bool,
+    tap: Option<Tap>,
+    disks: Vec<Disk>,
 }
 
 impl VmConfigBuilder {
@@ -87,6 +120,8 @@ impl VmConfigBuilder {
             nbd_uri: None,
             mounts: Vec::new(),
             sync_disk: true,
+            tap: None,
+            disks: Vec::new(),
         }
     }
 
@@ -145,6 +180,18 @@ impl VmConfigBuilder {
         self
     }
 
+    /// Attach the guest's only NIC to a pre-created TAP, on the LAN the TAP is on.
+    pub fn tap(mut self, tap: Tap) -> Self {
+        self.tap = Some(tap);
+        self
+    }
+
+    /// Attach an extra disk after the root disk and any attached before it.
+    pub fn attach(mut self, disk: Disk) -> Self {
+        self.disks.push(disk);
+        self
+    }
+
     /// Use an NBD server for the root disk instead of a direct disk image.
     pub fn nbd_uri(mut self, uri: impl Into<String>) -> Self {
         self.nbd_uri = Some(uri.into());
@@ -170,10 +217,18 @@ impl VmConfigBuilder {
             boot_loader.set_initrd(initrd);
         }
 
+        if self.tap.is_some() && self.network_fd.is_some() {
+            bail!("a TAP and the proxy cannot both be the guest's NIC");
+        }
+
         let token = new_token()?;
         boot_loader.set_command_line(&format!(
             "{} {}",
-            command_line(self.verbose, self.console),
+            command_line(
+                self.verbose,
+                self.console,
+                self.tap.as_ref().map(|tap| &tap.net)
+            ),
             auth::cmdline_arg(&token)
         ));
 
@@ -222,7 +277,46 @@ impl VmConfigBuilder {
             .map_err(|e| anyhow::anyhow!("Failed to create disk attachment: {}", e))?;
             VirtioBlockDevice::new(&disk_attachment)
         };
-        config.set_storage_devices(&[&block_device]);
+        // The root disk is first, so it is `/dev/vda`; the rest follow in the
+        // order they were attached. They are written through to the file with
+        // the host's own flush behind every guest flush, whatever the root is.
+        let attachments = self
+            .disks
+            .iter()
+            .map(|disk| {
+                DiskImageAttachment::new_with_options(
+                    &disk.path,
+                    disk.read_only,
+                    DiskImageCachingMode::Cached,
+                    DiskImageSynchronizationMode::Fsync,
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to attach {}: {}", disk.path, e))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let attached: Vec<VirtioBlockDevice> = attachments
+            .iter()
+            .map(|a| VirtioBlockDevice::new(a))
+            .collect();
+        let mut storage: Vec<&dyn StorageDevice> = vec![&block_device];
+        storage.extend(attached.iter().map(|disk| disk as &dyn StorageDevice));
+        config.set_storage_devices(&storage);
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(tap) = &self.tap {
+                let attachment = TapNetworkAttachment::new(&tap.iface)
+                    .map_err(|e| anyhow::anyhow!("Failed to attach TAP {}: {}", tap.iface, e))?;
+                let net_device = VirtioNetworkDevice::new_with_tap(&attachment);
+                net_device.set_mac_address(&MACAddress::new_with_bytes(tap.mac));
+                config.set_network_devices(&[net_device]);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.tap.is_some() {
+                bail!("a TAP is attached on Linux hosts only");
+            }
+        }
 
         if let Some(fd) = self.network_fd {
             let net_attachment = FileHandleNetworkAttachment::new(fd);
@@ -568,48 +662,56 @@ impl Sandbox {
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> Result<i32> {
-        let stream = self.connect_vsock()?;
-        let mut writer = stream.try_clone()?;
-        let mut reader = stream;
+        Ok(self
+            .start_exec(argv, env)?
+            .wait(stdout, stderr)?
+            .unwrap_or(frame::LOST))
+    }
 
-        self.send_mount_requests(&mut writer, &mut reader)?;
+    /// Run a command as [`exec`](Self::exec) does, and give up on it after
+    /// `limit`: the wait ends and the command is left to the guest. `None` is
+    /// no status, because the limit passed or the guest went away. A guest
+    /// that has stopped answering cannot hold the caller.
+    pub fn exec_within(
+        &self,
+        argv: &[impl AsRef<str>],
+        limit: Duration,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Result<Option<i32>> {
+        use std::sync::mpsc::{self, RecvTimeoutError};
 
-        let req = ExecRequest {
-            argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
-            env: env.clone(),
-            tty: None,
-            rows: None,
-            cols: None,
-            cwd: None,
-        };
-        frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
-
-        let mut exit_code = 0;
-
-        loop {
-            match frame::read_frame(&mut reader).context("reading vsock response")? {
-                Some((frame::STDOUT, payload)) => {
-                    stdout.write_all(&payload)?;
+        let exec = self.start_exec(argv, &HashMap::new())?;
+        let terminator = exec.terminator()?;
+        let (done, finished) = mpsc::channel::<()>();
+        let watchdog = std::thread::Builder::new()
+            .name("hanzo-vm-limit".into())
+            .spawn(move || {
+                let late = finished.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+                if late {
+                    terminator.abandon();
                 }
-                Some((frame::STDERR, payload)) => {
-                    stderr.write_all(&payload)?;
-                }
-                Some((frame::EXIT, payload)) => {
-                    exit_code = frame::parse_exit_code(&payload).unwrap_or(0);
-                    break;
-                }
-                Some((frame::ERROR, payload)) => {
-                    let msg = String::from_utf8_lossy(&payload);
-                    write!(stderr, "guest error: {}", msg)?;
-                    exit_code = 1;
-                    break;
-                }
-                Some(_) => {}  // unknown type, skip
-                None => break, // EOF
-            }
+                late
+            })
+            .context("start the command's time limit")?;
+        let ended = exec.wait(stdout, stderr);
+        drop(done);
+        let late = watchdog.join().unwrap_or(false);
+        match ended {
+            Ok(Some(code)) => Ok(Some(code)),
+            _ if late => Ok(None),
+            other => other,
         }
+    }
 
-        Ok(exit_code)
+    /// Start a command in the guest and return before it finishes, so that
+    /// something else can end it: see [`Exec::terminator`].
+    pub fn start_exec(
+        &self,
+        argv: &[impl AsRef<str>],
+        env: &HashMap<String, String>,
+    ) -> Result<Exec> {
+        Ok(Exec(self.open_exec(argv, env, None)?))
     }
 
     /// Ask the guest's platform for a report over `bind`.
@@ -1063,8 +1165,7 @@ impl Sandbox {
                     }
                     Ok(Some((frame::EXIT, payload))) => {
                         let _ = stdout.flush();
-                        *exit_code_b.lock().unwrap() =
-                            frame::parse_exit_code(&payload).unwrap_or(0);
+                        *exit_code_b.lock().unwrap() = frame::exit_status(&payload);
                         break;
                     }
                     Ok(Some((frame::ERROR, payload))) => {
@@ -1229,6 +1330,63 @@ impl Sandbox {
             };
             std::thread::sleep(Duration::from_millis(interval));
         }
+    }
+}
+
+// --- Exec ---
+
+/// A command running in the guest, its output not yet read.
+pub struct Exec(TcpStream);
+
+/// What ends a running command from another thread.
+pub struct Terminator(TcpStream);
+
+impl Exec {
+    /// A handle that can end this command while [`wait`](Self::wait) blocks.
+    pub fn terminator(&self) -> Result<Terminator> {
+        Ok(Terminator(self.0.try_clone()?))
+    }
+
+    /// Relay the command's output until it exits. `Some(code)` is its exit
+    /// status ([`frame::exit_status`]: a command killed by a signal is 137);
+    /// `None` means the connection ended without one, because the guest went
+    /// away or the wait was [abandoned](Terminator::abandon), and whoever
+    /// hands on a status for it hands on [`frame::LOST`].
+    /// A writer that fails (a closed pipe, a full disk) loses the output and
+    /// nothing else: the wait goes on, so the command's status still arrives.
+    pub fn wait(mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<Option<i32>> {
+        loop {
+            match frame::read_frame(&mut self.0).context("reading vsock response")? {
+                Some((frame::STDOUT, payload)) => {
+                    let _ = stdout.write_all(&payload);
+                }
+                Some((frame::STDERR, payload)) => {
+                    let _ = stderr.write_all(&payload);
+                }
+                Some((frame::EXIT, payload)) => return Ok(Some(frame::exit_status(&payload))),
+                Some((frame::ERROR, payload)) => {
+                    let msg = String::from_utf8_lossy(&payload);
+                    let _ = write!(stderr, "guest error: {}", msg);
+                    return Ok(Some(1));
+                }
+                Some(_) => {}            // unknown type, skip
+                None => return Ok(None), // EOF
+            }
+        }
+    }
+}
+
+impl Terminator {
+    /// Send SIGTERM to the command's process group, the way the guest
+    /// answers a kill request. The command decides what to do with it.
+    pub fn terminate(&self) -> std::io::Result<()> {
+        frame::write_frame(&mut &self.0, frame::KILL, &[])
+    }
+
+    /// Stop waiting for the command: the connection is cut and `wait`
+    /// returns without an exit status. The command itself is not touched.
+    pub fn abandon(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
 

@@ -172,3 +172,51 @@ pub fn parse_exit_code(payload: &[u8]) -> Option<i32> {
         payload[0], payload[1], payload[2], payload[3],
     ]))
 }
+
+/// The status of a command that ended without reporting one: the guest went
+/// away, or what it sent could not be read. Never a success.
+pub const LOST: i32 = 255;
+
+/// The status of a command the guest reports as killed by a signal.
+pub const KILLED: i32 = 128 + 9;
+
+/// The guest's own word for death by a signal, which it cannot say which.
+const BY_SIGNAL: i32 = -1;
+
+/// The status to hand on for an EXIT payload: the command's own, [`KILLED`]
+/// for one the guest reports as signalled (a command killed or out of memory
+/// must not look like one that stopped), [`LOST`] for a payload that says
+/// nothing.
+pub fn exit_status(payload: &[u8]) -> i32 {
+    match parse_exit_code(payload) {
+        Some(BY_SIGNAL) => KILLED,
+        Some(code) => code,
+        None => LOST,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_is_the_commands_own() {
+        for code in [0, 1, 2, 126, 143, 255] {
+            assert_eq!(exit_status(&exit_payload(code)), code);
+        }
+    }
+
+    #[test]
+    fn a_command_the_guest_says_was_signalled_was_killed() {
+        assert_eq!(exit_status(&exit_payload(-1)), KILLED);
+        assert_eq!(KILLED, 137);
+    }
+
+    #[test]
+    fn a_payload_that_says_nothing_is_not_a_success() {
+        for payload in [&[][..], &[0][..], &[0, 0, 0][..]] {
+            assert_eq!(exit_status(payload), LOST);
+        }
+        assert_ne!(LOST, 0);
+    }
+}

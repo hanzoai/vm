@@ -1,15 +1,20 @@
 mod assets;
+mod attach;
 mod boot;
 mod checkpoint;
 mod cli;
 mod config;
 mod measure;
+mod net;
 mod resize;
 mod stamp;
 mod stdio;
+mod stop;
 mod zt;
 
+use std::io::IsTerminal;
 use std::process;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -47,6 +52,11 @@ fn main() -> Result<()> {
                     "exclusive_guest_cid": exclusive_guest_cid,
                     "guest_auth": true,
                     "guest_image": vm_proto::auth::GUEST_AUTH,
+                    // `--net tap=...` and `--attach PATH[:ro]` are Linux-only.
+                    "net_tap": cfg!(target_os = "linux"),
+                    "attach": cfg!(target_os = "linux"),
+                    "mount_root": true,
+                    "stop_timeout": cfg!(unix),
                 })
             );
         }
@@ -57,6 +67,7 @@ fn main() -> Result<()> {
             restore,
             console,
             stdio,
+            stop_timeout,
             command,
         } => {
             if let Some(ref snap_dir) = restore {
@@ -82,6 +93,15 @@ fn main() -> Result<()> {
                 };
                 process::exit(code);
             }
+            // SIGTERM and SIGINT stop a run that nobody is typing into: the
+            // command is asked to finish, then the VM is stopped with its
+            // disks flushed. They are taken here, before the VM starts, by
+            // handlers that block nothing, so that the VMM and every other
+            // process started later keeps the default action.
+            let watch = (stdio || (!console && !std::io::stdin().is_terminal()))
+                .then(|| stop::Watch::install(Duration::from_secs(stop_timeout)))
+                .transpose()?;
+
             let cfg = load_config(vm.config.as_deref())?;
 
             // Command resolution: CLI args > config > default /bin/sh
@@ -106,21 +126,23 @@ fn main() -> Result<()> {
             };
             let prepared =
                 boot::prepare_vm_with_persist(plan, !stdio && !console, persist.as_deref())?;
+            let (scratch, instance_dir) = (prepared.scratch(), prepared.instance_dir.clone());
+            if let Some(watch) = &watch {
+                let (scratch, instance_dir) = (scratch.clone(), instance_dir.clone());
+                watch.early(move || boot::clean(scratch.as_deref(), &instance_dir));
+            }
 
             let result = if let Some(launch) = &launch {
-                stdio::run_stdio(&prepared, launch)
+                stdio::run_stdio(&prepared, launch, watch.as_ref())
             } else if console {
                 run_console(&prepared)
             } else {
-                boot::run_command(&prepared, &command).map(|r| r.exit_code)
+                boot::run_command(&prepared, &command, watch.as_ref()).map(|r| r.exit_code)
             };
 
             // Never delete a persistent named disk or the shared source image;
             // only clean ephemeral per-run working copies.
-            if !prepared.persist && prepared.work_rootfs != prepared.plan.source_rootfs {
-                let _ = std::fs::remove_file(&prepared.work_rootfs);
-            }
-            let _ = std::fs::remove_dir_all(&prepared.instance_dir);
+            boot::clean(scratch.as_deref(), &instance_dir);
             boot::trace_boot("instance dir removed");
             process::exit(result?);
         }

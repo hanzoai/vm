@@ -22,6 +22,9 @@ pub(crate) struct ConfigData {
     pub disk_path: Option<String>,
     pub disk_read_only: bool,
     pub disk_ephemeral: bool,
+    /// Disks after the root disk, in the order the guest sees them:
+    /// (path, read_only). They are never ephemeral.
+    pub attached: Vec<(String, bool)>,
     pub network_fd: Option<RawFd>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
@@ -50,6 +53,7 @@ impl VirtualMachineConfiguration {
                 disk_path: None,
                 disk_read_only: false,
                 disk_ephemeral: false,
+                attached: Vec::new(),
                 network_fd: None,
                 network_mac: None,
                 has_socket: false,
@@ -83,12 +87,17 @@ impl VirtualMachineConfiguration {
         }
     }
 
+    /// The first device is the root disk; the rest are attached after it.
     pub fn set_storage_devices(&self, devices: &[&dyn StorageDevice]) {
         if let Some(device) = devices.first() {
             let mut inner = self.inner.borrow_mut();
             inner.disk_path = device.get_disk_path().map(|s| s.to_string());
             inner.disk_read_only = device.get_read_only();
             inner.disk_ephemeral = device.get_ephemeral();
+            inner.attached = devices[1..]
+                .iter()
+                .filter_map(|d| Some((d.get_disk_path()?.to_string(), d.get_read_only())))
+                .collect();
         }
     }
 

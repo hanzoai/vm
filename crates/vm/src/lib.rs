@@ -9,7 +9,10 @@ mod sandbox;
 pub use clone::{clone_file, reflink_file};
 
 pub use private::private_dir;
-pub use sandbox::{command_line, MountConfig, PortForwardHandle, Sandbox, VmConfigBuilder};
+pub use sandbox::{
+    command_line, Disk, Exec, MountConfig, PortForwardHandle, Sandbox, Tap, Terminator,
+    VmConfigBuilder,
+};
 pub use vm_proto::{
     frame, ExecRequest, ForwardRequest, ForwardResponse, MountRequest, MountResponse, PortMapping,
     ReadFileRequest, WriteFileRequest, WriteFileResponse, VSOCK_PORT, VSOCK_PORT_FORWARD,

@@ -10,6 +10,7 @@ use vm::Sandbox;
 use vm_proto::{frame, WatchEvent};
 
 use crate::boot::{self, PreparedVm};
+use crate::stop;
 
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -292,6 +293,90 @@ struct ProcessHandle {
     input_tx: std::sync::mpsc::Sender<ProcessInput>,
 }
 
+// --- What the main loop waits on ---
+
+/// Everything the main loop reacts to arrives on one channel, so that a stop
+/// request is heard while it waits for the driver's next line.
+enum Input {
+    Line(String),
+    /// Stdin ended: the driver has left.
+    Closed,
+    /// SIGTERM or SIGINT.
+    Signal,
+    /// A spawned process ended.
+    Exited,
+}
+
+impl From<stop::Signal> for Input {
+    fn from(_: stop::Signal) -> Input {
+        Input::Signal
+    }
+}
+
+/// Tells the main loop a spawned process has ended, however its thread leaves.
+struct Ended(std::sync::mpsc::Sender<Input>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.send(Input::Exited);
+    }
+}
+
+/// Ask every spawned process to finish and wait for the ones still running,
+/// as long as `timeout` allows. `alive` counts them; the phase says how it
+/// ended. A second stop request, or the timeout, leaves the rest to the VM
+/// stop that follows.
+fn drain(
+    processes: &HashMap<String, ProcessHandle>,
+    mut alive: usize,
+    inputs: &std::sync::mpsc::Receiver<Input>,
+    timeout: std::time::Duration,
+) -> stop::Phase {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut first = Some(stop::Event::Signal);
+    stop::drive(
+        stop::Phase::Live,
+        timeout,
+        |wait| {
+            if let Some(event) = first.take() {
+                return event;
+            }
+            let begun = std::time::Instant::now();
+            loop {
+                if alive == 0 {
+                    return stop::Event::Exited;
+                }
+                let left = wait.map(|w| w.saturating_sub(begun.elapsed()));
+                let input = match left {
+                    None => inputs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    Some(left) => inputs.recv_timeout(left),
+                };
+                match input {
+                    Ok(Input::Signal) => return stop::Event::Signal,
+                    Ok(Input::Exited) => alive = alive.saturating_sub(1),
+                    // Nobody is served while the VM is being stopped.
+                    Ok(Input::Line(_) | Input::Closed) => {}
+                    Err(RecvTimeoutError::Timeout) => return stop::Event::Tick,
+                    Err(RecvTimeoutError::Disconnected) => return stop::Event::Exited,
+                }
+            }
+        },
+        |action| match action {
+            stop::Action::Terminate => {
+                eprintln!("hanzo-vm: stop requested; asking the running processes to finish");
+                for handle in processes.values() {
+                    let _ = handle.input_tx.send(ProcessInput::Kill);
+                }
+            }
+            stop::Action::Abandon => {
+                eprintln!("hanzo-vm: processes still running; stopping the VM under them");
+            }
+            stop::Action::Nothing => {}
+        },
+    )
+}
+
 // --- Shared writer ---
 
 type SharedWriter = Arc<Mutex<io::Stdout>>;
@@ -335,7 +420,11 @@ fn send_error_shared(
     )
 }
 
-pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Result<i32> {
+pub(crate) fn run_stdio(
+    prepared: &PreparedVm,
+    launch: &vm_measure::Log,
+    watch: Option<&stop::Watch>,
+) -> Result<i32> {
     let out: SharedWriter = Arc::new(Mutex::new(io::stdout()));
 
     // Set up proxy networking if --allow-net or --zt
@@ -351,6 +440,8 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
         nbd_uri.as_deref(),
     )?);
     sandbox.start()?;
+    boot::stop_early(watch, &sandbox);
+    boot::require_net(prepared, &sandbox)?;
 
     // Inject CA cert and secret placeholders when MITM is needed
     let secret_env: HashMap<String, String> = if let Some(ref handle) = proxy_handle {
@@ -376,13 +467,20 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
         None
     };
 
-    serve_stdio_loop(sandbox, out, Some(prepared), secret_env, Some(launch))
+    serve_stdio_loop(
+        sandbox,
+        out,
+        Some(prepared),
+        secret_env,
+        Some(launch),
+        watch,
+    )
 }
 
 pub(crate) fn run_stdio_restored(snap_dir: &std::path::Path) -> Result<i32> {
     let out: SharedWriter = Arc::new(Mutex::new(io::stdout()));
     let sandbox = Arc::new(Sandbox::from_snapshot(snap_dir)?);
-    serve_stdio_loop(sandbox, out, None, HashMap::new(), None)
+    serve_stdio_loop(sandbox, out, None, HashMap::new(), None, None)
 }
 
 fn serve_stdio_loop(
@@ -391,6 +489,7 @@ fn serve_stdio_loop(
     prepared: Option<&PreparedVm>,
     secret_env: HashMap<String, String>,
     launch: Option<&vm_measure::Log>,
+    watch: Option<&stop::Watch>,
 ) -> Result<i32> {
     // Event channel: background threads -> main loop
     let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
@@ -467,17 +566,58 @@ fn serve_stdio_loop(
         }
     });
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Err(_) => break,
-            Ok(_) => {}
+    // The driver's lines are read on a thread of their own, one at a time: it
+    // reads the next only once the last has been dealt with, so a driver that
+    // writes faster than requests are served waits in its pipe as it always
+    // did. Stop requests and the end of spawned processes join the lines on
+    // the same channel.
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<Input>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let lines = input_tx.clone();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = lines.send(Input::Closed);
+                    return;
+                }
+                Ok(_) => {}
+            }
+            if lines.send(Input::Line(line)).is_err() || done_rx.recv().is_err() {
+                return;
+            }
         }
+    });
+    if let Some(watch) = watch {
+        watch.forward(input_tx.clone());
+    }
+
+    let mut status = 0;
+    let mut alive = 0usize;
+    let mut owed = false;
+    loop {
+        if std::mem::take(&mut owed) {
+            let _ = done_tx.send(());
+        }
+        let line = match input_rx.recv() {
+            Ok(Input::Line(line)) => {
+                owed = true;
+                line
+            }
+            Ok(Input::Closed) | Err(_) => break, // EOF
+            Ok(Input::Exited) => {
+                alive = alive.saturating_sub(1);
+                continue;
+            }
+            Ok(Input::Signal) => {
+                let timeout = watch.map_or(std::time::Duration::ZERO, |w| w.timeout());
+                status = drain(&processes, alive, &input_rx, timeout).status(0);
+                break;
+            }
+        };
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -532,8 +672,10 @@ fn serve_stdio_loop(
                 let pid = format!("p{}", pid_counter);
 
                 // Channel for sending stdin/kill to the process
-                let (input_tx, input_rx) = std::sync::mpsc::channel::<ProcessInput>();
-                processes.insert(pid.clone(), ProcessHandle { input_tx });
+                let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<ProcessInput>();
+                processes.insert(pid.clone(), ProcessHandle { input_tx: stdin_tx });
+                alive += 1;
+                let ended = Ended(input_tx.clone());
 
                 let sb = sandbox.clone();
                 let tx = event_tx.clone();
@@ -566,7 +708,7 @@ fn serve_stdio_loop(
                     // loop finishes — on Apple vsock, dropping the original fd
                     // closes the entire connection even if a dup'd reader exists.
                     let input_thread = std::thread::spawn(move || -> std::net::TcpStream {
-                        for msg in input_rx {
+                        for msg in stdin_rx {
                             match msg {
                                 ProcessInput::Stdin(data) => {
                                     if frame::write_frame(&mut vsock_writer, frame::STDIN, &data)
@@ -603,7 +745,7 @@ fn serve_stdio_loop(
                                 });
                             }
                             Ok(Some((frame::EXIT, data))) => {
-                                let code = frame::parse_exit_code(&data).unwrap_or(0);
+                                let code = frame::exit_status(&data);
                                 let _ = tx.send(Event::Exit {
                                     pid: pid_for_read.clone(),
                                     code,
@@ -632,6 +774,9 @@ fn serve_stdio_loop(
                         }
                     }
 
+                    // The process is over: say so before waiting for the writer,
+                    // which lives as long as its handle does.
+                    drop(ended);
                     let _ = input_thread.join();
                 });
 
@@ -1005,9 +1150,13 @@ fn serve_stdio_loop(
     }
 
     if prepared.is_some_and(|p| p.sync_before_stop) && sandbox.state() == vm::VmState::Running {
-        let _ = sandbox.exec(&["sync"], &mut io::sink(), &mut io::sink());
+        let _ = boot::sync_guest(&sandbox);
     }
-    Ok(stop(&sandbox, event_tx))
+    stop(&sandbox, event_tx);
+    if let Some(prepared) = prepared {
+        boot::keep_disks(prepared)?;
+    }
+    Ok(status)
 }
 
 /// Stop the vm and go.
@@ -1018,10 +1167,9 @@ fn serve_stdio_loop(
 /// process sat in a join for as long as the machine was up, still holding the
 /// forwarded ports, so the next `hanzo up` could not bind them. There is also
 /// nobody left to narrate to — EOF on stdin IS the driver leaving.
-fn stop(sandbox: &Sandbox, event_tx: std::sync::mpsc::Sender<Event>) -> i32 {
+fn stop(sandbox: &Sandbox, event_tx: std::sync::mpsc::Sender<Event>) {
     let _ = sandbox.stop();
     drop(event_tx);
-    0
 }
 
 fn handle_exec(

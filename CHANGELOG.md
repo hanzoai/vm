@@ -1,5 +1,52 @@
 # Changelog
 
+## 2.2.3
+
+- `run --net tap=IFACE,mac=...,ip=A.B.C.D/N,gw=...[,dns=...]` puts the guest on
+  a pre-created TAP as its only NIC, with that MAC and address. The TAP is
+  attached without privilege and never created. The guest is told on the kernel
+  command line (`hanzo.net=`), so `measure` states it. Refused beside every
+  proxy flag and `vm.json` setting. arm64 reads and writes the TAP; x86_64
+  hands it to cloud-hypervisor by name.
+- `run --attach PATH[:ro]` (repeatable) attaches extra disks after the root, in
+  order, written in place. The arm64 block device now negotiates
+  `VIRTIO_BLK_F_FLUSH` and serves flush with `fsync` (other request types it
+  does not serve answer `UNSUPP`), so a guest's `fsync` reaches the file; this
+  covers `--persist` disks too. The host `fsync`s persistent and attached disks
+  after the VM stops.
+- `run --stop-timeout SECS` (default 60): SIGTERM or SIGINT asks the command
+  to finish, then stops the VM with its disks flushed. Exit 0 if the command
+  finished in time with 0 or 143, 143 if it did not finish. The signals are
+  taken by handlers that write to a pipe and block nothing, so no process the
+  run starts inherits a mask. The guest's `sync` is waited for at most five
+  minutes, and a run still going `--stop-timeout` plus a minute after the first
+  signal is ended.
+- A TAP guest is checked after boot: it must show the address and default
+  route it was given, or the VM is stopped and the run fails. An image from
+  before `hanzo.net` keeps the proxy's `10.0.0.2` otherwise. The NIC drops
+  frames whose source MAC is not its own.
+- Attached disks and a `--persist` root are `flock`ed for the life of the VM
+  (exclusive when writable, shared when `:ro`); a second writer is refused. A
+  writable block device is opened `O_EXCL`. A block device is attached at its
+  real size, not size 0. The block and network devices bound every guest
+  address, length and descriptor chain: a transfer past the disk, a chain that
+  loops, a queue that is not a power of two and an oversize packet end that
+  request or are dropped, never the VMM.
+- `run --mount-root DIR` holds `--mount` host paths under `DIR` (absolute and
+  canonical; `/` is allowed) instead of the current directory. Command line
+  only: a `vm.json` that names `mount_root` is refused, and beside the flag so
+  is one that names `mounts`, `allow_host_writes` or `attach`.
+- `run --restore` refuses `--attach`, `--net` and `--persist`.
+- A signal before the command is watched stops the VM and removes the instance
+  directory. A closed or full stdout no longer ends the wait for the command's
+  status. A command that exits with a status other than the one the stop
+  asked for keeps it, even after a stop request. A command the guest reports
+  killed by a signal exits 137, and a guest that goes away without a status
+  255; neither was 0 before.
+- A guest cannot resize a queue that is ready, and a device reset clears its
+  queues.
+- `hanzo-vm capabilities` adds `net_tap`, `attach`, `mount_root` and `stop_timeout`.
+
 ## 2.2.2
 
 - Every cloud-hypervisor VM has its own guest CID. They all had CID 3. The

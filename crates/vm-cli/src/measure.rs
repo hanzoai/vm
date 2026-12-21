@@ -31,7 +31,8 @@ pub(crate) fn cache(recompute: bool) -> Cache {
 pub(crate) fn launch(plan: &Plan, console: bool, cache: &mut Cache) -> Result<Log> {
     let mut log = Log::default();
     log.file("kernel", plan.kernel_path.as_ref(), cache)?;
-    log.text("cmdline", &vm::command_line(plan.verbose, console));
+    let net = plan.net.as_ref().map(|tap| &tap.net);
+    log.text("cmdline", &vm::command_line(plan.verbose, console, net));
     if let Some(initrd) = &plan.initrd_path {
         log.file("initrd", initrd.as_ref(), cache)?;
     }

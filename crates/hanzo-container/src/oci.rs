@@ -645,7 +645,10 @@ impl VmPlan {
         } else {
             launch.text("kernel-ref", &assets.kernel_path.display().to_string());
         }
-        launch.text("cmdline", &vm::command_line(assets.verbose_console, false));
+        launch.text(
+            "cmdline",
+            &vm::command_line(assets.verbose_console, false, None),
+        );
         if let Some(ref initrd) = assets.initrd_path {
             if initrd.exists() {
                 launch.file("initrd", initrd, cache)?;

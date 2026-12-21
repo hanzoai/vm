@@ -14,6 +14,9 @@ pub mod auth;
 /// The vsock address each guest holds, one allocator for every backend.
 pub mod cid;
 
+/// The static network a guest is told on its kernel command line.
+pub mod net;
+
 // --- Exec protocol ---
 
 #[derive(Serialize, Deserialize)]

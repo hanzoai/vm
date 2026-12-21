@@ -194,7 +194,13 @@ fn boot_config(
         } else {
             d["image_type"] = json!("Raw");
         }
-        cfg["disks"] = json!([d]);
+        let mut disks = vec![d];
+        // Attached disks follow the root, in the order the guest sees them.
+        // Raw, never copy-on-write: what the guest writes is the file.
+        for (path, read_only) in &c.attached {
+            disks.push(json!({ "path": path, "readonly": read_only, "image_type": "Raw" }));
+        }
+        cfg["disks"] = json!(disks);
     }
     if let Some(cid) = guest_cid {
         cfg["vsock"] = json!({ "cid": cid, "socket": vsock_socket });
@@ -212,13 +218,18 @@ fn boot_config(
             })
             .collect();
     }
-    if c.network_fd.is_some() {
-        let mut net = json!({
-            "vhost_user": true,
-            "vhost_socket": net_socket.to_string_lossy(),
-            "num_queues": 2,
-            "queue_size": 256,
-        });
+    if c.network_fd.is_some() || c.network_tap.is_some() {
+        // A TAP is the VMM's own device; the proxy socketpair is served by the
+        // in-process vhost-user backend.
+        let mut net = match &c.network_tap {
+            Some(tap) => json!({ "tap": tap, "num_queues": 2, "queue_size": 256 }),
+            None => json!({
+                "vhost_user": true,
+                "vhost_socket": net_socket.to_string_lossy(),
+                "num_queues": 2,
+                "queue_size": 256,
+            }),
+        };
         if let Some(mac) = c.network_mac {
             net["mac"] = json!(format!(
                 "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -228,6 +239,12 @@ fn boot_config(
         cfg["net"] = json!([net]);
     }
     cfg
+}
+
+/// Whether nothing the guest wrote outlives it, so the VMM may be killed
+/// outright. An attached disk is durable: its VMM is shut down, not killed.
+fn discards_everything(c: &ConfigData) -> bool {
+    c.disk_ephemeral && c.attached.is_empty()
 }
 
 /// Locate a helper binary on PATH or in `~/.local/bin`.
@@ -428,7 +445,9 @@ impl VirtualMachine {
                 disk_path: None,
                 disk_read_only: false,
                 disk_ephemeral: false,
+                attached: Vec::new(),
                 network_fd: None,
+                network_tap: None,
                 network_mac: None,
                 has_socket: true,
                 mounts: Vec::new(),
@@ -573,7 +592,7 @@ impl VirtualMachine {
     }
 
     pub fn stop(&self) -> Result<()> {
-        if self.config.disk_ephemeral {
+        if discards_everything(&self.config) {
             // Ephemeral discard-disk VM: guest command already completed, no
             // disk durability requested. Terminate directly for sub-25ms reclaim.
             if let Some(pid) = *self.ch_pid.lock().unwrap() {
@@ -946,7 +965,9 @@ mod tests {
             disk_path: Some(disk.into()),
             disk_read_only: true,
             disk_ephemeral: true,
+            attached: Vec::new(),
             network_fd: None,
+            network_tap: None,
             network_mac: None,
             has_socket: true,
             mounts: Vec::new(),
@@ -1112,5 +1133,64 @@ mod tests {
         assert_eq!(cfg["net"][0]["mac"], "02:00:00:00:00:01");
         assert_eq!(cfg["net"][0]["vhost_user"], true);
         assert_eq!(cfg["fs"][0]["tag"], "work");
+    }
+
+    #[test]
+    fn attached_disks_follow_the_root_in_order_and_are_raw() {
+        let mut c = machine("/d/rootfs.ext4");
+        c.attached = vec![
+            ("/d/data.img".to_string(), false),
+            ("/dev/mapper/pool".to_string(), true),
+        ];
+        let cfg = boot_config(
+            &c,
+            Some(0x8000_1002),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        let disks = cfg["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 3);
+        assert_eq!(disks[0]["path"], "/d/rootfs.ext4");
+        assert_eq!(disks[1]["path"], "/d/data.img");
+        assert_eq!(disks[1]["readonly"], false);
+        assert_eq!(disks[1]["image_type"], "Raw");
+        assert_eq!(disks[2]["path"], "/dev/mapper/pool");
+        assert_eq!(disks[2]["readonly"], true);
+        // The VMM is not asked for direct I/O: a flush is an fsync of the file.
+        assert!(disks.iter().all(|d| d.get("direct").is_none()));
+    }
+
+    #[test]
+    fn a_tap_is_given_to_the_vmm_by_name_with_the_guests_mac() {
+        let mut c = machine("/d/rootfs.ext4");
+        c.network_tap = Some("hvtap0".into());
+        c.network_mac = Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        let cfg = boot_config(
+            &c,
+            Some(0x8000_1003),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        let net = &cfg["net"][0];
+        assert_eq!(net["tap"], "hvtap0");
+        assert_eq!(net["mac"], "02:aa:bb:cc:dd:ee");
+        assert!(net.get("vhost_user").is_none() && net.get("vhost_socket").is_none());
+        // The VMM is never asked to configure the host side of the TAP.
+        assert!(net.get("ip").is_none() && net.get("mask").is_none());
+    }
+
+    #[test]
+    fn a_vm_with_an_attached_disk_is_shut_down_not_killed() {
+        let mut c = machine("/d/rootfs.ext4");
+        assert!(discards_everything(&c));
+        c.attached = vec![("/d/data.img".to_string(), false)];
+        assert!(!discards_everything(&c));
+        c.attached.clear();
+        c.disk_ephemeral = false;
+        assert!(!discards_everything(&c));
     }
 }
