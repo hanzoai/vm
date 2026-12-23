@@ -26,14 +26,15 @@ packages=(ca-certificates curl git iproute2 iptables nftables
 case "$PROFILE" in
     base) ;;
     coding) packages+=(python3 python3-pytest python3-numpy tmux) ;;
+    k3s) packages+=(conntrack socat kmod ethtool util-linux) ;;
     *) echo "ERROR: unknown HANZO_VM_PROFILE" >&2; exit 2 ;;
 esac
 if [ "${1:-}" = "--print-packages" ]; then
     printf '%s\n' "${packages[@]}"
     exit 0
 fi
-if [ "$PROFILE" = coding ] && [ -z "${HANZO_VM_HOME:-}" ]; then
-    echo "ERROR: select a separate HANZO_VM_HOME for the coding image" >&2
+if [ "$PROFILE" != base ] && [ -z "${HANZO_VM_HOME:-}" ]; then
+    echo "ERROR: select a separate HANZO_VM_HOME for the ${PROFILE} image" >&2
     exit 2
 fi
 if [ -f "${DATA_DIR}/rootfs.ext4" ]; then

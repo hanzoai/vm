@@ -27,14 +27,18 @@ class Profiles(unittest.TestCase):
         coding = self.invoke("coding")
         self.assertEqual(coding.returncode, 0)
         self.assertEqual(coding.stdout.split(), old.split() + ["python3", "python3-pytest", "python3-numpy", "tmux"])
+        k3s = self.invoke("k3s")
+        self.assertEqual(k3s.returncode, 0)
+        self.assertEqual(k3s.stdout.split(), old.split() + ["conntrack", "socat", "kmod", "ethtool", "util-linux"])
 
     def test_no_arbitrary_package_or_default_overwrite(self):
         self.assertEqual(self.invoke("coding python3-dev").returncode, 2)
         self.assertIn("separate HANZO_VM_HOME", self.invoke("coding", probe=False).stderr)
+        self.assertIn("separate HANZO_VM_HOME", self.invoke("k3s", probe=False).stderr)
 
     def test_cached_images_are_not_interchangeable(self):
         fixtures = self.script.parent / "fixtures"
-        for source, requested in (("base", "coding"), ("coding", "base")):
+        for source, requested in (("base", "coding"), ("coding", "base"), ("base", "k3s")):
             home = fixtures / source
             self.assertTrue((home / "rootfs.ext4").is_file())
             result = self.invoke(requested, home=home, probe=False)
