@@ -141,7 +141,7 @@ impl VirtualMachineConfiguration {
     }
 
     pub fn set_memory_balloon_devices(&self, _devices: &[VirtioMemoryBalloonDevice]) {
-        // Memory balloon is not yet implemented for KVM.
+        // The balloon is always attached (`boot_config`).
     }
 
     pub fn validate(&self) -> Result<()> {

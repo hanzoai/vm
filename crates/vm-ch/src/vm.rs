@@ -176,6 +176,9 @@ fn boot_config(
         "payload": { "kernel": c.kernel_path, "cmdline": c.command_line },
         "serial": { "mode": "Off" },
         "rng": { "src": "/dev/urandom" },
+        // Never inflated: it is here so the guest reports freed pages and the
+        // host gets them back.
+        "balloon": { "size": 0, "deflate_on_oom": true, "free_page_reporting": true },
     });
     // Interactive consoles need a tty for input; verbose writes console output
     // through the VMM's own stdout (a tty console fails on a non-terminal
@@ -1168,6 +1171,8 @@ mod tests {
             false,
         );
         assert!(default_cfg["cpus"].get("nested").is_none());
+        assert_eq!(default_cfg["balloon"]["size"], 0);
+        assert_eq!(default_cfg["balloon"]["free_page_reporting"], true);
 
         let mut nested = machine("/d/rootfs.ext4");
         nested.nested_virt = true;
