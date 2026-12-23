@@ -94,6 +94,20 @@ if [ ! -f "$GUEST_BINARY" ]; then
     exit 1
 fi
 
+# The host boots only an image stamped as holding a guest of this generation
+# (vm_proto::auth::GUEST_AUTH) speaking ZAP1 framing. Verify the guest binary
+# up front so neither initramfs.cpio.gz nor rootfs.ext4 can ever be produced
+# with a mismatched vm-guest.
+GUEST_AUTH="hanzo-vm-guest-auth/3"
+if ! grep -aqF "$GUEST_AUTH" "$GUEST_BINARY"; then
+    echo "ERROR: ${GUEST_BINARY} does not carry ${GUEST_AUTH}; rebuild vm-guest from this tree"
+    exit 1
+fi
+if ! grep -aqF "ZAP1" "$GUEST_BINARY"; then
+    echo "ERROR: ${GUEST_BINARY} does not speak ZAP1 framing; rebuild vm-guest from this tree"
+    exit 1
+fi
+
 mkdir -p "$DATA_DIR"
 
 if [ "$(uname)" = "Darwin" ]; then
@@ -220,15 +234,6 @@ DPKG
     $SUDO find "${ROOT}/usr/share/locale" -mindepth 1 -maxdepth 1 ! -name "en*" -exec rm -rf {} + 2>/dev/null || true
     $SUDO chroot "$ROOT" apt-get clean
     $SUDO rm -rf "${ROOT}/var/lib/apt/lists/"*
-
-    # The host boots only an image stamped as holding a guest that checks the
-    # run token. The stamp is the generation the guest binary carries
-    # (vm_proto::auth::GUEST_AUTH); a binary without it gets no image.
-    GUEST_AUTH="hanzo-vm-guest-auth/2"
-    if ! grep -aqF "$GUEST_AUTH" "$GUEST_BINARY"; then
-        echo "ERROR: ${GUEST_BINARY} does not carry ${GUEST_AUTH}; rebuild vm-guest from this tree"
-        exit 1
-    fi
 
     $SUDO install -m 755 "$GUEST_BINARY" "${ROOT}/usr/bin/vm-guest"
     $SUDO mkdir -p "${ROOT}/proc" "${ROOT}/sys" "${ROOT}/dev" "${ROOT}/tmp" "${ROOT}/run"
