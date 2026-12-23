@@ -1,0 +1,397 @@
+//! A virtio device behind MMIO registers.
+//!
+//! A vCPU that touches a device must get back to its guest at once: while it is
+//! here it takes no interrupts and runs nothing. So a queue notification only
+//! wakes the device's own thread, which does the work, and the two interrupt
+//! registers are answered without the lock that work holds.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+
+use kvm_ioctls::VmFd;
+use vm_memory::GuestMemoryMmap;
+
+use super::devices::*;
+use super::layout;
+
+/// Registers, queues and backend: everything the device's work needs.
+struct State {
+    backend: Box<dyn VirtioBackend>,
+    queues: Vec<VirtioQueueState>,
+    mem: GuestMemoryMmap,
+    vm_fd: Arc<VmFd>,
+    irq: u32,
+    irq_state: Arc<IrqState>,
+    dev_features_sel: u32,
+    drv_features: u64,
+    drv_features_sel: u32,
+    queue_sel: u32,
+    status: u32,
+    activated: bool,
+}
+
+/// Queues the guest has notified and the device thread has not looked at yet.
+#[derive(Default)]
+struct Kick {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Pending {
+    queues: u64,
+    stop: bool,
+}
+
+impl Kick {
+    fn notify(&self, queue: u32) {
+        lock(&self.pending).queues |= 1u64.checked_shl(queue).unwrap_or(0);
+        self.wake.notify_one();
+    }
+
+    fn stop(&self) {
+        lock(&self.pending).stop = true;
+        self.wake.notify_one();
+    }
+
+    /// The queues notified since the last call; `None` once stopped.
+    fn wait(&self) -> Option<u64> {
+        let mut p = self
+            .wake
+            .wait_while(lock(&self.pending), |p| p.queues == 0 && !p.stop)
+            .unwrap_or_else(PoisonError::into_inner);
+        (!p.stop).then(|| std::mem::take(&mut p.queues))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct VirtioMmioDevice {
+    state: Arc<Mutex<State>>,
+    irq_state: Arc<IrqState>,
+    vm_fd: Arc<VmFd>,
+    irq: u32,
+    kick: Arc<Kick>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl VirtioMmioDevice {
+    pub fn new(
+        backend: Box<dyn VirtioBackend>,
+        spi: u32,
+        vm_fd: Arc<VmFd>,
+        mem: GuestMemoryMmap,
+    ) -> std::io::Result<Self> {
+        // KVM_IRQ_LINE on ARM: SPI N maps to intid N+32
+        let irq = layout::spi_to_irq(spi);
+        let irq_state = Arc::new(IrqState::new());
+        let state = Arc::new(Mutex::new(State {
+            queues: fresh_queues(&*backend),
+            backend,
+            mem,
+            vm_fd: vm_fd.clone(),
+            irq,
+            irq_state: irq_state.clone(),
+            dev_features_sel: 0,
+            drv_features: 0,
+            drv_features_sel: 0,
+            queue_sel: 0,
+            status: 0,
+            activated: false,
+        }));
+        let kick = Arc::new(Kick::default());
+        let worker = std::thread::Builder::new()
+            .name(format!("virtio-{spi}"))
+            .spawn({
+                let (state, kick) = (state.clone(), kick.clone());
+                move || run(&state, &kick)
+            })?;
+        Ok(VirtioMmioDevice {
+            state,
+            irq_state,
+            vm_fd,
+            irq,
+            kick,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for VirtioMmioDevice {
+    fn drop(&mut self) {
+        self.kick.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn fresh_queues(backend: &dyn VirtioBackend) -> Vec<VirtioQueueState> {
+    (0..backend.queue_count())
+        .map(|_| VirtioQueueState::new(backend.queue_max_size()))
+        .collect()
+}
+
+/// The device's thread. A backend does a bounded piece of work per call; the
+/// guest hears of each piece, and the registers are free between two of them.
+fn run(state: &Mutex<State>, kick: &Kick) {
+    while let Some(queues) = kick.wait() {
+        for queue in (0..64u16).filter(|q| queues & (1 << q) != 0) {
+            while lock(state).process(queue) {}
+        }
+    }
+}
+
+impl State {
+    fn process(&mut self, queue: u16) -> bool {
+        let done =
+            self.backend
+                .process_queue(queue, &mut self.queues, &self.mem, &self.vm_fd, self.irq);
+        if done {
+            self.irq_state.raise(&self.vm_fd, self.irq, 1);
+        }
+        done
+    }
+
+    fn queue(&mut self) -> Option<&mut VirtioQueueState> {
+        self.queues.get_mut(self.queue_sel as usize)
+    }
+
+    fn read(&mut self, offset: u64) -> u32 {
+        match offset {
+            VIRTIO_MMIO_MAGIC => 0x7472_6976,
+            VIRTIO_MMIO_VERSION => 2,
+            VIRTIO_MMIO_DEVICE_ID => self.backend.device_id(),
+            VIRTIO_MMIO_VENDOR_ID => 0x554D_4551,
+            VIRTIO_MMIO_DEV_FEATURES => {
+                let features = self.backend.device_features();
+                if self.dev_features_sel == 0 {
+                    features as u32
+                } else {
+                    (features >> 32) as u32
+                }
+            }
+            VIRTIO_MMIO_QUEUE_NUM_MAX => self.queue().map_or(0, |q| q.max_size as u32),
+            VIRTIO_MMIO_QUEUE_READY => self.queue().map_or(0, |q| q.ready as u32),
+            VIRTIO_MMIO_STATUS => self.status,
+            VIRTIO_MMIO_CONFIG_GENERATION => 0,
+            o if o >= VIRTIO_MMIO_CONFIG => self.backend.config_read(o - VIRTIO_MMIO_CONFIG),
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u64, val: u32) {
+        match offset {
+            VIRTIO_MMIO_DEV_FEATURES_SEL => self.dev_features_sel = val,
+            VIRTIO_MMIO_DRV_FEATURES => {
+                if self.drv_features_sel == 0 {
+                    set_low(&mut self.drv_features, val);
+                } else {
+                    set_high(&mut self.drv_features, val);
+                }
+            }
+            VIRTIO_MMIO_DRV_FEATURES_SEL => self.drv_features_sel = val,
+            VIRTIO_MMIO_QUEUE_SEL => self.queue_sel = val,
+            VIRTIO_MMIO_STATUS => self.set_status(val),
+            o if o >= VIRTIO_MMIO_CONFIG => self.backend.config_write(o - VIRTIO_MMIO_CONFIG, val),
+            _ => {
+                let Some(q) = self.queue() else { return };
+                match offset {
+                    VIRTIO_MMIO_QUEUE_NUM => q.size = val as u16,
+                    VIRTIO_MMIO_QUEUE_READY => q.ready = val == 1,
+                    VIRTIO_MMIO_QUEUE_DESC_LOW => set_low(&mut q.desc_addr, val),
+                    VIRTIO_MMIO_QUEUE_DESC_HIGH => set_high(&mut q.desc_addr, val),
+                    VIRTIO_MMIO_QUEUE_DRIVER_LOW => set_low(&mut q.avail_addr, val),
+                    VIRTIO_MMIO_QUEUE_DRIVER_HIGH => set_high(&mut q.avail_addr, val),
+                    VIRTIO_MMIO_QUEUE_DEVICE_LOW => set_low(&mut q.used_addr, val),
+                    VIRTIO_MMIO_QUEUE_DEVICE_HIGH => set_high(&mut q.used_addr, val),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn set_status(&mut self, val: u32) {
+        self.status = val;
+        if val == 0 {
+            // A reset device has no queues (virtio 1.2, 4.2.2.1); what the last
+            // driver set up points into memory that is no longer its own.
+            self.backend.reset();
+            self.queues = fresh_queues(&*self.backend);
+            self.activated = false;
+            self.irq_state.clear(&self.vm_fd, self.irq);
+        }
+        let ready = VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_FEATURES_OK;
+        if !self.activated && val & ready == ready {
+            self.activated = true;
+            self.backend.activate(
+                &self.queues,
+                &self.mem,
+                &self.vm_fd,
+                self.irq,
+                self.irq_state.clone(),
+            );
+        }
+    }
+}
+
+fn set_low(addr: &mut u64, val: u32) {
+    *addr = (*addr & !0xFFFF_FFFF) | val as u64;
+}
+
+fn set_high(addr: &mut u64, val: u32) {
+    *addr = (*addr & 0xFFFF_FFFF) | ((val as u64) << 32);
+}
+
+impl MmioDevice for VirtioMmioDevice {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        let val = match offset {
+            VIRTIO_MMIO_INTERRUPT_STATUS => self.irq_state.load(),
+            _ => lock(&self.state).read(offset),
+        };
+        let len = data.len().min(4);
+        data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) {
+        let mut bytes = [0u8; 4];
+        let len = data.len().min(4);
+        bytes[..len].copy_from_slice(&data[..len]);
+        let val = u32::from_le_bytes(bytes);
+        match offset {
+            VIRTIO_MMIO_QUEUE_NOTIFY => self.kick.notify(val),
+            VIRTIO_MMIO_INTERRUPT_ACK => self.irq_state.ack(&self.vm_fd, self.irq, val),
+            _ => lock(&self.state).write(offset, val),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Work that takes a while, as a write to a busy disk does.
+    struct Slow {
+        started: Arc<AtomicU32>,
+        left: u32,
+    }
+
+    impl VirtioBackend for Slow {
+        fn device_id(&self) -> u32 {
+            2
+        }
+        fn device_features(&self) -> u64 {
+            0
+        }
+        fn queue_count(&self) -> usize {
+            1
+        }
+        fn queue_max_size(&self) -> u16 {
+            16
+        }
+        fn config_read(&self, _: u64) -> u32 {
+            0
+        }
+        fn config_write(&mut self, _: u64, _: u32) {}
+        fn activate(
+            &mut self,
+            _: &[VirtioQueueState],
+            _: &GuestMemoryMmap,
+            _: &Arc<VmFd>,
+            _: u32,
+            _: Arc<IrqState>,
+        ) {
+        }
+        fn process_queue(
+            &mut self,
+            _: u16,
+            _: &mut [VirtioQueueState],
+            _: &GuestMemoryMmap,
+            _: &Arc<VmFd>,
+            _: u32,
+        ) -> bool {
+            if self.left == 0 {
+                return false;
+            }
+            self.left -= 1;
+            self.started.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            true
+        }
+        fn reset(&mut self) {}
+    }
+
+    fn device(left: u32) -> Option<(VirtioMmioDevice, Arc<AtomicU32>)> {
+        let Ok(kvm) = kvm_ioctls::Kvm::new() else {
+            eprintln!("skipped: no /dev/kvm");
+            return None;
+        };
+        let vm = Arc::new(kvm.create_vm().unwrap());
+        let mem = GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 4096)]).unwrap();
+        let started = Arc::new(AtomicU32::new(0));
+        let slow = Slow {
+            started: started.clone(),
+            left,
+        };
+        let dev = VirtioMmioDevice::new(Box::new(slow), 40, vm, mem).unwrap();
+        Some((dev, started))
+    }
+
+    fn read(dev: &VirtioMmioDevice, offset: u64) -> u32 {
+        let mut b = [0u8; 4];
+        dev.read(offset, &mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_vcpu_never_waits_for_device_work() {
+        let Some((dev, started)) = device(2) else {
+            return;
+        };
+        let start = Instant::now();
+        dev.write(VIRTIO_MMIO_QUEUE_NOTIFY, &0u32.to_le_bytes());
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "notify waited"
+        );
+
+        // The first piece is done and announced while the second one runs.
+        until("second piece", || started.load(Ordering::SeqCst) == 2);
+        let start = Instant::now();
+        assert_eq!(read(&dev, VIRTIO_MMIO_INTERRUPT_STATUS), 1);
+        dev.write(VIRTIO_MMIO_INTERRUPT_ACK, &1u32.to_le_bytes());
+        assert_eq!(read(&dev, VIRTIO_MMIO_INTERRUPT_STATUS), 0);
+        dev.write(VIRTIO_MMIO_QUEUE_NOTIFY, &0u32.to_le_bytes());
+        assert!(start.elapsed() < Duration::from_millis(100), "ack waited");
+
+        until("second interrupt", || {
+            read(&dev, VIRTIO_MMIO_INTERRUPT_STATUS) == 1
+        });
+    }
+
+    #[test]
+    fn a_reset_device_has_no_queues_and_no_interrupt() {
+        let Some((dev, _)) = device(1) else { return };
+        dev.write(VIRTIO_MMIO_QUEUE_READY, &1u32.to_le_bytes());
+        assert_eq!(read(&dev, VIRTIO_MMIO_QUEUE_READY), 1);
+        dev.write(VIRTIO_MMIO_QUEUE_NOTIFY, &0u32.to_le_bytes());
+        until("interrupt", || {
+            read(&dev, VIRTIO_MMIO_INTERRUPT_STATUS) == 1
+        });
+        dev.write(VIRTIO_MMIO_STATUS, &0u32.to_le_bytes());
+        assert_eq!(read(&dev, VIRTIO_MMIO_QUEUE_READY), 0);
+        assert_eq!(read(&dev, VIRTIO_MMIO_INTERRUPT_STATUS), 0);
+    }
+}

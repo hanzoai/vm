@@ -1,6 +1,7 @@
 pub mod devices;
 pub mod layout;
 pub mod virtio_fs;
+mod virtio_mmio;
 mod vsock;
 
 use std::fs::File;
@@ -17,6 +18,7 @@ use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
 use self::devices::*;
 use self::layout::*;
+use self::virtio_mmio::VirtioMmioDevice;
 use crate::error::VzError;
 
 // Use the actual constants from kvm-bindings (not our hand-defined ones)
@@ -38,7 +40,7 @@ pub struct KvmVm {
     pub vm_fd: Arc<VmFd>,
     #[allow(dead_code)]
     pub mem: GuestMemoryMmap,
-    pub bus: Arc<Mutex<MmioBus>>,
+    pub bus: Arc<MmioBus>,
     pub vcpus: Vec<VcpuFd>,
     pub vcpu_threads: Vec<std::thread::JoinHandle<()>>,
     pub running: Arc<AtomicBool>,
@@ -142,12 +144,15 @@ impl KvmVm {
         bus.add(
             UART_BASE,
             UART_SIZE,
-            Box::new(Pl011::new(config.serial_write_fd, config.serial_read_fd)),
+            Box::new(Mutex::new(Pl011::new(
+                config.serial_write_fd,
+                config.serial_read_fd,
+            ))),
         );
 
         // PL031 RTC - needed so the guest boots with the host wall clock
         // (otherwise TLS certs are "not yet valid" since 1970-01-01).
-        bus.add(RTC_BASE, RTC_SIZE, Box::new(Pl031::new()));
+        bus.add(RTC_BASE, RTC_SIZE, Box::new(Mutex::new(Pl031::new())));
 
         // Virtio block devices (/dev/vda, /dev/vdb, ...)
         for disk in &config.disks {
@@ -158,12 +163,12 @@ impl KvmVm {
             bus.add(
                 base,
                 VIRTIO_MMIO_SIZE,
-                Box::new(VirtioMmioDevice::new(
+                virtio_device(VirtioMmioDevice::new(
                     Box::new(blk),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),
-                )),
+                ))?,
             );
             virtio_idx += 1;
         }
@@ -178,12 +183,12 @@ impl KvmVm {
             bus.add(
                 base,
                 VIRTIO_MMIO_SIZE,
-                Box::new(VirtioMmioDevice::new(
+                virtio_device(VirtioMmioDevice::new(
                     Box::new(backend),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),
-                )),
+                ))?,
             );
             virtio_idx += 1;
             Some(claim)
@@ -204,12 +209,12 @@ impl KvmVm {
             bus.add(
                 base,
                 VIRTIO_MMIO_SIZE,
-                Box::new(VirtioMmioDevice::new(
+                virtio_device(VirtioMmioDevice::new(
                     Box::new(fs),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),
-                )),
+                ))?,
             );
             virtio_idx += 1;
         }
@@ -230,12 +235,12 @@ impl KvmVm {
             bus.add(
                 base,
                 VIRTIO_MMIO_SIZE,
-                Box::new(VirtioMmioDevice::new(
+                virtio_device(VirtioMmioDevice::new(
                     Box::new(net),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),
-                )),
+                ))?,
             );
             virtio_idx += 1;
         } else if let Some(net_fd) = config.network_fd {
@@ -247,12 +252,12 @@ impl KvmVm {
             bus.add(
                 base,
                 VIRTIO_MMIO_SIZE,
-                Box::new(VirtioMmioDevice::new(
+                virtio_device(VirtioMmioDevice::new(
                     Box::new(NetBackend::new(net_fd, mac)),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),
-                )),
+                ))?,
             );
             virtio_idx += 1;
         }
@@ -297,7 +302,7 @@ impl KvmVm {
             kvm,
             vm_fd,
             mem,
-            bus: Arc::new(Mutex::new(bus)),
+            bus: Arc::new(bus),
             vcpus,
             vcpu_threads: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
@@ -405,6 +410,15 @@ impl KvmVm {
 impl Drop for KvmVm {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn virtio_device(
+    device: std::io::Result<VirtioMmioDevice>,
+) -> Result<Box<dyn MmioDevice>, VzError> {
+    match device {
+        Ok(device) => Ok(Box::new(device)),
+        Err(e) => Err(VzError::new(format!("failed to start a device: {e}"))),
     }
 }
 
@@ -657,7 +671,7 @@ fn generate_fdt(
 
 fn vcpu_run_loop(
     mut vcpu: VcpuFd,
-    bus: Arc<Mutex<MmioBus>>,
+    bus: Arc<MmioBus>,
     running: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     pause_sync: Arc<(Mutex<PauseState>, Condvar)>,
@@ -690,10 +704,10 @@ fn vcpu_run_loop(
                 match exit_reason {
                     VcpuExit::MmioRead(addr, data) => {
                         // data is &mut [u8] — write device response directly
-                        bus.lock().unwrap().handle_read(addr, data);
+                        bus.handle_read(addr, data);
                     }
                     VcpuExit::MmioWrite(addr, data) => {
-                        bus.lock().unwrap().handle_write(addr, data);
+                        bus.handle_write(addr, data);
                     }
                     VcpuExit::SystemEvent(..) | VcpuExit::Shutdown => {
                         running.store(false, Ordering::Release);

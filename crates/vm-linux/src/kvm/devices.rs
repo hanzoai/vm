@@ -13,9 +13,10 @@ use super::vsock::GuestVsock;
 // MMIO device trait + bus
 // ===========================================================================
 
-pub trait MmioDevice: Send {
-    fn read(&mut self, offset: u64, data: &mut [u8]);
-    fn write(&mut self, offset: u64, data: &[u8]);
+/// A device guards its own state: vCPUs reach different devices at the same time.
+pub trait MmioDevice: Send + Sync {
+    fn read(&self, offset: u64, data: &mut [u8]);
+    fn write(&self, offset: u64, data: &[u8]);
 }
 
 pub struct MmioEntry {
@@ -39,8 +40,8 @@ impl MmioBus {
         self.devices.push(MmioEntry { base, size, device });
     }
 
-    pub fn handle_read(&mut self, addr: u64, data: &mut [u8]) {
-        for entry in &mut self.devices {
+    pub fn handle_read(&self, addr: u64, data: &mut [u8]) {
+        for entry in &self.devices {
             if addr >= entry.base && addr < entry.base + entry.size {
                 entry.device.read(addr - entry.base, data);
                 return;
@@ -51,8 +52,8 @@ impl MmioBus {
         }
     }
 
-    pub fn handle_write(&mut self, addr: u64, data: &[u8]) {
-        for entry in &mut self.devices {
+    pub fn handle_write(&self, addr: u64, data: &[u8]) {
+        for entry in &self.devices {
             if addr >= entry.base && addr < entry.base + entry.size {
                 entry.device.write(addr - entry.base, data);
                 return;
@@ -152,18 +153,20 @@ impl Pl011 {
     }
 }
 
-impl MmioDevice for Pl011 {
-    fn read(&mut self, offset: u64, data: &mut [u8]) {
-        let val = self.read_u32(offset);
+impl MmioDevice for Mutex<Pl011> {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        let val = self.lock().unwrap().read_u32(offset);
         let len = data.len().min(4);
         data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) {
+    fn write(&self, offset: u64, data: &[u8]) {
         let mut bytes = [0u8; 4];
         let len = data.len().min(4);
         bytes[..len].copy_from_slice(&data[..len]);
-        self.write_u32(offset, u32::from_le_bytes(bytes));
+        self.lock()
+            .unwrap()
+            .write_u32(offset, u32::from_le_bytes(bytes));
     }
 }
 
@@ -213,14 +216,15 @@ impl Pl031 {
     }
 }
 
-impl MmioDevice for Pl031 {
-    fn read(&mut self, offset: u64, data: &mut [u8]) {
+impl MmioDevice for Mutex<Pl031> {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        let rtc = self.lock().unwrap();
         let val: u32 = match offset {
-            RTCDR => self.now_unix(),
-            RTCMR => self.mr,
-            RTCLR => self.now_unix(),
-            RTCCR => self.cr,
-            RTCIMSC => self.imsc,
+            RTCDR => rtc.now_unix(),
+            RTCMR => rtc.mr,
+            RTCLR => rtc.now_unix(),
+            RTCCR => rtc.cr,
+            RTCIMSC => rtc.imsc,
             RTCRIS => 0,
             RTCMIS => 0,
             // PrimeCell ID: PL031, revision 1
@@ -238,16 +242,17 @@ impl MmioDevice for Pl031 {
         data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) {
+    fn write(&self, offset: u64, data: &[u8]) {
         let mut bytes = [0u8; 4];
         let len = data.len().min(4);
         bytes[..len].copy_from_slice(&data[..len]);
         let val = u32::from_le_bytes(bytes);
+        let mut rtc = self.lock().unwrap();
         match offset {
-            RTCMR => self.mr = val,
+            RTCMR => rtc.mr = val,
             RTCLR => {} // guest attempts to set time - ignore, host clock is authoritative
-            RTCCR => self.cr = val & 1,
-            RTCIMSC => self.imsc = val & 1,
+            RTCCR => rtc.cr = val & 1,
+            RTCIMSC => rtc.imsc = val & 1,
             RTCICR => {}
             _ => {}
         }
@@ -258,33 +263,33 @@ impl MmioDevice for Pl031 {
 // Virtio MMIO transport (v2)
 // ===========================================================================
 
-const VIRTIO_MMIO_MAGIC: u64 = 0x000;
-const VIRTIO_MMIO_VERSION: u64 = 0x004;
-const VIRTIO_MMIO_DEVICE_ID: u64 = 0x008;
-const VIRTIO_MMIO_VENDOR_ID: u64 = 0x00C;
-const VIRTIO_MMIO_DEV_FEATURES: u64 = 0x010;
-const VIRTIO_MMIO_DEV_FEATURES_SEL: u64 = 0x014;
-const VIRTIO_MMIO_DRV_FEATURES: u64 = 0x020;
-const VIRTIO_MMIO_DRV_FEATURES_SEL: u64 = 0x024;
-const VIRTIO_MMIO_QUEUE_SEL: u64 = 0x030;
-const VIRTIO_MMIO_QUEUE_NUM_MAX: u64 = 0x034;
-const VIRTIO_MMIO_QUEUE_NUM: u64 = 0x038;
-const VIRTIO_MMIO_QUEUE_READY: u64 = 0x044;
-const VIRTIO_MMIO_QUEUE_NOTIFY: u64 = 0x050;
-const VIRTIO_MMIO_INTERRUPT_STATUS: u64 = 0x060;
-const VIRTIO_MMIO_INTERRUPT_ACK: u64 = 0x064;
-const VIRTIO_MMIO_STATUS: u64 = 0x070;
-const VIRTIO_MMIO_QUEUE_DESC_LOW: u64 = 0x080;
-const VIRTIO_MMIO_QUEUE_DESC_HIGH: u64 = 0x084;
-const VIRTIO_MMIO_QUEUE_DRIVER_LOW: u64 = 0x090;
-const VIRTIO_MMIO_QUEUE_DRIVER_HIGH: u64 = 0x094;
-const VIRTIO_MMIO_QUEUE_DEVICE_LOW: u64 = 0x0A0;
-const VIRTIO_MMIO_QUEUE_DEVICE_HIGH: u64 = 0x0A4;
-const VIRTIO_MMIO_CONFIG_GENERATION: u64 = 0x0FC;
-const VIRTIO_MMIO_CONFIG: u64 = 0x100;
+pub const VIRTIO_MMIO_MAGIC: u64 = 0x000;
+pub const VIRTIO_MMIO_VERSION: u64 = 0x004;
+pub const VIRTIO_MMIO_DEVICE_ID: u64 = 0x008;
+pub const VIRTIO_MMIO_VENDOR_ID: u64 = 0x00C;
+pub const VIRTIO_MMIO_DEV_FEATURES: u64 = 0x010;
+pub const VIRTIO_MMIO_DEV_FEATURES_SEL: u64 = 0x014;
+pub const VIRTIO_MMIO_DRV_FEATURES: u64 = 0x020;
+pub const VIRTIO_MMIO_DRV_FEATURES_SEL: u64 = 0x024;
+pub const VIRTIO_MMIO_QUEUE_SEL: u64 = 0x030;
+pub const VIRTIO_MMIO_QUEUE_NUM_MAX: u64 = 0x034;
+pub const VIRTIO_MMIO_QUEUE_NUM: u64 = 0x038;
+pub const VIRTIO_MMIO_QUEUE_READY: u64 = 0x044;
+pub const VIRTIO_MMIO_QUEUE_NOTIFY: u64 = 0x050;
+pub const VIRTIO_MMIO_INTERRUPT_STATUS: u64 = 0x060;
+pub const VIRTIO_MMIO_INTERRUPT_ACK: u64 = 0x064;
+pub const VIRTIO_MMIO_STATUS: u64 = 0x070;
+pub const VIRTIO_MMIO_QUEUE_DESC_LOW: u64 = 0x080;
+pub const VIRTIO_MMIO_QUEUE_DESC_HIGH: u64 = 0x084;
+pub const VIRTIO_MMIO_QUEUE_DRIVER_LOW: u64 = 0x090;
+pub const VIRTIO_MMIO_QUEUE_DRIVER_HIGH: u64 = 0x094;
+pub const VIRTIO_MMIO_QUEUE_DEVICE_LOW: u64 = 0x0A0;
+pub const VIRTIO_MMIO_QUEUE_DEVICE_HIGH: u64 = 0x0A4;
+pub const VIRTIO_MMIO_CONFIG_GENERATION: u64 = 0x0FC;
+pub const VIRTIO_MMIO_CONFIG: u64 = 0x100;
 
-const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
-const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
+pub const VIRTIO_STATUS_FEATURES_OK: u32 = 8;
+pub const VIRTIO_STATUS_DRIVER_OK: u32 = 4;
 
 #[derive(Clone)]
 pub struct VirtioQueueState {
@@ -298,7 +303,7 @@ pub struct VirtioQueueState {
 }
 
 impl VirtioQueueState {
-    fn new(max_size: u16) -> Self {
+    pub fn new(max_size: u16) -> Self {
         VirtioQueueState {
             max_size,
             size: 0,
@@ -374,8 +379,9 @@ pub trait VirtioBackend: Send {
         irq: u32,
         irq_state: Arc<IrqState>,
     );
-    /// Process newly available descriptors on `queue_idx`. Returns `true` when
-    /// at least one entry was pushed to a used ring and the guest needs an IRQ.
+    /// Do a bounded piece of the work waiting on `queue_idx`, on the device's own
+    /// thread. `true` when an entry went to a used ring: the guest is interrupted
+    /// and the call is repeated, until it returns `false`.
     fn process_queue(
         &mut self,
         queue_idx: u16,
@@ -385,188 +391,6 @@ pub trait VirtioBackend: Send {
         irq: u32,
     ) -> bool;
     fn reset(&mut self);
-}
-
-pub struct VirtioMmioDevice {
-    backend: Box<dyn VirtioBackend>,
-    queues: Vec<VirtioQueueState>,
-    dev_features_sel: u32,
-    drv_features: u64,
-    drv_features_sel: u32,
-    queue_sel: u32,
-    status: u32,
-    irq_state: Arc<IrqState>,
-    vm_fd: Arc<VmFd>,
-    mem: GuestMemoryMmap,
-    irq: u32,
-    activated: bool,
-}
-
-impl VirtioMmioDevice {
-    pub fn new(
-        backend: Box<dyn VirtioBackend>,
-        spi: u32,
-        vm_fd: Arc<VmFd>,
-        mem: GuestMemoryMmap,
-    ) -> Self {
-        let queue_count = backend.queue_count();
-        let queue_max = backend.queue_max_size();
-        let queues = (0..queue_count)
-            .map(|_| VirtioQueueState::new(queue_max))
-            .collect();
-
-        VirtioMmioDevice {
-            backend,
-            queues,
-            dev_features_sel: 0,
-            drv_features: 0,
-            drv_features_sel: 0,
-            queue_sel: 0,
-            status: 0,
-            irq_state: Arc::new(IrqState::new()),
-            vm_fd,
-            mem,
-            // KVM_IRQ_LINE on ARM: SPI N maps to intid N+32
-            irq: layout::spi_to_irq(spi),
-            activated: false,
-        }
-    }
-
-    fn selected_queue(&self) -> Option<&VirtioQueueState> {
-        self.queues.get(self.queue_sel as usize)
-    }
-
-    fn selected_queue_mut(&mut self) -> Option<&mut VirtioQueueState> {
-        self.queues.get_mut(self.queue_sel as usize)
-    }
-}
-
-impl MmioDevice for VirtioMmioDevice {
-    fn read(&mut self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            VIRTIO_MMIO_MAGIC => 0x7472_6976,
-            VIRTIO_MMIO_VERSION => 2,
-            VIRTIO_MMIO_DEVICE_ID => self.backend.device_id(),
-            VIRTIO_MMIO_VENDOR_ID => 0x554D_4551,
-            VIRTIO_MMIO_DEV_FEATURES => {
-                let features = self.backend.device_features();
-                if self.dev_features_sel == 0 {
-                    features as u32
-                } else {
-                    (features >> 32) as u32
-                }
-            }
-            VIRTIO_MMIO_QUEUE_NUM_MAX => self.selected_queue().map_or(0, |q| q.max_size as u32),
-            VIRTIO_MMIO_QUEUE_READY => self.selected_queue().map_or(0, |q| q.ready as u32),
-            VIRTIO_MMIO_INTERRUPT_STATUS => self.irq_state.load(),
-            VIRTIO_MMIO_STATUS => self.status,
-            VIRTIO_MMIO_CONFIG_GENERATION => 0,
-            o if o >= VIRTIO_MMIO_CONFIG => self.backend.config_read(o - VIRTIO_MMIO_CONFIG),
-            _ => 0,
-        };
-        let len = data.len().min(4);
-        data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
-    }
-
-    fn write(&mut self, offset: u64, data: &[u8]) {
-        let mut bytes = [0u8; 4];
-        let len = data.len().min(4);
-        bytes[..len].copy_from_slice(&data[..len]);
-        let val = u32::from_le_bytes(bytes);
-
-        match offset {
-            VIRTIO_MMIO_DEV_FEATURES_SEL => self.dev_features_sel = val,
-            VIRTIO_MMIO_DRV_FEATURES => {
-                if self.drv_features_sel == 0 {
-                    self.drv_features = (self.drv_features & 0xFFFF_FFFF_0000_0000) | val as u64;
-                } else {
-                    self.drv_features =
-                        (self.drv_features & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32);
-                }
-            }
-            VIRTIO_MMIO_DRV_FEATURES_SEL => self.drv_features_sel = val,
-            VIRTIO_MMIO_QUEUE_SEL => self.queue_sel = val,
-            VIRTIO_MMIO_QUEUE_NUM => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.size = val as u16;
-                }
-            }
-            VIRTIO_MMIO_QUEUE_READY => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.ready = val == 1;
-                }
-            }
-            VIRTIO_MMIO_QUEUE_NOTIFY => {
-                if self.backend.process_queue(
-                    val as u16,
-                    &mut self.queues,
-                    &self.mem,
-                    &self.vm_fd,
-                    self.irq,
-                ) {
-                    self.irq_state.raise(&self.vm_fd, self.irq, 1);
-                }
-            }
-            VIRTIO_MMIO_INTERRUPT_ACK => {
-                self.irq_state.ack(&self.vm_fd, self.irq, val);
-            }
-            VIRTIO_MMIO_STATUS => {
-                self.status = val;
-                if val == 0 {
-                    self.backend.reset();
-                    self.activated = false;
-                    self.irq_state.clear(&self.vm_fd, self.irq);
-                }
-                if !self.activated
-                    && (val & VIRTIO_STATUS_DRIVER_OK) != 0
-                    && (val & VIRTIO_STATUS_FEATURES_OK) != 0
-                {
-                    self.activated = true;
-                    self.backend.activate(
-                        &self.queues,
-                        &self.mem,
-                        &self.vm_fd,
-                        self.irq,
-                        self.irq_state.clone(),
-                    );
-                }
-            }
-            VIRTIO_MMIO_QUEUE_DESC_LOW => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.desc_addr = (q.desc_addr & !0xFFFF_FFFF) | val as u64;
-                }
-            }
-            VIRTIO_MMIO_QUEUE_DESC_HIGH => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.desc_addr = (q.desc_addr & 0xFFFF_FFFF) | ((val as u64) << 32);
-                }
-            }
-            VIRTIO_MMIO_QUEUE_DRIVER_LOW => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.avail_addr = (q.avail_addr & !0xFFFF_FFFF) | val as u64;
-                }
-            }
-            VIRTIO_MMIO_QUEUE_DRIVER_HIGH => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.avail_addr = (q.avail_addr & 0xFFFF_FFFF) | ((val as u64) << 32);
-                }
-            }
-            VIRTIO_MMIO_QUEUE_DEVICE_LOW => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.used_addr = (q.used_addr & !0xFFFF_FFFF) | val as u64;
-                }
-            }
-            VIRTIO_MMIO_QUEUE_DEVICE_HIGH => {
-                if let Some(q) = self.selected_queue_mut() {
-                    q.used_addr = (q.used_addr & 0xFFFF_FFFF) | ((val as u64) << 32);
-                }
-            }
-            o if o >= VIRTIO_MMIO_CONFIG => {
-                self.backend.config_write(o - VIRTIO_MMIO_CONFIG, val);
-            }
-            _ => {}
-        }
-    }
 }
 
 // ===========================================================================
