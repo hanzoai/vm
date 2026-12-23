@@ -8,6 +8,7 @@ use serde::Deserialize;
 #[derive(Default, Deserialize)]
 pub(crate) struct Config {
     pub cpus: Option<usize>,
+    pub nested_virt: Option<bool>,
     pub memory: Option<u64>,
     pub disk_size: Option<u64>,
     pub allow_net: Option<bool>,
