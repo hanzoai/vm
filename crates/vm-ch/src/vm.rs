@@ -169,6 +169,22 @@ fn virtiofsd_nofile_limit() -> u64 {
     }
 }
 
+/// Resolve the `virtiofsd --cache` mode for one mount.
+///
+/// Precedence:
+/// 1. Explicit per-mount override (`--mount HOST:GUEST:...:nocache|cache=...`)
+/// 2. Global `HANZO_VM_VIRTIOFS_CACHE=never|auto|always` environment variable
+/// 3. Default `"auto"` (commit `3efeaf2`: `--cache never` forces
+///    `FOPEN_DIRECT_IO` which breaks `MAP_SHARED` mmap with `ENODEV` for guest
+///    databases like zapdb/Badger/SQLite).
+fn resolve_virtiofs_cache_mode(per_mount: Option<&str>, env_override: Option<&str>) -> String {
+    per_mount
+        .filter(|v| matches!(*v, "never" | "auto" | "always"))
+        .or_else(|| env_override.filter(|v| matches!(*v, "never" | "auto" | "always")))
+        .unwrap_or("auto")
+        .to_string()
+}
+
 /// Build the `virtiofsd` launch command for one shared directory.
 /// Defaults to `--sandbox none` so rootless hosts (e.g. `evo` or Ubuntu hosts
 /// with `apparmor_restrict_unprivileged_userns=1`) never fail on user-namespace
@@ -237,12 +253,25 @@ fn boot_config(
     if let Some(initrd) = &c.initrd_path {
         cfg["payload"]["initramfs"] = json!(initrd);
     }
+    if let Some(ref balloon) = c.balloon {
+        cfg["balloon"] = json!({
+            "size": balloon.size,
+            "deflate_on_oom": balloon.deflate_on_oom,
+            "free_page_reporting": balloon.free_page_reporting,
+        });
+    }
     if !c.disks.is_empty() {
         let disks: Vec<serde_json::Value> = c
             .disks
             .iter()
             .map(|disk| {
                 let mut d = json!({ "path": disk.path, "readonly": disk.read_only });
+                if disk.direct {
+                    d["direct"] = json!(true);
+                }
+                if !disk.read_only {
+                    d["sparse"] = json!(disk.sparse);
+                }
                 if disk.path.ends_with(".qcow2") {
                     d["image_type"] = json!("Qcow2");
                     d["backing_files"] = json!(true);
@@ -491,6 +520,7 @@ impl VirtualMachine {
                 cpu_count: 1,
                 nested_virt: false,
                 memory_size: 0,
+                balloon: None,
                 kernel_path: String::new(),
                 initrd_path: None,
                 command_line: String::new(),
@@ -533,26 +563,22 @@ impl VirtualMachine {
         if !self.config.mounts.is_empty() {
             let fsd_bin = find_binary("virtiofsd")
                 .ok_or_else(|| VzError::new("virtiofsd not found on PATH or in ~/.local/bin"))?;
-            for (tag, host_path, _read_only) in &self.config.mounts {
-                let socket = self.run_dir.join(format!("fs-{}.sock", tag));
-                let log = std::fs::File::create(self.run_dir.join(format!("fs-{}.log", tag)))
+            let env_cache = std::env::var("HANZO_VM_VIRTIOFS_CACHE").ok();
+            let sandbox_mode = std::env::var("HANZO_VM_VIRTIOFS_SANDBOX")
+                .ok()
+                .filter(|v| matches!(v.as_str(), "none" | "namespace" | "chroot"))
+                .unwrap_or_else(|| "none".to_string());
+            let nofile_limit = virtiofsd_nofile_limit();
+            for mount in &self.config.mounts {
+                let socket = self.run_dir.join(format!("fs-{}.sock", mount.tag));
+                let log = std::fs::File::create(self.run_dir.join(format!("fs-{}.log", mount.tag)))
                     .map_err(|e| VzError::new(format!("virtiofsd log: {}", e)))?;
-                // Default to --cache auto: --cache never forces FOPEN_DIRECT_IO which
-                // breaks MAP_SHARED mmap (ENODEV) for guest databases (zapdb/Badger/SQLite).
-                // Operators can override with HANZO_VM_VIRTIOFS_CACHE=never|auto|always.
-                let cache_mode = std::env::var("HANZO_VM_VIRTIOFS_CACHE")
-                    .ok()
-                    .filter(|v| matches!(v.as_str(), "never" | "auto" | "always"))
-                    .unwrap_or_else(|| "auto".to_string());
-                let sandbox_mode = std::env::var("HANZO_VM_VIRTIOFS_SANDBOX")
-                    .ok()
-                    .filter(|v| matches!(v.as_str(), "none" | "namespace" | "chroot"))
-                    .unwrap_or_else(|| "none".to_string());
-                let nofile_limit = virtiofsd_nofile_limit();
+                let cache_mode =
+                    resolve_virtiofs_cache_mode(mount.cache_mode.as_deref(), env_cache.as_deref());
                 let child = virtiofsd_command(
                     &fsd_bin,
                     &socket,
-                    host_path,
+                    &mount.host_path,
                     &cache_mode,
                     &sandbox_mode,
                     nofile_limit,
@@ -563,7 +589,7 @@ impl VirtualMachine {
                 .spawn()
                 .map_err(|e| VzError::new(format!("spawn virtiofsd: {}", e)))?;
                 self.virtiofsd.lock().unwrap().push(child);
-                fs_sockets.push((tag.clone(), socket));
+                fs_sockets.push((mount.tag.clone(), socket));
             }
             for (tag, socket) in &fs_sockets {
                 if !wait_for_socket(&socket.to_string_lossy(), Duration::from_secs(5)) {
@@ -1030,6 +1056,7 @@ mod tests {
             cpu_count: 2,
             nested_virt: false,
             memory_size: 512 << 20,
+            balloon: None,
             kernel_path: "/k/Image".into(),
             initrd_path: Some("/k/initramfs".into()),
             command_line: "console=hvc0 hanzo.token=abcd quiet".into(),
@@ -1039,6 +1066,8 @@ mod tests {
                 path: disk.into(),
                 read_only: true,
                 ephemeral: true,
+                direct: false,
+                sparse: false,
             }],
             network_fd: None,
             network_tap: None,
@@ -1271,6 +1300,7 @@ mod tests {
             cpu_count: 4,
             nested_virt: false,
             memory_size: 4096 * 1024 * 1024,
+            balloon: None,
             kernel_path: "/boot/vmlinux".into(),
             initrd_path: None,
             command_line: "root=/dev/vda ro hanzo.net=tap".into(),
@@ -1281,16 +1311,22 @@ mod tests {
                     path: "/var/lib/hanzo/rootfs.ext4".into(),
                     read_only: true,
                     ephemeral: false,
+                    direct: false,
+                    sparse: false,
                 },
                 DiskConfig {
                     path: "/var/lib/hanzo/k3s-data.raw".into(),
                     read_only: false,
                     ephemeral: false,
+                    direct: true,
+                    sparse: true,
                 },
                 DiskConfig {
                     path: "/dev/nvme0n1p3".into(),
                     read_only: true,
                     ephemeral: false,
+                    direct: false,
+                    sparse: false,
                 },
             ],
             network_fd: None,
@@ -1311,8 +1347,13 @@ mod tests {
         assert_eq!(disks.len(), 3);
         assert_eq!(disks[0]["path"], "/var/lib/hanzo/rootfs.ext4");
         assert_eq!(disks[0]["readonly"], true);
+        assert!(disks[0].get("direct").is_none());
+        assert!(disks[0].get("sparse").is_none());
         assert_eq!(disks[1]["path"], "/var/lib/hanzo/k3s-data.raw");
         assert_eq!(disks[1]["readonly"], false);
+        assert_eq!(disks[1]["direct"], true);
+        assert_eq!(disks[1]["sparse"], true);
+        assert_eq!(disks[1]["image_type"], "Raw");
         assert_eq!(disks[2]["path"], "/dev/nvme0n1p3");
         assert_eq!(disks[2]["readonly"], true);
 
@@ -1322,5 +1363,133 @@ mod tests {
         assert_eq!(nets[0]["num_queues"], 2);
         assert_eq!(nets[0]["mac"], "02:aa:bb:cc:dd:ee");
         assert!(nets[0].get("vhost_user").is_none());
+    }
+
+    #[test]
+    fn boot_config_serializes_virtio_balloon_schema_and_opt_out() {
+        use crate::bootloader::LinuxBootLoader;
+        use crate::memory_balloon::VirtioMemoryBalloonDevice;
+
+        // Default on (via VirtualMachineConfiguration + VirtioMemoryBalloonDevice::new())
+        let bl = LinuxBootLoader::new_with_kernel("/k/Image");
+        let vmc = VirtualMachineConfiguration::new(&bl, 2, 2048 << 20);
+        vmc.set_memory_balloon_devices(&[VirtioMemoryBalloonDevice::new()]);
+        vmc.validate().unwrap();
+        let cfg = boot_config(
+            &vmc.inner.borrow(),
+            Some(42),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            true,
+        );
+        assert_eq!(
+            cfg["balloon"],
+            serde_json::json!({
+                "size": 0,
+                "deflate_on_oom": true,
+                "free_page_reporting": true,
+            })
+        );
+
+        // Explicit target balloon size
+        vmc.set_memory_balloon_devices(&[VirtioMemoryBalloonDevice::with_options(
+            512 << 20,
+            true,
+            true,
+        )]);
+        vmc.validate().unwrap();
+        let sized = boot_config(
+            &vmc.inner.borrow(),
+            Some(42),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            true,
+        );
+        assert_eq!(sized["balloon"]["size"], 512u64 << 20);
+        assert_eq!(sized["balloon"]["deflate_on_oom"], true);
+        assert_eq!(sized["balloon"]["free_page_reporting"], true);
+
+        // Balloon >= memory_size is rejected by validate()
+        vmc.set_memory_balloon_devices(&[VirtioMemoryBalloonDevice::with_options(
+            2048 << 20,
+            true,
+            true,
+        )]);
+        assert!(vmc.validate().is_err());
+
+        // Opt-out (empty slice clears balloon)
+        vmc.set_memory_balloon_devices(&[]);
+        vmc.validate().unwrap();
+        let disabled = boot_config(
+            &vmc.inner.borrow(),
+            Some(42),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        assert!(disabled.get("balloon").is_none());
+    }
+
+    #[test]
+    fn virtiofs_cache_mode_preserves_auto_default_and_honors_per_mount_override() {
+        // Safe default (commit 3efeaf2): MAP_SHARED mmap requires --cache auto
+        assert_eq!(resolve_virtiofs_cache_mode(None, None), "auto");
+        // Global env override retained
+        assert_eq!(resolve_virtiofs_cache_mode(None, Some("never")), "never");
+        assert_eq!(resolve_virtiofs_cache_mode(None, Some("always")), "always");
+        // Invalid env override falls back to safe default "auto"
+        assert_eq!(resolve_virtiofs_cache_mode(None, Some("bogus")), "auto");
+        // Per-mount override wins over both default and global env
+        assert_eq!(resolve_virtiofs_cache_mode(Some("never"), None), "never");
+        assert_eq!(
+            resolve_virtiofs_cache_mode(Some("auto"), Some("never")),
+            "auto"
+        );
+        assert_eq!(
+            resolve_virtiofs_cache_mode(Some("always"), Some("never")),
+            "always"
+        );
+    }
+
+    #[test]
+    fn boot_config_emits_disk_direct_and_sparse_flags_for_db_disks() {
+        use crate::configuration::DiskConfig;
+
+        let mut c = machine("/d/rootfs.ext4");
+        c.disks.push(DiskConfig {
+            path: "/var/lib/hanzo/sql.raw".into(),
+            read_only: false,
+            ephemeral: false,
+            direct: true,
+            sparse: true,
+        });
+        c.disks.push(DiskConfig {
+            path: "/var/lib/hanzo/cached-nodiscard.raw".into(),
+            read_only: false,
+            ephemeral: false,
+            direct: false,
+            sparse: false,
+        });
+        let body = boot_config(
+            &c,
+            Some(42),
+            "/tmp/vsock.sock",
+            &[],
+            Path::new("/tmp/net.sock"),
+            false,
+        );
+        let disks = body["disks"].as_array().unwrap();
+        assert_eq!(disks[1]["path"], "/var/lib/hanzo/sql.raw");
+        assert_eq!(disks[1]["direct"], true);
+        assert_eq!(disks[1]["sparse"], true);
+        assert_eq!(disks[1]["image_type"], "Raw");
+
+        assert_eq!(disks[2]["path"], "/var/lib/hanzo/cached-nodiscard.raw");
+        assert!(disks[2].get("direct").is_none());
+        assert_eq!(disks[2]["sparse"], false);
+        assert_eq!(disks[2]["image_type"], "Raw");
     }
 }

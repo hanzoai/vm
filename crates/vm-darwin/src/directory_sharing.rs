@@ -23,6 +23,12 @@ impl SharedDirectory {
             SharedDirectory { inner }
         }
     }
+
+    /// API parity with Linux `vm-ch` (`virtiofsd --cache`); Apple Virtualization.framework
+    /// manages virtio-fs caching internally.
+    pub fn with_cache_mode(self, _mode: &str) -> Self {
+        self
+    }
 }
 
 pub struct VirtioFileSystemDevice {

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::resize::parse_size_mb;
+use crate::resize::{parse_size_mb, parse_size_mb_or_zero};
 
 #[derive(clap::Args)]
 pub(crate) struct VmArgs {
@@ -19,12 +19,23 @@ pub(crate) struct VmArgs {
     #[arg(long, value_parser = parse_size_mb)]
     pub memory: Option<u64>,
 
+    /// Disable virtio-balloon dynamic memory reclamation (enabled by default; also via HANZO_VM_BALLOON=0)
+    #[arg(long)]
+    pub no_balloon: bool,
+
+    /// Initial virtio-balloon target size (e.g. 512MiB, 1GiB, or 0; default: 0 with free-page reporting)
+    #[arg(long, conflicts_with = "no_balloon", value_parser = parse_size_mb_or_zero)]
+    pub balloon_size: Option<u64>,
+
     /// Rootfs disk size (e.g. 32GiB, 8192MiB, or plain MiB integer; default: 4096)
     #[arg(long, value_parser = parse_size_mb)]
     pub disk_size: Option<u64>,
 
-    /// Attach a secondary raw disk image or block device as /dev/vdb, /dev/vdc, ... (PATH[:ro|:rw], repeatable; default rw)
-    #[arg(long = "disk", value_name = "PATH[:ro|:rw]")]
+    /// Attach a secondary raw disk image or block device as /dev/vdb, /dev/vdc, ... (PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard], repeatable; default rw + auto direct + discard)
+    #[arg(
+        long = "disk",
+        value_name = "PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard]"
+    )]
     pub disk: Vec<String>,
 
     /// Mount the base rootfs image directly read-only without copying it per instance
@@ -71,8 +82,11 @@ pub(crate) struct VmArgs {
     #[arg(short = 'p', long = "port", value_name = "HOST:GUEST")]
     pub port: Vec<String>,
 
-    /// Mount a host directory into the VM (HOST:GUEST[:ro|:rw], default ro)
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro|:rw]")]
+    /// Mount a host directory into the VM (HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always], default ro + cache=auto)
+    #[arg(
+        long = "mount",
+        value_name = "HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]"
+    )]
     pub mount: Vec<String>,
 
     /// Inject a secret via proxy (NAME=ENV_VAR@host1,host2)
@@ -544,5 +558,54 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn cli_parses_balloon_and_mount_cache_and_disk_options() {
+        let no_balloon = Cli::try_parse_from(["hanzo-vm", "run", "--no-balloon", "true"])
+            .expect("--no-balloon parses");
+        match no_balloon.command {
+            Commands::Run { vm, .. } => {
+                assert!(vm.no_balloon);
+                assert_eq!(vm.balloon_size, None);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        let sized = Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--balloon-size",
+            "512MiB",
+            "--mount",
+            "./logs:/var/log/app:rw:nocache",
+            "--disk",
+            "/var/lib/hanzo/sql.raw:rw:direct:discard",
+            "true",
+        ])
+        .expect("balloon-size, mount cache, and disk options parse");
+        match sized.command {
+            Commands::Run { vm, .. } => {
+                assert!(!vm.no_balloon);
+                assert_eq!(vm.balloon_size, Some(512));
+                assert_eq!(vm.mount, vec!["./logs:/var/log/app:rw:nocache".to_string()]);
+                assert_eq!(
+                    vm.disk,
+                    vec!["/var/lib/hanzo/sql.raw:rw:direct:discard".to_string()]
+                );
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // --no-balloon conflicts with --balloon-size
+        assert!(Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--no-balloon",
+            "--balloon-size",
+            "512MiB",
+            "true",
+        ])
+        .is_err());
     }
 }

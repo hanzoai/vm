@@ -49,13 +49,52 @@ pub fn command_line(verbose: bool, console: bool) -> String {
     }
 }
 
-// --- Mount, Disk, and TAP types ---
+// --- Mount, Disk, Balloon, and TAP types ---
 
-#[derive(Debug, Clone)]
+/// Per-mount `virtiofsd --cache` policy.
+///
+/// Default is `None` (deferring to `HANZO_VM_VIRTIOFS_CACHE`, then `Auto`),
+/// preserving commit `3efeaf2`: `--cache never` forces `FOPEN_DIRECT_IO` which
+/// breaks `MAP_SHARED` mmap (`ENODEV`) for guest databases (zapdb/Badger/SQLite).
+/// Mounts that do not require `MAP_SHARED` mmap can opt into `Never` (`:nocache`
+/// / `:cache=never`) to eliminate duplicate host/guest page-cache RSS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountCacheMode {
+    Auto,
+    Never,
+    Always,
+}
+
+impl MountCacheMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Never => "never",
+            Self::Always => "always",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountConfig {
     pub host_path: String,
     pub guest_path: String,
     pub read_only: bool,
+    pub cache_mode: Option<MountCacheMode>,
+}
+
+/// Host page-cache policy for a secondary `virtio-blk` disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskCacheMode {
+    /// Use `O_DIRECT` (`direct: true`) for writable raw disks on filesystems/block
+    /// devices that support it (eliminating double host/guest page-caching for DB
+    /// volumes), while keeping read-only and tmpfs/qcow2 disks host-cached.
+    #[default]
+    Auto,
+    /// Force `O_DIRECT` (`direct: true` on Cloud Hypervisor, `Uncached` on macOS).
+    Direct,
+    /// Force host page-cached I/O (`direct: false` on Cloud Hypervisor, `Cached` on macOS).
+    Cached,
 }
 
 /// Secondary virtio-blk disk attached alongside the rootfs (/dev/vdb, /dev/vdc, ...).
@@ -63,6 +102,54 @@ pub struct MountConfig {
 pub struct DiskConfig {
     pub path: String,
     pub read_only: bool,
+    pub cache_mode: DiskCacheMode,
+    /// Enable sparse hole-punching / `VIRTIO_BLK_F_DISCARD` on writable disks (default: `true`).
+    pub discard: bool,
+}
+
+/// Virtio memory balloon configuration for dynamic idle guest RAM reclaim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalloonConfig {
+    /// Initial balloon size in bytes subtracted from guest RAM (default: `0`).
+    /// `free_page_reporting` reclaims idle guest pages back to the host even with `size_bytes == 0`.
+    pub size_bytes: u64,
+    /// Allow the guest kernel to deflate the balloon under OOM pressure (default: `true`).
+    pub deflate_on_oom: bool,
+    /// Continuously report freed guest pages back to the host for reclamation (default: `true`).
+    pub free_page_reporting: bool,
+}
+
+impl Default for BalloonConfig {
+    fn default() -> Self {
+        Self {
+            size_bytes: 0,
+            deflate_on_oom: true,
+            free_page_reporting: true,
+        }
+    }
+}
+
+/// Parse `HANZO_VM_BALLOON` value: defaults to enabled (`true`); disabled when set to
+/// `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive).
+pub(crate) fn parse_balloon_env(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Returns whether virtio-balloon is enabled by the `HANZO_VM_BALLOON` environment
+/// variable (default: `true`; set `HANZO_VM_BALLOON=0` to opt out).
+pub fn balloon_enabled_by_env() -> bool {
+    let val = std::env::var("HANZO_VM_BALLOON").ok();
+    parse_balloon_env(val.as_deref())
 }
 
 /// Native host L2 TAP interface attachment for a microVM NIC.
@@ -83,6 +170,7 @@ pub struct VmConfigBuilder {
     cpus: usize,
     nested_virt: bool,
     memory_mb: u64,
+    balloon: Option<BalloonConfig>,
     console: bool,
     verbose: bool,
     network_fd: Option<i32>,
@@ -95,6 +183,11 @@ pub struct VmConfigBuilder {
 
 impl VmConfigBuilder {
     pub(crate) fn new() -> Self {
+        let balloon = if balloon_enabled_by_env() {
+            Some(BalloonConfig::default())
+        } else {
+            None
+        };
         VmConfigBuilder {
             kernel: None,
             rootfs: None,
@@ -104,6 +197,7 @@ impl VmConfigBuilder {
             cpus: 2,
             nested_virt: false,
             memory_mb: 2048,
+            balloon,
             console: true,
             verbose: false,
             network_fd: None,
@@ -167,6 +261,23 @@ impl VmConfigBuilder {
 
     pub fn memory_mb(mut self, mb: u64) -> Self {
         self.memory_mb = mb;
+        self
+    }
+
+    /// Enable or disable the virtio-balloon memory device (default: enabled unless
+    /// `HANZO_VM_BALLOON=0`).
+    pub fn balloon(mut self, enabled: bool) -> Self {
+        self.balloon = if enabled {
+            Some(BalloonConfig::default())
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Set an explicit virtio-balloon configuration (`None` disables the device).
+    pub fn balloon_config(mut self, config: Option<BalloonConfig>) -> Self {
+        self.balloon = config;
         self
     }
 
@@ -301,17 +412,23 @@ impl VmConfigBuilder {
         };
         let mut extra_attachments = Vec::with_capacity(self.extra_disks.len());
         for d in &self.extra_disks {
-            let att = if d.read_only {
+            let att = if d.read_only && d.cache_mode == DiskCacheMode::Auto {
                 DiskImageAttachment::new(&d.path, true)
             } else {
+                let caching_mode = match d.cache_mode {
+                    DiskCacheMode::Direct => DiskImageCachingMode::Uncached,
+                    DiskCacheMode::Cached => DiskImageCachingMode::Cached,
+                    DiskCacheMode::Auto => DiskImageCachingMode::Automatic,
+                };
                 DiskImageAttachment::new_with_options(
                     &d.path,
-                    false,
-                    DiskImageCachingMode::Cached,
+                    d.read_only,
+                    caching_mode,
                     DiskImageSynchronizationMode::Fsync,
                 )
             }
-            .map_err(|e| anyhow::anyhow!("Failed to attach disk '{}': {}", d.path, e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to attach disk '{}': {}", d.path, e))?
+            .with_sparse(d.discard);
             extra_attachments.push(att);
         }
         let extra_devices: Vec<VirtioBlockDevice> = extra_attachments
@@ -355,7 +472,10 @@ impl VmConfigBuilder {
 
         for (i, m) in self.mounts.iter().enumerate() {
             let tag = format!("mount{}", i);
-            let shared_dir = SharedDirectory::new(&m.host_path, m.read_only);
+            let mut shared_dir = SharedDirectory::new(&m.host_path, m.read_only);
+            if let Some(cache) = m.cache_mode {
+                shared_dir = shared_dir.with_cache_mode(cache.as_str());
+            }
             fs_devices.push(VirtioFileSystemDevice::new(&tag, &shared_dir));
             mount_requests.push(MountRequest {
                 tag,
@@ -366,6 +486,14 @@ impl VmConfigBuilder {
 
         if !fs_devices.is_empty() {
             config.set_directory_sharing_devices(&fs_devices);
+        }
+
+        if let Some(ref balloon) = self.balloon {
+            config.set_memory_balloon_devices(&[VirtioMemoryBalloonDevice::with_options(
+                balloon.size_bytes,
+                balloon.deflate_on_oom,
+                balloon.free_page_reporting,
+            )]);
         }
 
         let socket_device = VirtioSocketDevice::new();
@@ -1433,4 +1561,40 @@ fn relay(a: TcpStream, b: TcpStream) {
     });
     let _ = t1.join();
     let _ = t2.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balloon_env_defaults_enabled_and_honors_opt_out_values() {
+        assert!(parse_balloon_env(None));
+        assert!(parse_balloon_env(Some("")));
+        assert!(parse_balloon_env(Some("1")));
+        assert!(parse_balloon_env(Some("true")));
+        assert!(parse_balloon_env(Some("on")));
+
+        assert!(!parse_balloon_env(Some("0")));
+        assert!(!parse_balloon_env(Some("false")));
+        assert!(!parse_balloon_env(Some("FALSE")));
+        assert!(!parse_balloon_env(Some("off")));
+        assert!(!parse_balloon_env(Some("no")));
+        assert!(!parse_balloon_env(Some(" 0 ")));
+    }
+
+    #[test]
+    fn balloon_config_defaults_enable_free_page_reporting_and_deflate_on_oom() {
+        let cfg = BalloonConfig::default();
+        assert_eq!(cfg.size_bytes, 0);
+        assert!(cfg.deflate_on_oom);
+        assert!(cfg.free_page_reporting);
+    }
+
+    #[test]
+    fn mount_cache_mode_strings_match_virtiofsd_cli() {
+        assert_eq!(MountCacheMode::Auto.as_str(), "auto");
+        assert_eq!(MountCacheMode::Never.as_str(), "never");
+        assert_eq!(MountCacheMode::Always.as_str(), "always");
+    }
 }

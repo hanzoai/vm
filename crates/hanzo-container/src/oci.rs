@@ -424,6 +424,7 @@ impl From<&SharedMount> for MountConfig {
             host_path: m.host_path.clone(),
             guest_path: m.guest_path.clone(),
             read_only: m.read_only,
+            cache_mode: None,
         }
     }
 }
