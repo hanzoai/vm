@@ -21,6 +21,7 @@ pub(crate) struct DiskConfig {
 #[derive(Clone)]
 pub(crate) struct ConfigData {
     pub cpu_count: usize,
+    pub nested_virt: bool,
     pub memory_size: u64,
     pub kernel_path: String,
     pub initrd_path: Option<String>,
@@ -44,6 +45,7 @@ impl VirtualMachineConfiguration {
         VirtualMachineConfiguration {
             inner: RefCell::new(ConfigData {
                 cpu_count: cpus,
+                nested_virt: false,
                 memory_size: memory,
                 kernel_path: boot_loader.kernel_path.clone(),
                 initrd_path: boot_loader.initrd_path.borrow().clone(),
@@ -66,6 +68,10 @@ impl VirtualMachineConfiguration {
 
     pub fn set_cpu_count(&self, cpus: usize) {
         self.inner.borrow_mut().cpu_count = cpus;
+    }
+
+    pub fn set_nested_virt(&self, enabled: bool) {
+        self.inner.borrow_mut().nested_virt = enabled;
     }
 
     pub fn set_memory_size(&self, memory: u64) {

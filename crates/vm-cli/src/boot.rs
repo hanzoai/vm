@@ -57,6 +57,7 @@ pub(crate) struct Plan {
     pub kernel_path: String,
     pub initrd_path: Option<String>,
     pub cpus: usize,
+    pub nested_virt: bool,
     pub memory: u64,
     pub disk_size: u64,
     pub no_copy_rootfs: bool,
@@ -134,6 +135,7 @@ fn validate_source_size(source: &str, indexed: bool, disk_size: u64) -> Result<(
 pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan> {
     trace_boot("plan start");
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
+    let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
     let no_copy_rootfs = vm.no_copy_rootfs;
@@ -295,6 +297,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         kernel_path,
         initrd_path,
         cpus,
+        nested_virt,
         memory,
         disk_size,
         no_copy_rootfs,
@@ -589,6 +592,7 @@ pub(crate) fn build_sandbox(
         .rootfs(&prepared.work_rootfs)
         .rootfs_read_only(prepared.no_copy_rootfs)
         .cpus(prepared.cpus)
+        .nested_virt(prepared.nested_virt)
         .memory_mb(prepared.memory)
         .console(console)
         .verbose(prepared.verbose)
@@ -1430,9 +1434,26 @@ mod tests {
         };
         let p = plan(&vm, &Config::default(), None).unwrap();
         assert!(p.no_copy_rootfs);
+        assert!(!p.nested_virt);
         assert_eq!(p.extra_disks.len(), 1);
         assert!(!p.extra_disks[0].read_only);
         assert_eq!(p.net_tap.as_ref().unwrap().iface, "tap-k3s0");
+
+        let parsed_nested = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--nested-virt",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm: vm_nested, .. } = parsed_nested.command else {
+            panic!("expected Run");
+        };
+        assert!(plan(&vm_nested, &Config::default(), None).unwrap().nested_virt);
 
         let prepared = prepare_vm_with_persist(p, true, None).unwrap();
         assert_eq!(prepared.work_rootfs, root.to_str().unwrap());

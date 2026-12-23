@@ -166,8 +166,12 @@ fn boot_config(
     shared: bool,
 ) -> serde_json::Value {
     use serde_json::json;
+    let mut cpus = json!({ "boot_vcpus": c.cpu_count, "max_vcpus": c.cpu_count });
+    if c.nested_virt {
+        cpus["nested"] = json!(true);
+    }
     let mut cfg = json!({
-        "cpus": { "boot_vcpus": c.cpu_count, "max_vcpus": c.cpu_count },
+        "cpus": cpus,
         "memory": { "size": c.memory_size, "shared": shared },
         "payload": { "kernel": c.kernel_path, "cmdline": c.command_line },
         "serial": { "mode": "Off" },
@@ -438,6 +442,7 @@ impl VirtualMachine {
         Ok(VirtualMachine {
             config: ConfigData {
                 cpu_count: 1,
+                nested_virt: false,
                 memory_size: 0,
                 kernel_path: String::new(),
                 initrd_path: None,
@@ -964,6 +969,7 @@ mod tests {
     fn machine(disk: &str) -> ConfigData {
         ConfigData {
             cpu_count: 2,
+            nested_virt: false,
             memory_size: 512 << 20,
             kernel_path: "/k/Image".into(),
             initrd_path: Some("/k/initramfs".into()),
@@ -1145,10 +1151,38 @@ mod tests {
     }
 
     #[test]
+    fn boot_config_emits_nested_cpu_flag_only_when_enabled() {
+        let default_cfg = boot_config(
+            &machine("/d/rootfs.ext4"),
+            Some(42),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        assert!(default_cfg["cpus"].get("nested").is_none());
+
+        let mut nested = machine("/d/rootfs.ext4");
+        nested.nested_virt = true;
+        let nested_cfg = boot_config(
+            &nested,
+            Some(42),
+            "/run/x/vsock.sock",
+            &[],
+            Path::new("/run/x/net.sock"),
+            false,
+        );
+        assert_eq!(nested_cfg["cpus"]["boot_vcpus"], 2);
+        assert_eq!(nested_cfg["cpus"]["max_vcpus"], 2);
+        assert_eq!(nested_cfg["cpus"]["nested"], true);
+    }
+
+    #[test]
     fn boot_config_emits_multiple_disks_and_native_tap_nic() {
         use crate::configuration::DiskConfig;
         let cfg_data = ConfigData {
             cpu_count: 4,
+            nested_virt: false,
             memory_size: 4096 * 1024 * 1024,
             kernel_path: "/boot/vmlinux".into(),
             initrd_path: None,

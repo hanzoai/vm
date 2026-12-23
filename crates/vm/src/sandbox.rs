@@ -81,6 +81,7 @@ pub struct VmConfigBuilder {
     extra_disks: Vec<DiskConfig>,
     initrd: Option<String>,
     cpus: usize,
+    nested_virt: bool,
     memory_mb: u64,
     console: bool,
     verbose: bool,
@@ -101,6 +102,7 @@ impl VmConfigBuilder {
             extra_disks: Vec::new(),
             initrd: None,
             cpus: 2,
+            nested_virt: false,
             memory_mb: 2048,
             console: true,
             verbose: false,
@@ -154,6 +156,12 @@ impl VmConfigBuilder {
 
     pub fn cpus(mut self, n: usize) -> Self {
         self.cpus = n;
+        self
+    }
+
+    /// Enable nested hardware virtualization (KVM inside guest) when supported by the backend.
+    pub fn nested_virt(mut self, enabled: bool) -> Self {
+        self.nested_virt = enabled;
         self
     }
 
@@ -233,6 +241,16 @@ impl VmConfigBuilder {
 
         let memory_bytes = self.memory_mb * 1024 * 1024;
         let config = VirtualMachineConfiguration::new(&boot_loader, self.cpus, memory_bytes);
+        if self.nested_virt {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                config.set_nested_virt(true);
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            {
+                bail!("--nested-virt is only supported on x86_64 Linux (Cloud Hypervisor)");
+            }
+        }
 
         // No console named on the cmdline means no serial port needed:
         // skipping the device saves its probe during guest boot.
