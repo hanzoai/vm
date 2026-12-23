@@ -394,6 +394,8 @@ fn serve_stdio_loop(
 ) -> Result<i32> {
     // Event channel: background threads -> main loop
     let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<Option<String>>();
+    let _sigterm = crate::signal::ShutdownGuard::install(sandbox.clone(), Some(line_tx.clone()));
 
     // What was booted, before anything is said about it running.
     if let Some(launch) = launch {
@@ -467,18 +469,28 @@ fn serve_stdio_loop(
         }
     });
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Err(_) => break,
-            Ok(_) => {}
+    let stdin_tx = line_tx;
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = stdin_tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if stdin_tx.send(Some(std::mem::take(&mut line))).is_err() {
+                        break;
+                    }
+                }
+            }
         }
+    });
 
+    while let Ok(Some(line)) = line_rx.recv() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1004,7 +1016,11 @@ fn serve_stdio_loop(
         }
     }
 
-    if prepared.is_some_and(|p| p.sync_before_stop) && sandbox.state() == vm::VmState::Running {
+    drop(_sigterm);
+    if !crate::signal::shutdown_requested()
+        && prepared.is_some_and(|p| p.sync_before_stop)
+        && sandbox.state() == vm::VmState::Running
+    {
         let _ = sandbox.exec(&["sync"], &mut io::sink(), &mut io::sink());
     }
     Ok(stop(&sandbox, event_tx))

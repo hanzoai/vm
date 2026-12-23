@@ -5,11 +5,13 @@ mod cli;
 mod config;
 mod measure;
 mod resize;
+mod signal;
 mod stamp;
 mod stdio;
 mod zt;
 
 use std::process;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
@@ -19,7 +21,36 @@ use vm::{default_data_dir, VmState};
 use cli::{CheckpointCommands, Cli, Commands};
 use config::load_config;
 
+/// Raise the soft `RLIMIT_NOFILE` limit up to `min(1_048_576, hard_limit)` so
+/// in-process `VirtioFsBackend` and child `virtiofsd` daemons never hit
+/// `EMFILE` when launched from default 1024-fd shells.
+#[cfg(unix)]
+fn raise_nofile_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 1_048_576;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return;
+    }
+    let desired = if lim.rlim_max == libc::RLIM_INFINITY {
+        TARGET_NOFILE
+    } else {
+        lim.rlim_max.min(TARGET_NOFILE)
+    };
+    if lim.rlim_cur < desired {
+        lim.rlim_cur = desired;
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    raise_nofile_limit();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -283,13 +314,14 @@ fn run_console(prepared: &boot::PreparedVm) -> Result<i32> {
         prepared.cpus, prepared.memory, prepared.disk_size
     );
 
-    let sandbox = boot::build_sandbox(prepared, true, None, None)?;
+    let sandbox = Arc::new(boot::build_sandbox(prepared, true, None, None)?);
     eprintln!("hanzo-vm: VM created and validated successfully");
 
     let state_rx = sandbox.state_channel();
 
     eprintln!("hanzo-vm: starting VM...");
     sandbox.start()?;
+    let _sigterm = signal::ShutdownGuard::install(sandbox.clone(), None);
     eprintln!("hanzo-vm: VM started");
 
     eprintln!("hanzo-vm: running in console mode (Ctrl+C to stop)");

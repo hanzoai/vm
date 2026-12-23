@@ -503,6 +503,18 @@ fn owner_and_mode_set_together_both_hold() {
 }
 
 #[test]
+fn a_program_can_be_started() {
+    // Linux adds this flag of its own when it opens a file to execute it, and
+    // openat2 refuses flags it does not know.
+    const FMODE_EXEC: i32 = 0x20;
+    let g = Guest::new();
+    let id = g.create(ROOT, "tool", "#!/bin/true").unwrap();
+    let fh = g.open(id, libc::O_RDONLY | FMODE_EXEC).unwrap();
+    assert_eq!(g.read_fh(fh), "#!/bin/true");
+    g.release(fh);
+}
+
+#[test]
 fn special_files() {
     let g = Guest::new();
     let make = |name: &str, mode: u32| {
