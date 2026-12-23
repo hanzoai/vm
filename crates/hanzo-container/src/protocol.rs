@@ -1,17 +1,16 @@
 //! Native ZAP1 binary runtime protocol (`zap-v1`) over `zap+unix://`, `zap+tcp://`, and `zap+vsock://`.
 //!
-//! Implements the complete 19-method `hanzo-container` Task service contract:
-//! `State`, `Create`, `Start`, `Delete`, `Pids`, `Pause`, `Resume`, `Checkpoint`,
-//! `Kill`, `Exec`, `ResizePty`, `CloseIO`, `Update`, `Wait`, `Stats`, `Connect`,
-//! `Shutdown`, native `Restore`, and `Capabilities` over pure deterministic ZAP1
-//! binary framing matching `hanzo/node/daemon/src/ha/zap.rs` (zero JSON on wire).
+//! Implements the complete 19-method `hanzo-container` Task service contract and
+//! 19-method Kubelet CRI contract (`CriVersion..CriImageFsInfo`, opcodes `32..=50`)
+//! over pure deterministic ZAP1 binary framing matching `hanzo/node/daemon/src/ha/zap.rs`
+//! (zero JSON on wire).
 //!
 //! ## Wire Frame Layout (`ZAP1`, 20-byte header)
 //!
 //! ```text
 //! Bytes  0..4  : magic       = *b"ZAP1"
 //! Byte   4     : version     = 1u8
-//! Byte   5     : opcode      = u8 (1..=19 mapped to ZapOpcode)
+//! Byte   5     : opcode      = u8 (1..=19 Task, 32..=50 CRI mapped to ZapOpcode)
 //! Bytes  6..8  : flags       = u16 LE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008 | TCP=0x0010)
 //! Bytes  8..12 : payload_len = u32 LE (1..=MAX_ZAP_FRAME_BYTES)
 //! Bytes 12..16 : request_id  = u32 LE (correlation ID echoed in response)
@@ -29,12 +28,14 @@
 //! `MLKEM1024` key exchange (zero plaintext TCP, zero hybrid/classical fallback,
 //! zero TLS 1.2, zero insecure certificate verification).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,7 @@ use vm_proto::frame::{
 use vm_store::SuspendKind;
 
 use crate::capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
+use crate::cri::*;
 use crate::oci::ContainerRole;
 use crate::runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,
@@ -140,6 +142,25 @@ pub enum ZapOpcode {
     Shutdown = 17,
     Restore = 18,
     Capabilities = 19,
+    CriVersion = 32,
+    CriStatus = 33,
+    CriRunPodSandbox = 34,
+    CriStopPodSandbox = 35,
+    CriRemovePodSandbox = 36,
+    CriPodSandboxStatus = 37,
+    CriListPodSandbox = 38,
+    CriCreateContainer = 39,
+    CriStartContainer = 40,
+    CriStopContainer = 41,
+    CriRemoveContainer = 42,
+    CriListContainers = 43,
+    CriContainerStatus = 44,
+    CriExecSync = 45,
+    CriListImages = 46,
+    CriImageStatus = 47,
+    CriPullImage = 48,
+    CriRemoveImage = 49,
+    CriImageFsInfo = 50,
 }
 
 impl ZapOpcode {
@@ -172,6 +193,25 @@ impl TryFrom<u8> for ZapOpcode {
             17 => Ok(Self::Shutdown),
             18 => Ok(Self::Restore),
             19 => Ok(Self::Capabilities),
+            32 => Ok(Self::CriVersion),
+            33 => Ok(Self::CriStatus),
+            34 => Ok(Self::CriRunPodSandbox),
+            35 => Ok(Self::CriStopPodSandbox),
+            36 => Ok(Self::CriRemovePodSandbox),
+            37 => Ok(Self::CriPodSandboxStatus),
+            38 => Ok(Self::CriListPodSandbox),
+            39 => Ok(Self::CriCreateContainer),
+            40 => Ok(Self::CriStartContainer),
+            41 => Ok(Self::CriStopContainer),
+            42 => Ok(Self::CriRemoveContainer),
+            43 => Ok(Self::CriListContainers),
+            44 => Ok(Self::CriContainerStatus),
+            45 => Ok(Self::CriExecSync),
+            46 => Ok(Self::CriListImages),
+            47 => Ok(Self::CriImageStatus),
+            48 => Ok(Self::CriPullImage),
+            49 => Ok(Self::CriRemoveImage),
+            50 => Ok(Self::CriImageFsInfo),
             other => bail!("unknown ZAP Task RPC opcode {other}"),
         }
     }
@@ -436,6 +476,86 @@ pub enum TaskRpcRequest {
     },
     /// Query host hypervisor and HIP-1146 capability matrix over ZAP.
     Capabilities,
+    CriVersion {
+        #[serde(default)]
+        version: String,
+    },
+    CriStatus {
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriRunPodSandbox {
+        config: CriPodSandboxConfig,
+        #[serde(default)]
+        runtime_handler: String,
+    },
+    CriStopPodSandbox {
+        pod_sandbox_id: String,
+    },
+    CriRemovePodSandbox {
+        pod_sandbox_id: String,
+    },
+    CriPodSandboxStatus {
+        pod_sandbox_id: String,
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriListPodSandbox {
+        #[serde(default)]
+        filter: Option<CriPodSandboxFilter>,
+    },
+    CriCreateContainer {
+        pod_sandbox_id: String,
+        config: CriContainerConfig,
+        #[serde(default)]
+        sandbox_config: Option<CriPodSandboxConfig>,
+    },
+    CriStartContainer {
+        container_id: String,
+    },
+    CriStopContainer {
+        container_id: String,
+        #[serde(default)]
+        timeout: i64,
+    },
+    CriRemoveContainer {
+        container_id: String,
+    },
+    CriListContainers {
+        #[serde(default)]
+        filter: Option<CriContainerFilter>,
+    },
+    CriContainerStatus {
+        container_id: String,
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriExecSync {
+        container_id: String,
+        cmd: Vec<String>,
+        #[serde(default)]
+        timeout: i64,
+    },
+    CriListImages {
+        #[serde(default)]
+        filter: Option<CriImageFilter>,
+    },
+    CriImageStatus {
+        image: CriImageSpec,
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriPullImage {
+        image: CriImageSpec,
+        #[serde(default)]
+        auth: Option<CriAuthConfig>,
+        #[serde(default)]
+        sandbox_config: Option<CriPodSandboxConfig>,
+    },
+    CriRemoveImage {
+        image: CriImageSpec,
+    },
+    CriImageFsInfo,
 }
 
 impl TaskRpcRequest {
@@ -461,6 +581,25 @@ impl TaskRpcRequest {
             Self::Connect { .. } => ZapOpcode::Connect,
             Self::Shutdown { .. } => ZapOpcode::Shutdown,
             Self::Capabilities => ZapOpcode::Capabilities,
+            Self::CriVersion { .. } => ZapOpcode::CriVersion,
+            Self::CriStatus { .. } => ZapOpcode::CriStatus,
+            Self::CriRunPodSandbox { .. } => ZapOpcode::CriRunPodSandbox,
+            Self::CriStopPodSandbox { .. } => ZapOpcode::CriStopPodSandbox,
+            Self::CriRemovePodSandbox { .. } => ZapOpcode::CriRemovePodSandbox,
+            Self::CriPodSandboxStatus { .. } => ZapOpcode::CriPodSandboxStatus,
+            Self::CriListPodSandbox { .. } => ZapOpcode::CriListPodSandbox,
+            Self::CriCreateContainer { .. } => ZapOpcode::CriCreateContainer,
+            Self::CriStartContainer { .. } => ZapOpcode::CriStartContainer,
+            Self::CriStopContainer { .. } => ZapOpcode::CriStopContainer,
+            Self::CriRemoveContainer { .. } => ZapOpcode::CriRemoveContainer,
+            Self::CriListContainers { .. } => ZapOpcode::CriListContainers,
+            Self::CriContainerStatus { .. } => ZapOpcode::CriContainerStatus,
+            Self::CriExecSync { .. } => ZapOpcode::CriExecSync,
+            Self::CriListImages { .. } => ZapOpcode::CriListImages,
+            Self::CriImageStatus { .. } => ZapOpcode::CriImageStatus,
+            Self::CriPullImage { .. } => ZapOpcode::CriPullImage,
+            Self::CriRemoveImage { .. } => ZapOpcode::CriRemoveImage,
+            Self::CriImageFsInfo => ZapOpcode::CriImageFsInfo,
         }
     }
 }
@@ -491,6 +630,19 @@ pub enum TaskRpcResult {
         version: u32,
     },
     Capabilities(RuntimeCapabilities),
+    CriVersion(CriVersionResult),
+    CriStatus(CriStatusResult),
+    CriRunPodSandbox(CriRunPodSandboxResult),
+    CriPodSandboxStatus(CriPodSandboxStatusResult),
+    CriListPodSandbox(CriListPodSandboxResult),
+    CriCreateContainer(CriCreateContainerResult),
+    CriListContainers(CriListContainersResult),
+    CriContainerStatus(CriContainerStatusResult),
+    CriExecSync(CriExecSyncResult),
+    CriListImages(CriListImagesResult),
+    CriImageStatus(CriImageStatusResult),
+    CriPullImage(CriPullImageResult),
+    CriImageFsInfo(CriImageFsInfoResult),
 }
 
 /// ZAP RPC reply envelope.
@@ -521,18 +673,35 @@ impl TaskRpcResponse {
     }
 }
 
-/// Runtime v2 Task service dispatcher backed by [`RuntimeManager`].
+static DEFAULT_CRI_STATE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Native ZAP Task + CRI service dispatcher backed by [`RuntimeManager`] and [`CriService`].
 pub struct TaskService {
     runtime: Arc<RuntimeManager>,
+    cri: CriService,
 }
 
 impl TaskService {
     pub fn new(runtime: Arc<RuntimeManager>) -> Self {
-        Self { runtime }
+        let seq = DEFAULT_CRI_STATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::env::temp_dir().join(format!(
+            "hanzo-container-state-{}-{seq}",
+            std::process::id()
+        ));
+        Self::with_state_dir(runtime, state_dir)
+    }
+
+    pub fn with_state_dir(runtime: Arc<RuntimeManager>, state_dir: PathBuf) -> Self {
+        let cri = CriService::new(Arc::clone(&runtime), state_dir);
+        Self { runtime, cri }
     }
 
     pub fn runtime(&self) -> &Arc<RuntimeManager> {
         &self.runtime
+    }
+
+    pub fn cri(&self) -> &CriService {
+        &self.cri
     }
 
     /// Dispatch a single [`TaskRpcRequest`] against the underlying [`RuntimeManager`].
@@ -633,6 +802,61 @@ impl TaskService {
                 Ok(TaskRpcResult::Empty)
             }
             TaskRpcRequest::Capabilities => Ok(TaskRpcResult::Capabilities(current_capabilities())),
+            TaskRpcRequest::CriVersion { version } => self.cri.version(&version),
+            TaskRpcRequest::CriStatus { verbose } => self.cri.status(verbose),
+            TaskRpcRequest::CriRunPodSandbox {
+                config,
+                runtime_handler,
+            } => self.cri.run_pod_sandbox(config, runtime_handler),
+            TaskRpcRequest::CriStopPodSandbox { pod_sandbox_id } => {
+                self.cri.stop_pod_sandbox(&pod_sandbox_id)
+            }
+            TaskRpcRequest::CriRemovePodSandbox { pod_sandbox_id } => {
+                self.cri.remove_pod_sandbox(&pod_sandbox_id)
+            }
+            TaskRpcRequest::CriPodSandboxStatus {
+                pod_sandbox_id,
+                verbose,
+            } => self.cri.pod_sandbox_status(&pod_sandbox_id, verbose),
+            TaskRpcRequest::CriListPodSandbox { filter } => self.cri.list_pod_sandbox(filter),
+            TaskRpcRequest::CriCreateContainer {
+                pod_sandbox_id,
+                config,
+                sandbox_config,
+            } => self
+                .cri
+                .create_container(pod_sandbox_id, config, sandbox_config),
+            TaskRpcRequest::CriStartContainer { container_id } => {
+                self.cri.start_container(&container_id)
+            }
+            TaskRpcRequest::CriStopContainer {
+                container_id,
+                timeout,
+            } => self.cri.stop_container(&container_id, timeout),
+            TaskRpcRequest::CriRemoveContainer { container_id } => {
+                self.cri.remove_container(&container_id)
+            }
+            TaskRpcRequest::CriListContainers { filter } => self.cri.list_containers(filter),
+            TaskRpcRequest::CriContainerStatus {
+                container_id,
+                verbose,
+            } => self.cri.container_status(&container_id, verbose),
+            TaskRpcRequest::CriExecSync {
+                container_id,
+                cmd,
+                timeout,
+            } => self.cri.exec_sync(&container_id, cmd, timeout),
+            TaskRpcRequest::CriListImages { filter } => self.cri.list_images(filter),
+            TaskRpcRequest::CriImageStatus { image, verbose } => {
+                self.cri.image_status(image, verbose)
+            }
+            TaskRpcRequest::CriPullImage {
+                image,
+                auth,
+                sandbox_config,
+            } => self.cri.pull_image(image, auth, sandbox_config),
+            TaskRpcRequest::CriRemoveImage { image } => self.cri.remove_image(image),
+            TaskRpcRequest::CriImageFsInfo => self.cri.image_fs_info(),
         }
     }
 }
@@ -1192,6 +1416,82 @@ impl BinCodec for TaskRpcRequest {
                 w.bool(*now);
             }
             Self::Capabilities => {}
+            Self::CriVersion { version } => w.str(version),
+            Self::CriStatus { verbose } => w.bool(*verbose),
+            Self::CriRunPodSandbox {
+                config,
+                runtime_handler,
+            } => {
+                encode_cri_pod_sandbox_config(config, w);
+                w.str(runtime_handler);
+            }
+            Self::CriStopPodSandbox { pod_sandbox_id } => w.str(pod_sandbox_id),
+            Self::CriRemovePodSandbox { pod_sandbox_id } => w.str(pod_sandbox_id),
+            Self::CriPodSandboxStatus {
+                pod_sandbox_id,
+                verbose,
+            } => {
+                w.str(pod_sandbox_id);
+                w.bool(*verbose);
+            }
+            Self::CriListPodSandbox { filter } => {
+                write_opt(w, filter, encode_cri_pod_sandbox_filter);
+            }
+            Self::CriCreateContainer {
+                pod_sandbox_id,
+                config,
+                sandbox_config,
+            } => {
+                w.str(pod_sandbox_id);
+                encode_cri_container_config(config, w);
+                write_opt(w, sandbox_config, encode_cri_pod_sandbox_config);
+            }
+            Self::CriStartContainer { container_id } => w.str(container_id),
+            Self::CriStopContainer {
+                container_id,
+                timeout,
+            } => {
+                w.str(container_id);
+                w.i64(*timeout);
+            }
+            Self::CriRemoveContainer { container_id } => w.str(container_id),
+            Self::CriListContainers { filter } => {
+                write_opt(w, filter, encode_cri_container_filter);
+            }
+            Self::CriContainerStatus {
+                container_id,
+                verbose,
+            } => {
+                w.str(container_id);
+                w.bool(*verbose);
+            }
+            Self::CriExecSync {
+                container_id,
+                cmd,
+                timeout,
+            } => {
+                w.str(container_id);
+                w.vec_str(cmd);
+                w.i64(*timeout);
+            }
+            Self::CriListImages { filter } => {
+                write_opt(w, filter, encode_cri_image_filter);
+            }
+            Self::CriImageStatus { image, verbose } => {
+                encode_cri_image_spec(image, w);
+                w.bool(*verbose);
+            }
+            Self::CriPullImage {
+                image,
+                auth,
+                sandbox_config,
+            } => {
+                encode_cri_image_spec(image, w);
+                write_opt(w, auth, encode_cri_auth_config);
+                write_opt(w, sandbox_config, encode_cri_pod_sandbox_config);
+            }
+            Self::CriRemoveImage { image } => encode_cri_image_spec(image, w),
+            Self::CriImageFsInfo => {}
         }
     }
 
@@ -1247,6 +1547,68 @@ impl BinCodec for TaskRpcRequest {
                 now: r.bool()?,
             },
             ZapOpcode::Capabilities => Self::Capabilities,
+            ZapOpcode::CriVersion => Self::CriVersion { version: r.str()? },
+            ZapOpcode::CriStatus => Self::CriStatus { verbose: r.bool()? },
+            ZapOpcode::CriRunPodSandbox => Self::CriRunPodSandbox {
+                config: decode_cri_pod_sandbox_config(r)?,
+                runtime_handler: r.str()?,
+            },
+            ZapOpcode::CriStopPodSandbox => Self::CriStopPodSandbox {
+                pod_sandbox_id: r.str()?,
+            },
+            ZapOpcode::CriRemovePodSandbox => Self::CriRemovePodSandbox {
+                pod_sandbox_id: r.str()?,
+            },
+            ZapOpcode::CriPodSandboxStatus => Self::CriPodSandboxStatus {
+                pod_sandbox_id: r.str()?,
+                verbose: r.bool()?,
+            },
+            ZapOpcode::CriListPodSandbox => Self::CriListPodSandbox {
+                filter: read_opt(r, decode_cri_pod_sandbox_filter)?,
+            },
+            ZapOpcode::CriCreateContainer => Self::CriCreateContainer {
+                pod_sandbox_id: r.str()?,
+                config: decode_cri_container_config(r)?,
+                sandbox_config: read_opt(r, decode_cri_pod_sandbox_config)?,
+            },
+            ZapOpcode::CriStartContainer => Self::CriStartContainer {
+                container_id: r.str()?,
+            },
+            ZapOpcode::CriStopContainer => Self::CriStopContainer {
+                container_id: r.str()?,
+                timeout: r.i64()?,
+            },
+            ZapOpcode::CriRemoveContainer => Self::CriRemoveContainer {
+                container_id: r.str()?,
+            },
+            ZapOpcode::CriListContainers => Self::CriListContainers {
+                filter: read_opt(r, decode_cri_container_filter)?,
+            },
+            ZapOpcode::CriContainerStatus => Self::CriContainerStatus {
+                container_id: r.str()?,
+                verbose: r.bool()?,
+            },
+            ZapOpcode::CriExecSync => Self::CriExecSync {
+                container_id: r.str()?,
+                cmd: r.vec_str()?,
+                timeout: r.i64()?,
+            },
+            ZapOpcode::CriListImages => Self::CriListImages {
+                filter: read_opt(r, decode_cri_image_filter)?,
+            },
+            ZapOpcode::CriImageStatus => Self::CriImageStatus {
+                image: decode_cri_image_spec(r)?,
+                verbose: r.bool()?,
+            },
+            ZapOpcode::CriPullImage => Self::CriPullImage {
+                image: decode_cri_image_spec(r)?,
+                auth: read_opt(r, decode_cri_auth_config)?,
+                sandbox_config: read_opt(r, decode_cri_pod_sandbox_config)?,
+            },
+            ZapOpcode::CriRemoveImage => Self::CriRemoveImage {
+                image: decode_cri_image_spec(r)?,
+            },
+            ZapOpcode::CriImageFsInfo => Self::CriImageFsInfo,
         })
     }
 }
@@ -1306,6 +1668,68 @@ impl BinCodec for TaskRpcResult {
                 w.u8(9);
                 encode_capabilities(caps, w);
             }
+            Self::CriVersion(v) => {
+                w.u8(10);
+                w.str(&v.version);
+                w.str(&v.runtime_name);
+                w.str(&v.runtime_version);
+                w.str(&v.runtime_api_version);
+            }
+            Self::CriStatus(s) => {
+                w.u8(11);
+                write_vec(w, &s.conditions, encode_cri_runtime_condition);
+                write_btree_str(w, &s.info);
+            }
+            Self::CriRunPodSandbox(r) => {
+                w.u8(12);
+                w.str(&r.pod_sandbox_id);
+            }
+            Self::CriPodSandboxStatus(s) => {
+                w.u8(13);
+                encode_cri_pod_sandbox_status(&s.status, w);
+                write_btree_str(w, &s.info);
+            }
+            Self::CriListPodSandbox(l) => {
+                w.u8(14);
+                write_vec(w, &l.items, encode_cri_pod_sandbox);
+            }
+            Self::CriCreateContainer(c) => {
+                w.u8(15);
+                w.str(&c.container_id);
+            }
+            Self::CriListContainers(l) => {
+                w.u8(16);
+                write_vec(w, &l.containers, encode_cri_container);
+            }
+            Self::CriContainerStatus(s) => {
+                w.u8(17);
+                encode_cri_container_status(&s.status, w);
+                write_btree_str(w, &s.info);
+            }
+            Self::CriExecSync(r) => {
+                w.u8(18);
+                write_bytes(w, &r.stdout);
+                write_bytes(w, &r.stderr);
+                write_i32(w, r.exit_code);
+            }
+            Self::CriListImages(l) => {
+                w.u8(19);
+                write_vec(w, &l.images, encode_cri_image);
+            }
+            Self::CriImageStatus(s) => {
+                w.u8(20);
+                write_opt(w, &s.image, encode_cri_image);
+                write_btree_str(w, &s.info);
+            }
+            Self::CriPullImage(p) => {
+                w.u8(21);
+                w.str(&p.image_ref);
+            }
+            Self::CriImageFsInfo(fs) => {
+                w.u8(22);
+                write_vec(w, &fs.image_filesystems, encode_cri_fs_usage);
+                write_vec(w, &fs.container_filesystems, encode_cri_fs_usage);
+            }
         }
     }
 
@@ -1339,9 +1763,586 @@ impl BinCodec for TaskRpcResult {
                 version: r.u32()?,
             }),
             9 => Ok(Self::Capabilities(decode_capabilities(r)?)),
+            10 => Ok(Self::CriVersion(CriVersionResult {
+                version: r.str()?,
+                runtime_name: r.str()?,
+                runtime_version: r.str()?,
+                runtime_api_version: r.str()?,
+            })),
+            11 => Ok(Self::CriStatus(CriStatusResult {
+                conditions: read_vec(r, 13, decode_cri_runtime_condition)?,
+                info: read_btree_str(r)?,
+            })),
+            12 => Ok(Self::CriRunPodSandbox(CriRunPodSandboxResult {
+                pod_sandbox_id: r.str()?,
+            })),
+            13 => Ok(Self::CriPodSandboxStatus(CriPodSandboxStatusResult {
+                status: decode_cri_pod_sandbox_status(r)?,
+                info: read_btree_str(r)?,
+            })),
+            14 => Ok(Self::CriListPodSandbox(CriListPodSandboxResult {
+                items: read_vec(r, 33, decode_cri_pod_sandbox)?,
+            })),
+            15 => Ok(Self::CriCreateContainer(CriCreateContainerResult {
+                container_id: r.str()?,
+            })),
+            16 => Ok(Self::CriListContainers(CriListContainersResult {
+                containers: read_vec(r, 41, decode_cri_container)?,
+            })),
+            17 => Ok(Self::CriContainerStatus(CriContainerStatusResult {
+                status: decode_cri_container_status(r)?,
+                info: read_btree_str(r)?,
+            })),
+            18 => Ok(Self::CriExecSync(CriExecSyncResult {
+                stdout: read_bytes(r)?,
+                stderr: read_bytes(r)?,
+                exit_code: read_i32(r)?,
+            })),
+            19 => Ok(Self::CriListImages(CriListImagesResult {
+                images: read_vec(r, 27, decode_cri_image)?,
+            })),
+            20 => Ok(Self::CriImageStatus(CriImageStatusResult {
+                image: read_opt(r, decode_cri_image)?,
+                info: read_btree_str(r)?,
+            })),
+            21 => Ok(Self::CriPullImage(CriPullImageResult {
+                image_ref: r.str()?,
+            })),
+            22 => Ok(Self::CriImageFsInfo(CriImageFsInfoResult {
+                image_filesystems: read_vec(r, 28, decode_cri_fs_usage)?,
+                container_filesystems: read_vec(r, 28, decode_cri_fs_usage)?,
+            })),
             _ => Err(invalid_tag("zap: invalid TaskRpcResult tag")),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic binary codecs for `crate::cri::*` DTOs
+// ---------------------------------------------------------------------------
+
+fn write_opt<T>(w: &mut BinWriter, opt: &Option<T>, f: impl FnOnce(&T, &mut BinWriter)) {
+    match opt {
+        None => w.u8(0),
+        Some(v) => {
+            w.u8(1);
+            f(v, w);
+        }
+    }
+}
+
+fn read_opt<T>(
+    r: &mut BinReader<'_>,
+    f: impl FnOnce(&mut BinReader<'_>) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(f(r)?)),
+        _ => Err(invalid_tag("zap: invalid option tag")),
+    }
+}
+
+fn write_vec<T>(w: &mut BinWriter, items: &[T], f: impl Fn(&T, &mut BinWriter)) {
+    w.u32(items.len() as u32);
+    for item in items {
+        f(item, w);
+    }
+}
+
+fn read_vec<T>(
+    r: &mut BinReader<'_>,
+    min_item_bytes: usize,
+    f: impl Fn(&mut BinReader<'_>) -> io::Result<T>,
+) -> io::Result<Vec<T>> {
+    let count = r.u32()? as usize;
+    if min_item_bytes > 0 && count > r.remaining() / min_item_bytes {
+        return Err(invalid_tag("zap: truncated vector"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(f(r)?);
+    }
+    Ok(out)
+}
+
+fn write_btree_str(w: &mut BinWriter, map: &BTreeMap<String, String>) {
+    w.u32(map.len() as u32);
+    for (k, v) in map {
+        w.str(k);
+        w.str(v);
+    }
+}
+
+fn read_btree_str(r: &mut BinReader<'_>) -> io::Result<BTreeMap<String, String>> {
+    let count = r.u32()? as usize;
+    if count > r.remaining() / 8 {
+        return Err(invalid_tag("zap: truncated string map"));
+    }
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let k = r.str()?;
+        let v = r.str()?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+fn write_bytes(w: &mut BinWriter, b: &[u8]) {
+    w.u32(b.len() as u32);
+    w.buf.extend_from_slice(b);
+}
+
+fn read_bytes(r: &mut BinReader<'_>) -> io::Result<Vec<u8>> {
+    r.opt_bytes()?
+        .ok_or_else(|| invalid_tag("zap: invalid raw bytes length"))
+}
+
+fn write_i32(w: &mut BinWriter, v: i32) {
+    w.u32(v as u32);
+}
+
+fn read_i32(r: &mut BinReader<'_>) -> io::Result<i32> {
+    Ok(r.u32()? as i32)
+}
+
+fn encode_cri_pod_sandbox_metadata(v: &CriPodSandboxMetadata, w: &mut BinWriter) {
+    w.str(&v.name);
+    w.str(&v.uid);
+    w.str(&v.namespace);
+    w.u32(v.attempt);
+}
+
+fn decode_cri_pod_sandbox_metadata(r: &mut BinReader<'_>) -> io::Result<CriPodSandboxMetadata> {
+    Ok(CriPodSandboxMetadata {
+        name: r.str()?,
+        uid: r.str()?,
+        namespace: r.str()?,
+        attempt: r.u32()?,
+    })
+}
+
+fn encode_cri_linux_resources(v: &CriLinuxResources, w: &mut BinWriter) {
+    w.i64(v.cpu_period);
+    w.i64(v.cpu_quota);
+    w.i64(v.cpu_shares);
+    w.i64(v.memory_limit_in_bytes);
+}
+
+fn decode_cri_linux_resources(r: &mut BinReader<'_>) -> io::Result<CriLinuxResources> {
+    Ok(CriLinuxResources {
+        cpu_period: r.i64()?,
+        cpu_quota: r.i64()?,
+        cpu_shares: r.i64()?,
+        memory_limit_in_bytes: r.i64()?,
+    })
+}
+
+fn encode_cri_linux_pod_sandbox_config(v: &CriLinuxPodSandboxConfig, w: &mut BinWriter) {
+    w.str(&v.cgroup_parent);
+    w.str(&v.net_namespace);
+    write_opt(w, &v.resources, encode_cri_linux_resources);
+}
+
+fn decode_cri_linux_pod_sandbox_config(
+    r: &mut BinReader<'_>,
+) -> io::Result<CriLinuxPodSandboxConfig> {
+    Ok(CriLinuxPodSandboxConfig {
+        cgroup_parent: r.str()?,
+        net_namespace: r.str()?,
+        resources: read_opt(r, decode_cri_linux_resources)?,
+    })
+}
+
+fn encode_cri_pod_sandbox_config(v: &CriPodSandboxConfig, w: &mut BinWriter) {
+    encode_cri_pod_sandbox_metadata(&v.metadata, w);
+    w.str(&v.hostname);
+    w.str(&v.log_directory);
+    write_btree_str(w, &v.labels);
+    write_btree_str(w, &v.annotations);
+    write_opt(w, &v.linux, encode_cri_linux_pod_sandbox_config);
+}
+
+fn decode_cri_pod_sandbox_config(r: &mut BinReader<'_>) -> io::Result<CriPodSandboxConfig> {
+    Ok(CriPodSandboxConfig {
+        metadata: decode_cri_pod_sandbox_metadata(r)?,
+        hostname: r.str()?,
+        log_directory: r.str()?,
+        labels: read_btree_str(r)?,
+        annotations: read_btree_str(r)?,
+        linux: read_opt(r, decode_cri_linux_pod_sandbox_config)?,
+    })
+}
+
+fn encode_cri_pod_sandbox_state(v: CriPodSandboxState, w: &mut BinWriter) {
+    w.u8(match v {
+        CriPodSandboxState::SandboxReady => 0,
+        CriPodSandboxState::SandboxNotready => 1,
+    });
+}
+
+fn decode_cri_pod_sandbox_state(r: &mut BinReader<'_>) -> io::Result<CriPodSandboxState> {
+    match r.u8()? {
+        0 => Ok(CriPodSandboxState::SandboxReady),
+        1 => Ok(CriPodSandboxState::SandboxNotready),
+        _ => Err(invalid_tag("zap: invalid CriPodSandboxState tag")),
+    }
+}
+
+fn encode_cri_pod_sandbox_network_status(v: &CriPodSandboxNetworkStatus, w: &mut BinWriter) {
+    w.str(&v.ip);
+    w.vec_str(&v.additional_ips);
+}
+
+fn decode_cri_pod_sandbox_network_status(
+    r: &mut BinReader<'_>,
+) -> io::Result<CriPodSandboxNetworkStatus> {
+    Ok(CriPodSandboxNetworkStatus {
+        ip: r.str()?,
+        additional_ips: r.vec_str()?,
+    })
+}
+
+fn encode_cri_pod_sandbox(v: &CriPodSandbox, w: &mut BinWriter) {
+    w.str(&v.id);
+    encode_cri_pod_sandbox_metadata(&v.metadata, w);
+    encode_cri_pod_sandbox_state(v.state, w);
+    w.i64(v.created_at);
+    write_btree_str(w, &v.labels);
+    write_btree_str(w, &v.annotations);
+    w.str(&v.runtime_handler);
+}
+
+fn decode_cri_pod_sandbox(r: &mut BinReader<'_>) -> io::Result<CriPodSandbox> {
+    Ok(CriPodSandbox {
+        id: r.str()?,
+        metadata: decode_cri_pod_sandbox_metadata(r)?,
+        state: decode_cri_pod_sandbox_state(r)?,
+        created_at: r.i64()?,
+        labels: read_btree_str(r)?,
+        annotations: read_btree_str(r)?,
+        runtime_handler: r.str()?,
+    })
+}
+
+fn encode_cri_pod_sandbox_status(v: &CriPodSandboxStatus, w: &mut BinWriter) {
+    w.str(&v.id);
+    encode_cri_pod_sandbox_metadata(&v.metadata, w);
+    encode_cri_pod_sandbox_state(v.state, w);
+    w.i64(v.created_at);
+    encode_cri_pod_sandbox_network_status(&v.network, w);
+    write_btree_str(w, &v.labels);
+    write_btree_str(w, &v.annotations);
+    w.str(&v.runtime_handler);
+}
+
+fn decode_cri_pod_sandbox_status(r: &mut BinReader<'_>) -> io::Result<CriPodSandboxStatus> {
+    Ok(CriPodSandboxStatus {
+        id: r.str()?,
+        metadata: decode_cri_pod_sandbox_metadata(r)?,
+        state: decode_cri_pod_sandbox_state(r)?,
+        created_at: r.i64()?,
+        network: decode_cri_pod_sandbox_network_status(r)?,
+        labels: read_btree_str(r)?,
+        annotations: read_btree_str(r)?,
+        runtime_handler: r.str()?,
+    })
+}
+
+fn encode_cri_pod_sandbox_filter(v: &CriPodSandboxFilter, w: &mut BinWriter) {
+    w.str(&v.id);
+    write_opt(w, &v.state, |s, w| encode_cri_pod_sandbox_state(*s, w));
+    write_btree_str(w, &v.label_selector);
+}
+
+fn decode_cri_pod_sandbox_filter(r: &mut BinReader<'_>) -> io::Result<CriPodSandboxFilter> {
+    Ok(CriPodSandboxFilter {
+        id: r.str()?,
+        state: read_opt(r, decode_cri_pod_sandbox_state)?,
+        label_selector: read_btree_str(r)?,
+    })
+}
+
+fn encode_cri_container_metadata(v: &CriContainerMetadata, w: &mut BinWriter) {
+    w.str(&v.name);
+    w.u32(v.attempt);
+}
+
+fn decode_cri_container_metadata(r: &mut BinReader<'_>) -> io::Result<CriContainerMetadata> {
+    Ok(CriContainerMetadata {
+        name: r.str()?,
+        attempt: r.u32()?,
+    })
+}
+
+fn encode_cri_image_spec(v: &CriImageSpec, w: &mut BinWriter) {
+    w.str(&v.image);
+    write_btree_str(w, &v.annotations);
+}
+
+fn decode_cri_image_spec(r: &mut BinReader<'_>) -> io::Result<CriImageSpec> {
+    Ok(CriImageSpec {
+        image: r.str()?,
+        annotations: read_btree_str(r)?,
+    })
+}
+
+fn encode_cri_kv(v: &CriKeyValue, w: &mut BinWriter) {
+    w.str(&v.key);
+    w.str(&v.value);
+}
+
+fn decode_cri_kv(r: &mut BinReader<'_>) -> io::Result<CriKeyValue> {
+    Ok(CriKeyValue {
+        key: r.str()?,
+        value: r.str()?,
+    })
+}
+
+fn encode_cri_mount(v: &CriMount, w: &mut BinWriter) {
+    w.str(&v.container_path);
+    w.str(&v.host_path);
+    w.bool(v.readonly);
+}
+
+fn decode_cri_mount(r: &mut BinReader<'_>) -> io::Result<CriMount> {
+    Ok(CriMount {
+        container_path: r.str()?,
+        host_path: r.str()?,
+        readonly: r.bool()?,
+    })
+}
+
+fn encode_cri_linux_container_config(v: &CriLinuxContainerConfig, w: &mut BinWriter) {
+    write_opt(w, &v.resources, encode_cri_linux_resources);
+}
+
+fn decode_cri_linux_container_config(r: &mut BinReader<'_>) -> io::Result<CriLinuxContainerConfig> {
+    Ok(CriLinuxContainerConfig {
+        resources: read_opt(r, decode_cri_linux_resources)?,
+    })
+}
+
+fn encode_cri_container_config(v: &CriContainerConfig, w: &mut BinWriter) {
+    encode_cri_container_metadata(&v.metadata, w);
+    encode_cri_image_spec(&v.image, w);
+    w.vec_str(&v.command);
+    w.vec_str(&v.args);
+    w.str(&v.working_dir);
+    write_vec(w, &v.envs, encode_cri_kv);
+    write_vec(w, &v.mounts, encode_cri_mount);
+    write_btree_str(w, &v.labels);
+    write_btree_str(w, &v.annotations);
+    w.str(&v.log_path);
+    w.bool(v.stdin);
+    w.bool(v.stdin_once);
+    w.bool(v.tty);
+    write_opt(w, &v.linux, encode_cri_linux_container_config);
+}
+
+fn decode_cri_container_config(r: &mut BinReader<'_>) -> io::Result<CriContainerConfig> {
+    Ok(CriContainerConfig {
+        metadata: decode_cri_container_metadata(r)?,
+        image: decode_cri_image_spec(r)?,
+        command: r.vec_str()?,
+        args: r.vec_str()?,
+        working_dir: r.str()?,
+        envs: read_vec(r, 8, decode_cri_kv)?,
+        mounts: read_vec(r, 9, decode_cri_mount)?,
+        labels: read_btree_str(r)?,
+        annotations: read_btree_str(r)?,
+        log_path: r.str()?,
+        stdin: r.bool()?,
+        stdin_once: r.bool()?,
+        tty: r.bool()?,
+        linux: read_opt(r, decode_cri_linux_container_config)?,
+    })
+}
+
+fn encode_cri_container_state(v: CriContainerState, w: &mut BinWriter) {
+    w.u8(match v {
+        CriContainerState::ContainerCreated => 0,
+        CriContainerState::ContainerRunning => 1,
+        CriContainerState::ContainerExited => 2,
+        CriContainerState::ContainerUnknown => 3,
+    });
+}
+
+fn decode_cri_container_state(r: &mut BinReader<'_>) -> io::Result<CriContainerState> {
+    match r.u8()? {
+        0 => Ok(CriContainerState::ContainerCreated),
+        1 => Ok(CriContainerState::ContainerRunning),
+        2 => Ok(CriContainerState::ContainerExited),
+        3 => Ok(CriContainerState::ContainerUnknown),
+        _ => Err(invalid_tag("zap: invalid CriContainerState tag")),
+    }
+}
+
+fn encode_cri_container(v: &CriContainer, w: &mut BinWriter) {
+    w.str(&v.id);
+    w.str(&v.pod_sandbox_id);
+    encode_cri_container_metadata(&v.metadata, w);
+    encode_cri_image_spec(&v.image, w);
+    w.str(&v.image_ref);
+    encode_cri_container_state(v.state, w);
+    w.i64(v.created_at);
+    write_btree_str(w, &v.labels);
+    write_btree_str(w, &v.annotations);
+}
+
+fn decode_cri_container(r: &mut BinReader<'_>) -> io::Result<CriContainer> {
+    Ok(CriContainer {
+        id: r.str()?,
+        pod_sandbox_id: r.str()?,
+        metadata: decode_cri_container_metadata(r)?,
+        image: decode_cri_image_spec(r)?,
+        image_ref: r.str()?,
+        state: decode_cri_container_state(r)?,
+        created_at: r.i64()?,
+        labels: read_btree_str(r)?,
+        annotations: read_btree_str(r)?,
+    })
+}
+
+fn encode_cri_container_status(v: &CriContainerStatus, w: &mut BinWriter) {
+    w.str(&v.id);
+    encode_cri_container_metadata(&v.metadata, w);
+    encode_cri_container_state(v.state, w);
+    w.i64(v.created_at);
+    w.i64(v.started_at);
+    w.i64(v.finished_at);
+    write_i32(w, v.exit_code);
+    encode_cri_image_spec(&v.image, w);
+    w.str(&v.image_ref);
+    w.str(&v.reason);
+    w.str(&v.message);
+    write_btree_str(w, &v.labels);
+    write_btree_str(w, &v.annotations);
+    write_vec(w, &v.mounts, encode_cri_mount);
+    w.str(&v.log_path);
+}
+
+fn decode_cri_container_status(r: &mut BinReader<'_>) -> io::Result<CriContainerStatus> {
+    Ok(CriContainerStatus {
+        id: r.str()?,
+        metadata: decode_cri_container_metadata(r)?,
+        state: decode_cri_container_state(r)?,
+        created_at: r.i64()?,
+        started_at: r.i64()?,
+        finished_at: r.i64()?,
+        exit_code: read_i32(r)?,
+        image: decode_cri_image_spec(r)?,
+        image_ref: r.str()?,
+        reason: r.str()?,
+        message: r.str()?,
+        labels: read_btree_str(r)?,
+        annotations: read_btree_str(r)?,
+        mounts: read_vec(r, 9, decode_cri_mount)?,
+        log_path: r.str()?,
+    })
+}
+
+fn encode_cri_container_filter(v: &CriContainerFilter, w: &mut BinWriter) {
+    w.str(&v.id);
+    write_opt(w, &v.state, |s, w| encode_cri_container_state(*s, w));
+    w.str(&v.pod_sandbox_id);
+    write_btree_str(w, &v.label_selector);
+}
+
+fn decode_cri_container_filter(r: &mut BinReader<'_>) -> io::Result<CriContainerFilter> {
+    Ok(CriContainerFilter {
+        id: r.str()?,
+        state: read_opt(r, decode_cri_container_state)?,
+        pod_sandbox_id: r.str()?,
+        label_selector: read_btree_str(r)?,
+    })
+}
+
+fn encode_cri_auth_config(v: &CriAuthConfig, w: &mut BinWriter) {
+    w.str(&v.username);
+    w.str(&v.password);
+    w.str(&v.auth);
+    w.str(&v.server_address);
+    w.str(&v.identity_token);
+    w.str(&v.registry_token);
+}
+
+fn decode_cri_auth_config(r: &mut BinReader<'_>) -> io::Result<CriAuthConfig> {
+    Ok(CriAuthConfig {
+        username: r.str()?,
+        password: r.str()?,
+        auth: r.str()?,
+        server_address: r.str()?,
+        identity_token: r.str()?,
+        registry_token: r.str()?,
+    })
+}
+
+fn encode_cri_image_filter(v: &CriImageFilter, w: &mut BinWriter) {
+    write_opt(w, &v.image, encode_cri_image_spec);
+}
+
+fn decode_cri_image_filter(r: &mut BinReader<'_>) -> io::Result<CriImageFilter> {
+    Ok(CriImageFilter {
+        image: read_opt(r, decode_cri_image_spec)?,
+    })
+}
+
+fn encode_cri_image(v: &CriImage, w: &mut BinWriter) {
+    w.str(&v.id);
+    w.vec_str(&v.repo_tags);
+    w.vec_str(&v.repo_digests);
+    w.u64(v.size);
+    write_opt(w, &v.uid, |u, w| w.i64(*u));
+    w.str(&v.username);
+    write_opt(w, &v.spec, encode_cri_image_spec);
+    w.bool(v.pinned);
+}
+
+fn decode_cri_image(r: &mut BinReader<'_>) -> io::Result<CriImage> {
+    Ok(CriImage {
+        id: r.str()?,
+        repo_tags: r.vec_str()?,
+        repo_digests: r.vec_str()?,
+        size: r.u64()?,
+        uid: read_opt(r, |r| r.i64())?,
+        username: r.str()?,
+        spec: read_opt(r, decode_cri_image_spec)?,
+        pinned: r.bool()?,
+    })
+}
+
+fn encode_cri_runtime_condition(v: &CriRuntimeCondition, w: &mut BinWriter) {
+    w.str(&v.condition_type);
+    w.bool(v.status);
+    w.str(&v.reason);
+    w.str(&v.message);
+}
+
+fn decode_cri_runtime_condition(r: &mut BinReader<'_>) -> io::Result<CriRuntimeCondition> {
+    Ok(CriRuntimeCondition {
+        condition_type: r.str()?,
+        status: r.bool()?,
+        reason: r.str()?,
+        message: r.str()?,
+    })
+}
+
+fn encode_cri_fs_usage(v: &CriFilesystemUsage, w: &mut BinWriter) {
+    w.i64(v.timestamp);
+    w.str(&v.fs_id.mountpoint);
+    w.u64(v.used_bytes);
+    w.u64(v.inodes_used);
+}
+
+fn decode_cri_fs_usage(r: &mut BinReader<'_>) -> io::Result<CriFilesystemUsage> {
+    Ok(CriFilesystemUsage {
+        timestamp: r.i64()?,
+        fs_id: CriFilesystemIdentifier {
+            mountpoint: r.str()?,
+        },
+        used_bytes: r.u64()?,
+        inodes_used: r.u64()?,
+    })
 }
 
 impl BinCodec for TaskRpcResponse {
@@ -1738,17 +2739,28 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve native ZAP1 (`zap-v1`) Task RPC requests on a single bidirectional stream.
+/// Serve native ZAP1 (`zap-v1`) Task & CRI RPC requests on a single bidirectional stream.
 fn serve_zap_stream<S: Read + Write>(
     stream: &mut S,
     transport: &str,
     service: &TaskService,
 ) -> bool {
     loop {
+        if service.runtime().is_shutdown() {
+            return true;
+        }
         let (header, req) = match read_zap_request_frame(stream, transport) {
             Ok(Some(frame)) => frame,
             Ok(None) => return false,
             Err(e) => {
+                if let Some(io_err) = e.downcast_ref::<io::Error>() {
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
+                        continue;
+                    }
+                }
                 tracing::warn!("rejected invalid/non-ZAP frame on {transport} stream: {e:#}");
                 return false;
             }
@@ -1766,34 +2778,44 @@ fn serve_zap_stream<S: Read + Write>(
     }
 }
 
-/// Serve native ZAP1 (`zap-v1` / `zap+unix://`) Task RPC requests on `listener` until `Shutdown` succeeds.
+/// Serve native ZAP1 (`zap-v1` / `zap+unix://`) Task & CRI RPC requests concurrently until `Shutdown`.
 ///
 /// Connections sending non-ZAP1 frames are cleanly rejected and closed without crashing the server.
 pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
+    let _ = listener.set_nonblocking(true);
+    let mut workers = Vec::new();
+    while !service.runtime().is_shutdown() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let svc = Arc::clone(&service);
+                workers.push(std::thread::spawn(move || {
+                    serve_zap_stream(&mut stream, ZAP_UNIX_TRANSPORT, &svc);
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => {
                 tracing::warn!("ZAP accept error: {e}");
-                continue;
+                std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        if serve_zap_stream(&mut stream, ZAP_UNIX_TRANSPORT, &service)
-            || service.runtime().is_shutdown()
-        {
-            return Ok(());
         }
+    }
+    for w in workers {
+        let _ = w.join();
     }
     Ok(())
 }
 
-/// Bind a TCP socket listener for TLS 1.3 ML-KEM-1024 ZAP1 (`zap+tcp://`) Task RPC requests.
+/// Bind a TCP socket listener for TLS 1.3 ML-KEM-1024 ZAP1 (`zap+tcp://`) Task & CRI RPC requests.
 pub fn bind_tcp_socket(addr: &str) -> Result<TcpListener> {
     TcpListener::bind(addr).with_context(|| format!("binding ZAP TCP socket {addr}"))
 }
 
-/// Serve native ZAP1 (`zap-v1` / `zap+tcp://`) Task RPC requests over mandatory
-/// TLS 1.3 + pure-PQ `MLKEM1024` until `Shutdown` succeeds.
+/// Serve native ZAP1 (`zap-v1` / `zap+tcp://`) Task & CRI RPC requests concurrently over
+/// mandatory TLS 1.3 + pure-PQ `MLKEM1024` until `Shutdown`.
 ///
 /// Plaintext TCP, TLS 1.2, hybrid, and classical key exchanges are rejected fail-closed.
 pub fn serve_zap_tcp_listener(
@@ -1801,44 +2823,59 @@ pub fn serve_zap_tcp_listener(
     tls_config: Arc<ServerConfig>,
     service: Arc<TaskService>,
 ) -> Result<()> {
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
+    let _ = listener.set_nonblocking(true);
+    let mut workers = Vec::new();
+    while !service.runtime().is_shutdown() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let svc = Arc::clone(&service);
+                let tls_cfg = Arc::clone(&tls_config);
+                workers.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
+
+                    let mut conn = match ServerConnection::new(tls_cfg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("ZAP TCP TLS init error: {e}");
+                            return;
+                        }
+                    };
+                    let handshake = (|| -> Result<()> {
+                        while conn.is_handshaking() {
+                            conn.complete_io(&mut stream)?;
+                        }
+                        verify_pq_tls_session(
+                            conn.protocol_version(),
+                            conn.negotiated_key_exchange_group(),
+                        )
+                    })();
+                    if let Err(e) = handshake {
+                        tracing::warn!(
+                            "rejected ZAP TCP connection (PQ TLS 1.3 required): {e:#}"
+                        );
+                        return;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_write_timeout(None);
+
+                    let mut tls_stream = StreamOwned::new(conn, stream);
+                    serve_zap_stream(&mut tls_stream, ZAP_TCP_TRANSPORT, &svc);
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => {
                 tracing::warn!("ZAP TCP accept error: {e}");
-                continue;
+                std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
-
-        let mut conn = match ServerConnection::new(Arc::clone(&tls_config)) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("ZAP TCP TLS init error: {e}");
-                continue;
-            }
-        };
-        let handshake = (|| -> Result<()> {
-            while conn.is_handshaking() {
-                conn.complete_io(&mut stream)?;
-            }
-            verify_pq_tls_session(conn.protocol_version(), conn.negotiated_key_exchange_group())
-        })();
-        if let Err(e) = handshake {
-            tracing::warn!("rejected ZAP TCP connection (PQ TLS 1.3 required): {e:#}");
-            continue;
         }
-        let _ = stream.set_read_timeout(None);
-        let _ = stream.set_write_timeout(None);
-
-        let mut tls_stream = StreamOwned::new(conn, stream);
-        if serve_zap_stream(&mut tls_stream, ZAP_TCP_TRANSPORT, &service)
-            || service.runtime().is_shutdown()
-        {
-            return Ok(());
-        }
+    }
+    for w in workers {
+        let _ = w.join();
     }
     Ok(())
 }

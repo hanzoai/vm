@@ -219,9 +219,7 @@ mod guest {
             libc::MS_NOSUID | libc::MS_NODEV,
             Some("mode=1777"),
         );
-        mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", None);
-        std::fs::create_dir_all("/sys/fs/bpf").ok();
-        mount_fs("bpf", "/sys/fs/bpf", "bpf", None);
+        // Runtime state directory expected by k3s, containerd, and CNI.
         std::fs::create_dir_all("/run").ok();
         mount_fs_with_flags(
             "tmpfs",
@@ -230,6 +228,22 @@ mod guest {
             libc::MS_NOSUID | libc::MS_NODEV,
             Some("mode=0755"),
         );
+        mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", None);
+        // BPF filesystem for container runtimes and CNI plugins; non-fatal if
+        // a minimal guest kernel omits bpffs.
+        if std::path::Path::new("/sys/fs/bpf").is_dir() {
+            if !mount_fs_with_flags(
+                "bpf",
+                "/sys/fs/bpf",
+                "bpf",
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                None,
+            ) {
+                stage("warning: bpffs mount failed; continuing without /sys/fs/bpf");
+            }
+        } else {
+            stage("warning: /sys/fs/bpf absent; continuing without bpffs");
+        }
     }
 
     fn process_mount(req: &MountRequest) -> MountResponse {

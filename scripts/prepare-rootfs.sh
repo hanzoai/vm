@@ -26,7 +26,7 @@ packages=(ca-certificates curl git iproute2 iptables nftables
 case "$PROFILE" in
     base) ;;
     coding) packages+=(python3 python3-pytest python3-numpy tmux) ;;
-    k3s) packages+=(conntrack socat kmod ethtool util-linux) ;;
+    k3s) packages+=(conntrack socat ethtool ipset util-linux mount e2fsprogs fuse-overlayfs) ;;
     *) echo "ERROR: unknown HANZO_VM_PROFILE" >&2; exit 2 ;;
 esac
 if [ "${1:-}" = "--print-packages" ]; then
@@ -47,6 +47,37 @@ if [ -f "${DATA_DIR}/rootfs.ext4" ]; then
         echo "ERROR: cached rootfs profile differs. Use a different HANZO_VM_HOME." >&2
         exit 2
     fi
+fi
+
+# Verify optional caller-supplied static binaries before running debootstrap.
+# Nothing is downloaded at build time; any binary passed in must carry a
+# matching 64-hex SHA-256 digest.
+verify_pinned_bin() {
+    local bin_var="$1" sha_var="$2"
+    local bin="${!bin_var:-}" sha="${!sha_var:-}"
+    if [ -z "$bin" ] && [ -z "$sha" ]; then
+        return 0
+    fi
+    if [ -z "$bin" ] || [ -z "$sha" ]; then
+        echo "ERROR: set both ${bin_var} and ${sha_var}" >&2
+        exit 2
+    fi
+    if ! [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "ERROR: ${sha_var} must be a 64-hex SHA-256 digest" >&2
+        exit 2
+    fi
+    if [ ! -f "$bin" ]; then
+        echo "ERROR: ${bin_var} not found at ${bin}" >&2
+        exit 2
+    fi
+    if ! printf '%s  %s\n' "$sha" "$bin" | sha256sum -c --status -; then
+        echo "ERROR: SHA-256 mismatch for ${bin}" >&2
+        exit 2
+    fi
+}
+if [ "$PROFILE" = k3s ]; then
+    verify_pinned_bin K3S_BIN K3S_SHA256
+    verify_pinned_bin ZT_BIN ZT_SHA256
 fi
 
 # The guest image is built for the host architecture (macOS builds arm64
@@ -164,6 +195,21 @@ DPKG
         $SUDO chroot "$ROOT" /usr/bin/python3 -IB -c 'import numpy, pytest, resource, sys; assert sys.version_info.major == 3'
         $SUDO chroot "$ROOT" /usr/bin/tmux -V
         $SUDO chroot "$ROOT" /usr/bin/timeout 5 /bin/bash -c 'command -v git >/dev/null'
+        $SUDO chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
+            | LC_ALL=C sort > "${DATA_DIR}/rootfs.ext4.packages.tsv"
+    fi
+    if [ "$PROFILE" = k3s ]; then
+        $SUDO chroot "$ROOT" /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            sh -c 'for c in iptables nft conntrack socat ethtool ipset mount e2fsck fuse-overlayfs; do command -v "$c" >/dev/null; done'
+        $SUDO mkdir -p "${ROOT}/etc/rancher/k3s" "${ROOT}/var/lib/rancher/k3s" \
+            "${ROOT}/var/lib/kubelet" "${ROOT}/etc/cni/net.d" "${ROOT}/opt/cni/bin" \
+            "${ROOT}/sys/fs/bpf" "${ROOT}/var/lib/hanzo-zt"
+        if [ -n "${K3S_BIN:-}" ]; then
+            $SUDO install -m 755 "$K3S_BIN" "${ROOT}/usr/local/bin/k3s"
+        fi
+        if [ -n "${ZT_BIN:-}" ]; then
+            $SUDO install -m 755 "$ZT_BIN" "${ROOT}/usr/local/bin/zt"
+        fi
         $SUDO chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
             | LC_ALL=C sort > "${DATA_DIR}/rootfs.ext4.packages.tsv"
     fi

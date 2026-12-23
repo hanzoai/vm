@@ -12,12 +12,25 @@
 #![deny(unsafe_code)]
 
 pub mod capabilities;
+pub mod cri;
 pub mod netns;
 pub mod oci;
 pub mod protocol;
 pub mod runtime;
 
 pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
+pub use cri::{
+    CriAuthConfig, CriContainer, CriContainerConfig, CriContainerFilter, CriContainerMetadata,
+    CriContainerState, CriContainerStatus, CriContainerStatusResult, CriCreateContainerResult,
+    CriExecSyncResult, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
+    CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
+    CriLinuxPodSandboxConfig, CriLinuxResources, CriListContainersResult, CriListImagesResult,
+    CriListPodSandboxResult, CriMount, CriPodSandbox, CriPodSandboxConfig, CriPodSandboxFilter,
+    CriPodSandboxMetadata, CriPodSandboxNetworkStatus, CriPodSandboxState, CriPodSandboxStatus,
+    CriPodSandboxStatusResult, CriPullImageResult, CriRunPodSandboxResult, CriRuntimeCondition,
+    CriService, CriStatusResult, CriVersionResult, ImageStore, CRI_API_VERSION,
+    CRI_RUNTIME_API_VERSION,
+};
 pub use netns::{NetworkAttachmentPlan, NetworkPolicy, NetworkTeardownPlan, TapConfig};
 pub use oci::{
     ContainerRole, OciSpec, ProcessPlan, SeccompMode, SecurityPolicy, SharedMount,
