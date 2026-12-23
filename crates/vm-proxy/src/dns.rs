@@ -77,8 +77,9 @@ async fn resolve_query(
             debug!("DNS AAAA empty (IPv4-only): {domain}");
             return build_empty_response(query_bytes);
         }
-        debug!("DNS host.vm.internal -> 10.0.0.1");
-        return build_a_response(query_bytes, Ipv4Addr::new(10, 0, 0, 1));
+        let gw = config.guest_cidr.gateway_ip();
+        debug!("DNS host.vm.internal -> {gw}");
+        return build_a_response(query_bytes, gw);
     }
 
     // Strict Zero Trust dark-network mode: refuse all other DNS queries
@@ -596,7 +597,7 @@ mod tests {
             simple_dns::RCODE::Refused
         );
 
-        // Explicitly exposed host port -> host.vm.internal resolves to 10.0.0.1
+        // Explicitly exposed host port -> host.vm.internal resolves to gateway IP (default 100.64.250.1)
         config.expose_host.push(crate::config::ExposeHostMapping {
             host_port: 3000,
             guest_port: 8080,
@@ -606,7 +607,19 @@ mod tests {
         assert_eq!(packet.rcode(), simple_dns::RCODE::NoError);
         match &packet.answers[0].rdata {
             simple_dns::rdata::RData::A(a) => {
-                assert_eq!(Ipv4Addr::from(a.address), Ipv4Addr::new(10, 0, 0, 1));
+                assert_eq!(Ipv4Addr::from(a.address), Ipv4Addr::new(100, 64, 250, 1));
+            }
+            other => panic!("expected A record, got {other:?}"),
+        }
+
+        // Custom guest CIDR updates host.vm.internal gateway resolution cleanly
+        config.guest_cidr = "172.28.40.0/24".parse().unwrap();
+        let resp = resolve_query(&query, &config, &allowed).await.unwrap();
+        let packet = Packet::parse(&resp).unwrap();
+        assert_eq!(packet.rcode(), simple_dns::RCODE::NoError);
+        match &packet.answers[0].rdata {
+            simple_dns::rdata::RData::A(a) => {
+                assert_eq!(Ipv4Addr::from(a.address), Ipv4Addr::new(172, 28, 40, 1));
             }
             other => panic!("expected A record, got {other:?}"),
         }

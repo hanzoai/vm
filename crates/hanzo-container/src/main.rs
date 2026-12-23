@@ -1,4 +1,4 @@
-//! `hanzo-container` CLI: containerd Runtime v2 entrypoint (`io.containerd.kvm.v2`),
+//! `hanzo-container` CLI: native binary ZAP microVM runtime (`hanzo-vm`),
 //! HIP-1146 bundle validator, capabilities reporter, and benchmark runner.
 //!
 //! For containerd Runtime v2 auto-discovery (`runtime_type = "io.containerd.kvm.v2"`),
@@ -30,7 +30,7 @@ use hanzo_container::{
     name = "hanzo-container",
     version,
     disable_version_flag = true,
-    about = "Native Hanzo microVM container runtime for Kubernetes/containerd (RuntimeClass: kvm)"
+    about = "Native Hanzo microVM container runtime over binary ZAP (hanzo-vm)"
 )]
 struct Cli {
     /// Print runtime version and exit (supports both -v and --version for containerd v2).
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
         println!(
             "hanzo-container {} ({})",
             env!("CARGO_PKG_VERSION"),
-            hanzo_container::RUNTIME_TYPE_V2
+            hanzo_container::RUNTIME_TYPE
         );
         return Ok(());
     }
@@ -503,7 +503,7 @@ fn run_benchmark(iterations: usize) -> Result<BenchmarkReport> {
     let _ = std::fs::remove_dir_all(&tmp);
 
     Ok(BenchmarkReport {
-        runtime: "hanzo-container".into(),
+        runtime: hanzo_container::RUNTIME_TYPE.into(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: ZAP_WIRE_PROTOCOL.into(),
         transport: ZAP_UNIX_TRANSPORT.into(),
@@ -657,7 +657,7 @@ mod cli_tests {
     #[test]
     fn builtin_benchmark_runs_cleanly() {
         let report = run_benchmark(3).unwrap();
-        assert_eq!(report.runtime, "hanzo-container");
+        assert_eq!(report.runtime, "hanzo-vm");
         assert_eq!(report.protocol, "zap-v1");
         assert_eq!(report.transport, "zap+unix");
         assert_eq!(report.guest_transport, "zap+vsock");

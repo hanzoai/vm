@@ -46,10 +46,17 @@ impl VirtualMachine {
             command_line: inner.command_line.clone(),
             serial_write_fd: inner.serial_write_fd,
             serial_read_fd: inner.serial_read_fd,
-            disk_path: inner.disk_path.clone(),
-            disk_read_only: inner.disk_read_only,
-            disk_ephemeral: inner.disk_ephemeral,
+            disks: inner
+                .disks
+                .iter()
+                .map(|d| kvm::VmDiskConfig {
+                    path: d.path.clone(),
+                    read_only: d.read_only,
+                    ephemeral: d.ephemeral,
+                })
+                .collect(),
             network_fd: inner.network_fd,
+            network_tap: inner.network_tap.clone(),
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,
             mounts: inner.mounts.clone(),

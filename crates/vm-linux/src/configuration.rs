@@ -11,6 +11,13 @@ use crate::serial::VirtioConsoleSerialPort;
 use crate::socket::VirtioSocketDevice;
 use crate::storage::StorageDevice;
 
+#[derive(Debug, Clone)]
+pub(crate) struct DiskConfig {
+    pub path: String,
+    pub read_only: bool,
+    pub ephemeral: bool,
+}
+
 pub(crate) struct ConfigData {
     pub cpu_count: usize,
     pub memory_size: u64,
@@ -19,10 +26,9 @@ pub(crate) struct ConfigData {
     pub command_line: String,
     pub serial_read_fd: Option<RawFd>,
     pub serial_write_fd: Option<RawFd>,
-    pub disk_path: Option<String>,
-    pub disk_read_only: bool,
-    pub disk_ephemeral: bool,
+    pub disks: Vec<DiskConfig>,
     pub network_fd: Option<RawFd>,
+    pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
     pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
@@ -47,10 +53,9 @@ impl VirtualMachineConfiguration {
                     .unwrap_or_default(),
                 serial_read_fd: None,
                 serial_write_fd: None,
-                disk_path: None,
-                disk_read_only: false,
-                disk_ephemeral: false,
+                disks: Vec::new(),
                 network_fd: None,
+                network_tap: None,
                 network_mac: None,
                 has_socket: false,
                 mounts: Vec::new(),
@@ -84,11 +89,16 @@ impl VirtualMachineConfiguration {
     }
 
     pub fn set_storage_devices(&self, devices: &[&dyn StorageDevice]) {
-        if let Some(device) = devices.first() {
-            let mut inner = self.inner.borrow_mut();
-            inner.disk_path = device.get_disk_path().map(|s| s.to_string());
-            inner.disk_read_only = device.get_read_only();
-            inner.disk_ephemeral = device.get_ephemeral();
+        let mut inner = self.inner.borrow_mut();
+        inner.disks.clear();
+        for device in devices {
+            if let Some(path) = device.get_disk_path() {
+                inner.disks.push(DiskConfig {
+                    path: path.to_string(),
+                    read_only: device.get_read_only(),
+                    ephemeral: device.get_ephemeral(),
+                });
+            }
         }
     }
 
@@ -96,6 +106,7 @@ impl VirtualMachineConfiguration {
         if let Some(device) = devices.first() {
             let mut inner = self.inner.borrow_mut();
             inner.network_fd = device.fd;
+            inner.network_tap = device.tap.clone();
             let mac = device.mac_bytes();
             if mac != [0; 6] {
                 inner.network_mac = Some(mac);
@@ -138,5 +149,44 @@ impl VirtualMachineConfiguration {
             return Err(VzError::new("CPU count must be > 0"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{MACAddress, TapNetworkAttachment};
+    use crate::storage::{DiskImageAttachment, VirtioBlockDevice};
+
+    #[test]
+    fn records_multiple_storage_devices_and_tap_network() {
+        let bl = LinuxBootLoader::new_with_kernel("/boot/Image");
+        let cfg = VirtualMachineConfiguration::new(&bl, 4, 4096 * 1024 * 1024);
+
+        let d0 = DiskImageAttachment::new("/var/lib/hanzo/rootfs.ext4", true).unwrap();
+        let d1 = DiskImageAttachment::new("/var/lib/hanzo/k3s-data.raw", false).unwrap();
+        let b0 = VirtioBlockDevice::new(&d0);
+        let b1 = VirtioBlockDevice::new(&d1);
+        cfg.set_storage_devices(&[&b0, &b1]);
+
+        let tap = TapNetworkAttachment::new("tap-k3s0");
+        let net = VirtioNetworkDevice::new_with_tap(&tap);
+        net.set_mac_address(&MACAddress::from_bytes([
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+        ]));
+        cfg.set_network_devices(&[net]);
+
+        let inner = cfg.inner.borrow();
+        assert_eq!(inner.disks.len(), 2);
+        assert_eq!(inner.disks[0].path, "/var/lib/hanzo/rootfs.ext4");
+        assert!(inner.disks[0].read_only);
+        assert_eq!(inner.disks[1].path, "/var/lib/hanzo/k3s-data.raw");
+        assert!(!inner.disks[1].read_only);
+        assert_eq!(inner.network_tap.as_deref(), Some("tap-k3s0"));
+        assert_eq!(inner.network_fd, None);
+        assert_eq!(
+            inner.network_mac,
+            Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])
+        );
     }
 }

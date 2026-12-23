@@ -15,9 +15,17 @@ pub(crate) struct VmArgs {
     #[arg(long, value_parser = parse_size_mb)]
     pub memory: Option<u64>,
 
-    /// Disk size (e.g. 32GiB, 8192MiB, or plain MiB integer; default: 4096)
-    #[arg(long, alias = "disk", value_parser = parse_size_mb)]
+    /// Rootfs disk size (e.g. 32GiB, 8192MiB, or plain MiB integer; default: 4096)
+    #[arg(long, value_parser = parse_size_mb)]
     pub disk_size: Option<u64>,
+
+    /// Attach a secondary raw disk image or block device as /dev/vdb, /dev/vdc, ... (PATH[:ro|:rw], repeatable; default rw)
+    #[arg(long = "disk", value_name = "PATH[:ro|:rw]")]
+    pub disk: Vec<String>,
+
+    /// Mount the base rootfs image directly read-only without copying it per instance
+    #[arg(long)]
+    pub no_copy_rootfs: bool,
 
     /// Path to kernel
     #[arg(long, env = "HANZO_VM_KERNEL")]
@@ -35,6 +43,14 @@ pub(crate) struct VmArgs {
     #[arg(long)]
     pub allow_net: bool,
 
+    /// Guest network CIDR for vm-proxy (default: 100.64.250.0/24; gateway .1, guest .2)
+    #[arg(long = "guest-cidr", value_name = "CIDR")]
+    pub guest_cidr: Option<String>,
+
+    /// Attach a host TAP interface directly for L2/L3 networking (IFACE[:MAC])
+    #[arg(long = "net-tap", value_name = "IFACE[:MAC]")]
+    pub net_tap: Option<String>,
+
     /// IPv4 DNS resolver to use for guest queries (default: 8.8.8.8)
     #[arg(long, value_name = "IP")]
     pub dns_resolver: Option<Ipv4Addr>,
@@ -42,6 +58,10 @@ pub(crate) struct VmArgs {
     /// Allow mounts to write to host filesystem (required for :rw mounts)
     #[arg(long)]
     pub allow_host_writes: bool,
+
+    /// Allow --mount host paths outside the current working directory (still refuses /)
+    #[arg(long)]
+    pub allow_absolute_mounts: bool,
 
     /// Forward a host port to a guest port (HOST:GUEST, e.g. 8080:80)
     #[arg(short = 'p', long = "port", value_name = "HOST:GUEST")]
@@ -311,7 +331,16 @@ mod tests {
         ));
 
         let run = Cli::try_parse_from([
-            "hanzo-vm", "run", "--cpus", "8", "--memory", "8GiB", "--disk", "32GiB", "uname", "-a",
+            "hanzo-vm",
+            "run",
+            "--cpus",
+            "8",
+            "--memory",
+            "8GiB",
+            "--disk-size",
+            "32GiB",
+            "uname",
+            "-a",
         ])
         .expect("run with human units parses");
         match run.command {
@@ -466,6 +495,43 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("expected Checkpoint Pull"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_stage3_system_vm_flags() {
+        let run = Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--no-copy-rootfs",
+            "--allow-absolute-mounts",
+            "--guest-cidr",
+            "172.28.40.0/24",
+            "--net-tap",
+            "tap-k3s0:02:aa:bb:cc:dd:ee",
+            "--disk",
+            "/var/lib/hanzo/k3s.raw:rw",
+            "--disk",
+            "/dev/nvme0n1p3:ro",
+            "/sbin/init",
+        ])
+        .expect("stage3 flags parse");
+        match run.command {
+            Commands::Run { vm, command, .. } => {
+                assert!(vm.no_copy_rootfs);
+                assert!(vm.allow_absolute_mounts);
+                assert_eq!(vm.guest_cidr.as_deref(), Some("172.28.40.0/24"));
+                assert_eq!(vm.net_tap.as_deref(), Some("tap-k3s0:02:aa:bb:cc:dd:ee"));
+                assert_eq!(
+                    vm.disk,
+                    vec![
+                        "/var/lib/hanzo/k3s.raw:rw".to_string(),
+                        "/dev/nvme0n1p3:ro".to_string(),
+                    ]
+                );
+                assert_eq!(command, ["/sbin/init"]);
+            }
+            _ => panic!("expected Run"),
         }
     }
 }

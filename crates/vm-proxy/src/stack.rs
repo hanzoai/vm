@@ -13,11 +13,9 @@ use smoltcp::wire::{
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::config::GuestCidr;
 use crate::device::VZDevice;
 
-/// Gateway IP inside the virtual network (host-side smoltcp).
-pub const GATEWAY_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
-const PREFIX_LEN: u8 = 24;
 /// Gateway MAC address (locally administered).
 const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
 
@@ -95,22 +93,25 @@ pub struct NetworkStack {
 impl NetworkStack {
     pub fn new(
         host_fd: RawFd,
+        guest_cidr: GuestCidr,
         event_tx: mpsc::UnboundedSender<StackEvent>,
         cmd_rx: mpsc::UnboundedReceiver<StackCommand>,
     ) -> Self {
         let mut device = VZDevice::new(host_fd);
+        let gateway_ip = guest_cidr.gateway_ip();
+        let prefix_len = guest_cidr.prefix_len();
 
         let config = Config::new(HardwareAddress::Ethernet(GATEWAY_MAC));
         let mut iface = Interface::new(config, &mut device, Self::now());
         iface.update_ip_addrs(|addrs| {
             addrs
-                .push(IpCidr::new(IpAddress::Ipv4(GATEWAY_IP), PREFIX_LEN))
+                .push(IpCidr::new(IpAddress::Ipv4(gateway_ip), prefix_len))
                 .unwrap();
         });
         iface.set_any_ip(true);
         iface
             .routes_mut()
-            .add_default_ipv4_route(GATEWAY_IP)
+            .add_default_ipv4_route(gateway_ip)
             .unwrap();
 
         let mut sockets = SocketSet::new(vec![]);
@@ -121,7 +122,7 @@ impl NetworkStack {
         let mut dns_socket = UdpSocket::new(udp_rx, udp_tx);
         dns_socket
             .bind(IpListenEndpoint {
-                addr: Some(IpAddress::Ipv4(GATEWAY_IP)),
+                addr: Some(IpAddress::Ipv4(gateway_ip)),
                 port: 53,
             })
             .expect("bind DNS socket");

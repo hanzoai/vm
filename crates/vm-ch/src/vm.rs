@@ -186,15 +186,22 @@ fn boot_config(
     if let Some(initrd) = &c.initrd_path {
         cfg["payload"]["initramfs"] = json!(initrd);
     }
-    if let Some(disk) = &c.disk_path {
-        let mut d = json!({ "path": disk, "readonly": c.disk_read_only });
-        if disk.ends_with(".qcow2") {
-            d["image_type"] = json!("Qcow2");
-            d["backing_files"] = json!(true);
-        } else {
-            d["image_type"] = json!("Raw");
-        }
-        cfg["disks"] = json!([d]);
+    if !c.disks.is_empty() {
+        let disks: Vec<serde_json::Value> = c
+            .disks
+            .iter()
+            .map(|disk| {
+                let mut d = json!({ "path": disk.path, "readonly": disk.read_only });
+                if disk.path.ends_with(".qcow2") {
+                    d["image_type"] = json!("Qcow2");
+                    d["backing_files"] = json!(true);
+                } else {
+                    d["image_type"] = json!("Raw");
+                }
+                d
+            })
+            .collect();
+        cfg["disks"] = json!(disks);
     }
     if let Some(cid) = guest_cid {
         cfg["vsock"] = json!({ "cid": cid, "socket": vsock_socket });
@@ -212,7 +219,16 @@ fn boot_config(
             })
             .collect();
     }
-    if c.network_fd.is_some() {
+    if let Some(ref tap) = c.network_tap {
+        let mut net = json!({ "tap": tap });
+        if let Some(mac) = c.network_mac {
+            net["mac"] = json!(format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            ));
+        }
+        cfg["net"] = json!([net]);
+    } else if c.network_fd.is_some() {
         let mut net = json!({
             "vhost_user": true,
             "vhost_socket": net_socket.to_string_lossy(),
@@ -425,10 +441,9 @@ impl VirtualMachine {
                 command_line: String::new(),
                 serial_write_fd: None,
                 serial_read_fd: None,
-                disk_path: None,
-                disk_read_only: false,
-                disk_ephemeral: false,
+                disks: Vec::new(),
                 network_fd: None,
+                network_tap: None,
                 network_mac: None,
                 has_socket: true,
                 mounts: Vec::new(),
@@ -525,7 +540,9 @@ impl VirtualMachine {
         // (vhost-user fs/net) or the run is persistent or checkpoint-capable;
         // a discard-disk run keeps it private, which boots faster.
         let c = &self.config;
-        let shared = !fs_sockets.is_empty() || c.network_fd.is_some() || !c.disk_ephemeral;
+        let all_ephemeral = c.disks.first().is_some_and(|d| d.ephemeral)
+            && c.disks.iter().skip(1).all(|d| d.read_only || d.ephemeral);
+        let shared = !fs_sockets.is_empty() || c.network_fd.is_some() || !all_ephemeral;
         let mut child = launch_command(&ch_bin, &self.api_socket)
             .stdin(stdin)
             .stdout(stdout)
@@ -573,7 +590,14 @@ impl VirtualMachine {
     }
 
     pub fn stop(&self) -> Result<()> {
-        if self.config.disk_ephemeral {
+        let all_ephemeral = self.config.disks.first().is_some_and(|d| d.ephemeral)
+            && self
+                .config
+                .disks
+                .iter()
+                .skip(1)
+                .all(|d| d.read_only || d.ephemeral);
+        if all_ephemeral {
             // Ephemeral discard-disk VM: guest command already completed, no
             // disk durability requested. Terminate directly for sub-25ms reclaim.
             if let Some(pid) = *self.ch_pid.lock().unwrap() {
@@ -943,10 +967,13 @@ mod tests {
             command_line: "console=hvc0 hanzo.token=abcd quiet".into(),
             serial_read_fd: None,
             serial_write_fd: Some(1),
-            disk_path: Some(disk.into()),
-            disk_read_only: true,
-            disk_ephemeral: true,
+            disks: vec![crate::configuration::DiskConfig {
+                path: disk.into(),
+                read_only: true,
+                ephemeral: true,
+            }],
             network_fd: None,
+            network_tap: None,
             network_mac: None,
             has_socket: true,
             mounts: Vec::new(),
@@ -1112,5 +1139,63 @@ mod tests {
         assert_eq!(cfg["net"][0]["mac"], "02:00:00:00:00:01");
         assert_eq!(cfg["net"][0]["vhost_user"], true);
         assert_eq!(cfg["fs"][0]["tag"], "work");
+    }
+
+    #[test]
+    fn boot_config_emits_multiple_disks_and_native_tap_nic() {
+        use crate::configuration::DiskConfig;
+        let cfg_data = ConfigData {
+            cpu_count: 4,
+            memory_size: 4096 * 1024 * 1024,
+            kernel_path: "/boot/vmlinux".into(),
+            initrd_path: None,
+            command_line: "root=/dev/vda ro hanzo.net=tap".into(),
+            serial_read_fd: None,
+            serial_write_fd: None,
+            disks: vec![
+                DiskConfig {
+                    path: "/var/lib/hanzo/rootfs.ext4".into(),
+                    read_only: true,
+                    ephemeral: false,
+                },
+                DiskConfig {
+                    path: "/var/lib/hanzo/k3s-data.raw".into(),
+                    read_only: false,
+                    ephemeral: false,
+                },
+                DiskConfig {
+                    path: "/dev/nvme0n1p3".into(),
+                    read_only: true,
+                    ephemeral: false,
+                },
+            ],
+            network_fd: None,
+            network_tap: Some("tap-k3s0".into()),
+            network_mac: Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+            has_socket: true,
+            mounts: Vec::new(),
+        };
+        let body = boot_config(
+            &cfg_data,
+            Some(42),
+            "/tmp/vsock.sock",
+            &[],
+            Path::new("/tmp/net.sock"),
+            false,
+        );
+        let disks = body["disks"].as_array().expect("disks array");
+        assert_eq!(disks.len(), 3);
+        assert_eq!(disks[0]["path"], "/var/lib/hanzo/rootfs.ext4");
+        assert_eq!(disks[0]["readonly"], true);
+        assert_eq!(disks[1]["path"], "/var/lib/hanzo/k3s-data.raw");
+        assert_eq!(disks[1]["readonly"], false);
+        assert_eq!(disks[2]["path"], "/dev/nvme0n1p3");
+        assert_eq!(disks[2]["readonly"], true);
+
+        let nets = body["net"].as_array().expect("net array");
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0]["tap"], "tap-k3s0");
+        assert_eq!(nets[0]["mac"], "02:aa:bb:cc:dd:ee");
+        assert!(nets[0].get("vhost_user").is_none());
     }
 }

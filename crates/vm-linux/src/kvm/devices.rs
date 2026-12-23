@@ -607,9 +607,11 @@ impl BlockBackend {
         read_only: bool,
         ephemeral_cow: bool,
     ) -> std::io::Result<Self> {
+        use std::io::{Seek, SeekFrom};
         let open_rw = !read_only && !ephemeral_cow;
-        let disk = OpenOptions::new().read(true).write(open_rw).open(path)?;
-        let disk_len = disk.metadata()?.len();
+        let mut disk = OpenOptions::new().read(true).write(open_rw).open(path)?;
+        // Seek to end so both regular files and Linux block devices report real capacity.
+        let disk_len = disk.seek(SeekFrom::End(0))?;
         let capacity = disk_len / 512;
         Ok(BlockBackend {
             disk,
@@ -716,7 +718,9 @@ impl VirtioBackend for BlockBackend {
     fn device_features(&self) -> u64 {
         let mut f = VIRTIO_F_VERSION_1;
         if self.read_only {
-            f |= 1 << 5;
+            f |= 1 << 5; // VIRTIO_BLK_F_RO
+        } else if self.cow_pages.is_none() {
+            f |= 1 << 9; // VIRTIO_BLK_F_FLUSH
         }
         f
     }
@@ -825,6 +829,14 @@ impl VirtioBackend for BlockBackend {
                 has_next = !is_last;
             }
 
+            const VIRTIO_BLK_T_FLUSH: u32 = 4;
+            if req_type == VIRTIO_BLK_T_FLUSH
+                && !self.read_only
+                && self.cow_pages.is_none()
+                && self.disk.sync_data().is_err()
+            {
+                status = VIRTIO_BLK_S_IOERR;
+            }
             if let Some(addr) = status_addr {
                 let _ = mem.write_obj(status, GuestAddress(addr));
             }
@@ -849,9 +861,20 @@ impl VirtioBackend for BlockBackend {
 
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_HDR_SIZE: usize = 12;
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+const TUNSETVNETHDRSZ: libc::c_ulong = 0x4004_54d8;
+const IFF_TAP: libc::c_short = 0x0002;
+const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_VNET_HDR: libc::c_short = 0x4000;
 
 pub struct NetBackend {
     fd: RawFd,
+    /// Owned `/dev/net/tun` descriptor when attached to a host TAP interface.
+    _owned_fd: Option<std::os::fd::OwnedFd>,
+    /// True when `fd` is a TAP device configured with `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR`
+    /// (uses read/write with inline 12-byte virtio_net_hdr_v1). False for proxy SOCK_DGRAM.
+    is_tap: bool,
     mac: [u8; 6],
     rx_running: Arc<AtomicBool>,
     rx_thread: Option<std::thread::JoinHandle<()>>,
@@ -864,11 +887,66 @@ impl NetBackend {
     pub fn new(fd: RawFd, mac: [u8; 6]) -> Self {
         NetBackend {
             fd,
+            _owned_fd: None,
+            is_tap: false,
             mac,
             rx_running: Arc::new(AtomicBool::new(false)),
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
         }
+    }
+
+    /// Open `/dev/net/tun` and attach to host TAP interface `iface` with
+    /// `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR` and 12-byte `virtio_net_hdr_v1`.
+    pub fn new_tap(iface: &str, mac: [u8; 6]) -> std::io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.contains('\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid TAP interface name '{iface}'"),
+            ));
+        }
+
+        let raw_fd = unsafe {
+            libc::open(
+                c"/dev/net/tun".as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: raw_fd is freshly opened and owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (dst, &b) in ifr.ifr_name.iter_mut().zip(iface.as_bytes()) {
+            *dst = b as libc::c_char;
+        }
+        ifr.ifr_ifru.ifru_flags = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR;
+
+        if unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFF as _, &mut ifr) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let hdr_sz: libc::c_int = VIRTIO_NET_HDR_SIZE as libc::c_int;
+        if unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETVNETHDRSZ as _, &hdr_sz) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // No offload features negotiated in device_features(); keep offloads disabled.
+        if unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETOFFLOAD as _, 0 as libc::c_ulong) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let fd = owned.as_raw_fd();
+        Ok(NetBackend {
+            fd,
+            _owned_fd: Some(owned),
+            is_tap: true,
+            mac,
+            rx_running: Arc::new(AtomicBool::new(false)),
+            rx_thread: None,
+            shutdown_evt: EventFd::new(0).expect("eventfd"),
+        })
     }
 }
 
@@ -921,6 +999,7 @@ impl VirtioBackend for NetBackend {
         self.rx_running.store(true, Ordering::Release);
         let running = self.rx_running.clone();
         let fd = self.fd;
+        let is_tap = self.is_tap;
         let shutdown_fd = self.shutdown_evt.as_raw_fd();
         let mem = mem.clone();
         let vm_fd = vm_fd.clone();
@@ -931,6 +1010,7 @@ impl VirtioBackend for NetBackend {
                 .spawn(move || {
                     net_rx_loop(
                         fd,
+                        is_tap,
                         shutdown_fd,
                         mem,
                         rx_q,
@@ -976,16 +1056,23 @@ impl VirtioBackend for NetBackend {
                 desc = read_desc(mem, q.desc_addr, desc.next);
             }
 
-            // Skip virtio-net header, send raw Ethernet frame
             if packet.len() > VIRTIO_NET_HDR_SIZE {
-                let frame = &packet[VIRTIO_NET_HDR_SIZE..];
-                unsafe {
-                    libc::send(
-                        self.fd,
-                        frame.as_ptr() as *const _,
-                        frame.len(),
-                        libc::MSG_NOSIGNAL,
-                    );
+                if self.is_tap {
+                    // TAP has IFF_VNET_HDR with 12-byte virtio_net_hdr_v1: pass full buffer.
+                    unsafe {
+                        libc::write(self.fd, packet.as_ptr() as *const _, packet.len());
+                    }
+                } else {
+                    // Proxy socketpair carries raw Ethernet frames without virtio-net header.
+                    let frame = &packet[VIRTIO_NET_HDR_SIZE..];
+                    unsafe {
+                        libc::send(
+                            self.fd,
+                            frame.as_ptr() as *const _,
+                            frame.len(),
+                            libc::MSG_NOSIGNAL,
+                        );
+                    }
                 }
             }
 
@@ -1014,6 +1101,7 @@ impl Drop for NetBackend {
 #[allow(clippy::too_many_arguments)]
 fn net_rx_loop(
     fd: RawFd,
+    is_tap: bool,
     shutdown_fd: RawFd,
     mem: GuestMemoryMmap,
     rx_q: VirtioQueueState,
@@ -1040,11 +1128,21 @@ fn net_rx_loop(
             },
         ];
         let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
-        if ret <= 0 || pfds[0].revents & libc::POLLIN == 0 {
-            continue; // timeout, or the shutdown eventfd woke us
+        if ret <= 0 {
+            continue;
+        }
+        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            break;
+        }
+        if pfds[0].revents & libc::POLLIN == 0 {
+            continue; // shutdown eventfd woke us
         }
 
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+        let n = if is_tap {
+            unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) }
+        } else {
+            unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) }
+        };
         if n <= 0 {
             continue;
         }
@@ -1059,12 +1157,22 @@ fn net_rx_loop(
         let head = avail_ring_entry(&mem, rx_q.avail_addr, rx_q.size, last_avail);
         let desc = read_desc(&mem, rx_q.desc_addr, head);
 
-        let total = VIRTIO_NET_HDR_SIZE + frame.len();
+        let total = if is_tap {
+            frame.len()
+        } else {
+            VIRTIO_NET_HDR_SIZE + frame.len()
+        };
         if (desc.flags & VRING_DESC_F_WRITE) != 0 && desc.len as usize >= total {
-            // Write virtio-net header (zeros) + frame
-            let header = [0u8; VIRTIO_NET_HDR_SIZE];
-            let _ = mem.write_slice(&header, GuestAddress(desc.addr));
-            let _ = mem.write_slice(frame, GuestAddress(desc.addr + VIRTIO_NET_HDR_SIZE as u64));
+            if is_tap {
+                // TAP read already starts with the 12-byte virtio_net_hdr_v1.
+                let _ = mem.write_slice(frame, GuestAddress(desc.addr));
+            } else {
+                // Proxy socketpair carries raw Ethernet frame; prepend zero header.
+                let header = [0u8; VIRTIO_NET_HDR_SIZE];
+                let _ = mem.write_slice(&header, GuestAddress(desc.addr));
+                let _ =
+                    mem.write_slice(frame, GuestAddress(desc.addr + VIRTIO_NET_HDR_SIZE as u64));
+            }
 
             write_used(
                 &mem,

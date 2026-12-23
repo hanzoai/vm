@@ -13,6 +13,19 @@ impl FileHandleNetworkAttachment {
     }
 }
 
+/// Native Linux TAP interface attachment (L2 Ethernet device on host).
+pub struct TapNetworkAttachment {
+    pub(crate) iface: String,
+}
+
+impl TapNetworkAttachment {
+    pub fn new(iface: impl Into<String>) -> Self {
+        TapNetworkAttachment {
+            iface: iface.into(),
+        }
+    }
+}
+
 pub struct MACAddress {
     pub(crate) bytes: [u8; 6],
 }
@@ -20,6 +33,10 @@ pub struct MACAddress {
 impl MACAddress {
     pub fn new() -> Self {
         MACAddress { bytes: [0; 6] }
+    }
+
+    pub fn from_bytes(bytes: [u8; 6]) -> Self {
+        MACAddress { bytes }
     }
 
     /// Generate a random locally-administered MAC address.
@@ -46,6 +63,7 @@ impl Default for MACAddress {
 
 pub struct VirtioNetworkDevice {
     pub(crate) fd: Option<RawFd>,
+    pub(crate) tap: Option<String>,
     pub(crate) mac: Cell<[u8; 6]>,
 }
 
@@ -53,6 +71,7 @@ impl VirtioNetworkDevice {
     pub fn new() -> Self {
         VirtioNetworkDevice {
             fd: None,
+            tap: None,
             mac: Cell::new([0; 6]),
         }
     }
@@ -60,12 +79,22 @@ impl VirtioNetworkDevice {
     pub fn new_with_attachment(attachment: &FileHandleNetworkAttachment) -> Self {
         VirtioNetworkDevice {
             fd: Some(attachment.fd),
+            tap: None,
+            mac: Cell::new([0; 6]),
+        }
+    }
+
+    pub fn new_with_tap(attachment: &TapNetworkAttachment) -> Self {
+        VirtioNetworkDevice {
+            fd: None,
+            tap: Some(attachment.iface.clone()),
             mac: Cell::new([0; 6]),
         }
     }
 
     pub fn set_attachment(&mut self, attachment: &FileHandleNetworkAttachment) {
         self.fd = Some(attachment.fd);
+        self.tap = None;
     }
 
     pub fn set_mac_address(&self, address: &MACAddress) {

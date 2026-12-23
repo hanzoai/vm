@@ -38,6 +38,109 @@ pub fn allocate_zt_vip(index: usize) -> Ipv4Addr {
     Ipv4Addr::from(BASE + offset)
 }
 
+/// Default RFC 6598 guest network CIDR for `vm-proxy`.
+/// Avoids colliding with RFC 1918 LAN subnets on the host.
+pub const DEFAULT_GUEST_CIDR: &str = "100.64.250.0/24";
+
+/// IPv4 CIDR block for the host-guest virtual Ethernet link.
+///
+/// The gateway (host smoltcp stack & DNS responder) takes `.1` (`network + 1`)
+/// and the guest takes `.2` (`network + 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestCidr {
+    network: Ipv4Addr,
+    prefix_len: u8,
+}
+
+impl GuestCidr {
+    /// RFC 6598 default (`100.64.250.0/24`: gateway `.1`, guest `.2`).
+    pub const DEFAULT: Self = Self {
+        network: Ipv4Addr::new(100, 64, 250, 0),
+        prefix_len: 24,
+    };
+
+    /// Parse and validate an IPv4 network CIDR (e.g. `"100.64.250.0/24"`).
+    /// Prefix length must be in `1..=30` (so `.1` gateway and `.2` guest exist)
+    /// and host bits must be zero.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let (ip_str, prefix_str) = s
+            .trim()
+            .split_once('/')
+            .ok_or_else(|| format!("invalid guest CIDR '{s}': expected A.B.C.D/PREFIX"))?;
+        let ip: Ipv4Addr = ip_str
+            .parse()
+            .map_err(|_| format!("invalid IPv4 address in guest CIDR '{s}'"))?;
+        let prefix_len: u8 = prefix_str
+            .parse()
+            .map_err(|_| format!("invalid prefix length in guest CIDR '{s}'"))?;
+        if !(1..=30).contains(&prefix_len) {
+            return Err(format!(
+                "invalid guest CIDR '{s}': prefix length must be in 1..=30"
+            ));
+        }
+        let mask = u32::MAX << (32 - prefix_len);
+        let raw = u32::from(ip);
+        if raw & !mask != 0 {
+            let canonical = Ipv4Addr::from(raw & mask);
+            return Err(format!(
+                "invalid guest CIDR '{s}': host bits must be zero (did you mean {canonical}/{prefix_len}?)"
+            ));
+        }
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+            return Err(format!(
+                "invalid guest CIDR '{s}': reserved network address"
+            ));
+        }
+        Ok(Self {
+            network: ip,
+            prefix_len,
+        })
+    }
+
+    pub const fn network(&self) -> Ipv4Addr {
+        self.network
+    }
+
+    pub const fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Host-side gateway and DNS IP (`network + 1`).
+    pub const fn gateway_ip(&self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.network.to_bits() + 1)
+    }
+
+    /// Guest-side IP (`network + 2`).
+    pub const fn guest_ip(&self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.network.to_bits() + 2)
+    }
+
+    /// Guest IP with prefix length (e.g. `"100.64.250.2/24"`).
+    pub fn guest_addr_cidr(&self) -> String {
+        format!("{}/{}", self.guest_ip(), self.prefix_len)
+    }
+}
+
+impl Default for GuestCidr {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl std::fmt::Display for GuestCidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix_len)
+    }
+}
+
+impl std::str::FromStr for GuestCidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// A host port exposed to the guest via host.vm.internal.
 #[derive(Debug, Clone)]
 pub struct ExposeHostMapping {
@@ -50,6 +153,8 @@ pub struct ExposeHostMapping {
 /// Configuration for the proxy engine.
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
+    /// IPv4 CIDR for the host-guest virtual network (default: 100.64.250.0/24).
+    pub guest_cidr: GuestCidr,
     /// IPv4 DNS server used for upstream queries.
     pub dns_resolver: Ipv4Addr,
     /// Secrets to inject. Key is the env var name visible to the guest.
@@ -71,6 +176,7 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            guest_cidr: GuestCidr::default(),
             dns_resolver: Ipv4Addr::new(8, 8, 8, 8),
             secrets: HashMap::new(),
             network: NetworkConfig::default(),
@@ -175,8 +281,7 @@ impl ProxyConfig {
     /// Look up whether a connection to the gateway IP on `guest_port` should
     /// be forwarded to a host port. Returns the host port if matched.
     pub fn exposed_host_port(&self, dst_ip: Ipv4Addr, guest_port: u16) -> Option<u16> {
-        const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
-        if dst_ip != GATEWAY {
+        if dst_ip != self.guest_cidr.gateway_ip() {
             return None;
         }
         self.expose_host
@@ -240,20 +345,13 @@ mod tests {
             ],
             ..Default::default()
         };
+        let gw = config.guest_cidr.gateway_ip();
+        assert_eq!(gw, Ipv4Addr::new(100, 64, 250, 1));
         // Gateway IP match
-        assert_eq!(
-            config.exposed_host_port(Ipv4Addr::new(10, 0, 0, 1), 8080),
-            Some(3000)
-        );
-        assert_eq!(
-            config.exposed_host_port(Ipv4Addr::new(10, 0, 0, 1), 5432),
-            Some(5432)
-        );
+        assert_eq!(config.exposed_host_port(gw, 8080), Some(3000));
+        assert_eq!(config.exposed_host_port(gw, 5432), Some(5432));
         // No mapping for this port
-        assert_eq!(
-            config.exposed_host_port(Ipv4Addr::new(10, 0, 0, 1), 9999),
-            None
-        );
+        assert_eq!(config.exposed_host_port(gw, 9999), None);
         // Non-gateway IP
         assert_eq!(
             config.exposed_host_port(Ipv4Addr::new(1, 2, 3, 4), 8080),
@@ -334,5 +432,47 @@ mod tests {
         assert!(config
             .zt_service_by_dst(Ipv4Addr::new(100, 64, 10, 2), 443)
             .is_none());
+    }
+
+    #[test]
+    fn guest_cidr_defaults_to_rfc6598_and_parses_custom() {
+        let def = ProxyConfig::default().guest_cidr;
+        assert_eq!(def.to_string(), "100.64.250.0/24");
+        assert_eq!(def.network(), Ipv4Addr::new(100, 64, 250, 0));
+        assert_eq!(def.prefix_len(), 24);
+        assert_eq!(def.gateway_ip(), Ipv4Addr::new(100, 64, 250, 1));
+        assert_eq!(def.guest_ip(), Ipv4Addr::new(100, 64, 250, 2));
+        assert_eq!(def.guest_addr_cidr(), "100.64.250.2/24");
+
+        let custom: GuestCidr = "172.28.40.0/24".parse().unwrap();
+        assert_eq!(custom.network(), Ipv4Addr::new(172, 28, 40, 0));
+        assert_eq!(custom.prefix_len(), 24);
+        assert_eq!(custom.gateway_ip(), Ipv4Addr::new(172, 28, 40, 1));
+        assert_eq!(custom.guest_ip(), Ipv4Addr::new(172, 28, 40, 2));
+        assert_eq!(custom.guest_addr_cidr(), "172.28.40.2/24");
+
+        let cfg = ProxyConfig {
+            guest_cidr: custom,
+            expose_host: vec![ExposeHostMapping {
+                host_port: 8443,
+                guest_port: 443,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.exposed_host_port(Ipv4Addr::new(172, 28, 40, 1), 443),
+            Some(8443)
+        );
+        assert_eq!(
+            cfg.exposed_host_port(Ipv4Addr::new(100, 64, 250, 1), 443),
+            None
+        );
+
+        // Reject invalid CIDRs
+        assert!(GuestCidr::parse("100.64.250.1/24").is_err()); // non-zero host bits
+        assert!(GuestCidr::parse("100.64.250.0/31").is_err()); // too small for .1 and .2
+        assert!(GuestCidr::parse("100.64.250.0/0").is_err());
+        assert!(GuestCidr::parse("127.0.0.0/24").is_err()); // loopback
+        assert!(GuestCidr::parse("not-a-cidr").is_err());
     }
 }

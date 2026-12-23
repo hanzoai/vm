@@ -85,8 +85,11 @@ pub const MAX_ZAP_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 /// Runtime v2 Task API version reported by `Connect`.
 pub const TASK_API_VERSION: u32 = 2;
 
-/// Canonical runtime type identifier for `hanzo-container`.
-pub const RUNTIME_TYPE_V2: &str = "io.containerd.kvm.v2";
+/// Canonical platform-agnostic runtime identifier for `hanzo-container`.
+pub const RUNTIME_TYPE: &str = "hanzo-vm";
+
+/// Legacy alias retained for Rust API callers; resolves to `"hanzo-vm"`.
+pub const RUNTIME_TYPE_V2: &str = RUNTIME_TYPE;
 
 /// Explicit ZAP opcode mapping for all 19 `hanzo-container` Task RPC operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +237,9 @@ fn validate_zap_flags(flags: u16) -> Result<()> {
         bail!("invalid ZAP flags 0x{flags:04x}: ERROR flag is only valid on RESPONSE frames");
     }
     if (flags & ZAP_FLAG_VSOCK != 0) && (flags & ZAP_FLAG_TCP != 0) {
-        bail!("invalid ZAP flags 0x{flags:04x}: VSOCK and TCP transport flags are mutually exclusive");
+        bail!(
+            "invalid ZAP flags 0x{flags:04x}: VSOCK and TCP transport flags are mutually exclusive"
+        );
     }
     Ok(())
 }
@@ -585,9 +590,7 @@ impl TaskService {
                 self.runtime.shutdown(now)?;
                 Ok(TaskRpcResult::Empty)
             }
-            TaskRpcRequest::Capabilities => {
-                Ok(TaskRpcResult::Capabilities(current_capabilities()))
-            }
+            TaskRpcRequest::Capabilities => Ok(TaskRpcResult::Capabilities(current_capabilities())),
         }
     }
 }
@@ -879,13 +882,9 @@ fn serve_zap_stream<S: Read + Write>(
             }
         };
         let resp = service.dispatch(req);
-        if let Err(e) = write_zap_response_frame(
-            stream,
-            transport,
-            header.opcode,
-            header.request_id,
-            &resp,
-        ) {
+        if let Err(e) =
+            write_zap_response_frame(stream, transport, header.opcode, header.request_id, &resp)
+        {
             tracing::warn!("ZAP write error on {transport}: {e:#}");
             return false;
         }
@@ -966,8 +965,7 @@ impl ZapTcpClient {
     pub fn call(&mut self, req: &TaskRpcRequest) -> Result<TaskRpcResponse> {
         let req_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        let req_header =
-            write_zap_request_frame(&mut self.stream, ZAP_TCP_TRANSPORT, req_id, req)?;
+        let req_header = write_zap_request_frame(&mut self.stream, ZAP_TCP_TRANSPORT, req_id, req)?;
         let (resp_header, resp) = read_zap_response_frame(&mut self.stream, ZAP_TCP_TRANSPORT)?
             .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP TCP socket before sending reply"))?;
         ensure!(
@@ -1484,7 +1482,7 @@ mod tests {
         assert_eq!(caps_resp.code, RpcCode::Ok);
         match caps_resp.result.unwrap() {
             TaskRpcResult::Capabilities(caps) => {
-                assert_eq!(caps.runtime, "hanzo-container");
+                assert_eq!(caps.runtime, "hanzo-vm");
                 assert_eq!(caps.protocol, ZAP_WIRE_PROTOCOL);
             }
             other => panic!("unexpected capabilities result: {other:?}"),

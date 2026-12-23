@@ -48,7 +48,7 @@ pub fn command_line(verbose: bool, console: bool) -> String {
     }
 }
 
-// --- Mount types ---
+// --- Mount, Disk, and TAP types ---
 
 #[derive(Debug, Clone)]
 pub struct MountConfig {
@@ -57,17 +57,35 @@ pub struct MountConfig {
     pub read_only: bool,
 }
 
+/// Secondary virtio-blk disk attached alongside the rootfs (/dev/vdb, /dev/vdc, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskConfig {
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// Native host L2 TAP interface attachment for a microVM NIC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapConfig {
+    pub iface: String,
+    pub mac: Option<[u8; 6]>,
+}
+
 // --- VmConfigBuilder ---
 
 pub struct VmConfigBuilder {
     kernel: Option<String>,
     rootfs: Option<String>,
+    rootfs_read_only: bool,
+    extra_disks: Vec<DiskConfig>,
     initrd: Option<String>,
     cpus: usize,
     memory_mb: u64,
     console: bool,
     verbose: bool,
     network_fd: Option<i32>,
+    network_tap: Option<TapConfig>,
+    guest_cidr: Option<String>,
     nbd_uri: Option<String>,
     mounts: Vec<MountConfig>,
     sync_disk: bool,
@@ -78,12 +96,16 @@ impl VmConfigBuilder {
         VmConfigBuilder {
             kernel: None,
             rootfs: None,
+            rootfs_read_only: false,
+            extra_disks: Vec::new(),
             initrd: None,
             cpus: 2,
             memory_mb: 2048,
             console: true,
             verbose: false,
             network_fd: None,
+            network_tap: None,
+            guest_cidr: None,
             nbd_uri: None,
             mounts: Vec::new(),
             sync_disk: true,
@@ -151,6 +173,30 @@ impl VmConfigBuilder {
         self
     }
 
+    /// Mount the rootfs device strictly read-only (`root=/dev/vda ro`, virtio-blk RO).
+    pub fn rootfs_read_only(mut self, read_only: bool) -> Self {
+        self.rootfs_read_only = read_only;
+        self
+    }
+
+    /// Attach a secondary virtio-blk disk (`/dev/vdb`, `/dev/vdc`, ...).
+    pub fn disk(mut self, config: DiskConfig) -> Self {
+        self.extra_disks.push(config);
+        self
+    }
+
+    /// Attach a native Linux TAP interface as the guest L2 NIC.
+    pub fn network_tap(mut self, config: TapConfig) -> Self {
+        self.network_tap = Some(config);
+        self
+    }
+
+    /// Pass the `vm-proxy` guest network CIDR to the guest via `hanzo.guest_cidr=`.
+    pub fn guest_cidr(mut self, cidr: impl Into<String>) -> Self {
+        self.guest_cidr = Some(cidr.into());
+        self
+    }
+
     /// Add a host directory mount (virtio-fs).
     pub fn mount(mut self, config: MountConfig) -> Self {
         self.mounts.push(config);
@@ -171,11 +217,18 @@ impl VmConfigBuilder {
         }
 
         let token = new_token()?;
-        boot_loader.set_command_line(&format!(
-            "{} {}",
-            command_line(self.verbose, self.console),
-            auth::cmdline_arg(&token)
-        ));
+        let mut cmdline = command_line(self.verbose, self.console);
+        if self.rootfs_read_only {
+            cmdline = cmdline.replacen("root=/dev/vda rw", "root=/dev/vda ro", 1);
+        }
+        if self.network_tap.is_some() {
+            cmdline.push_str(" hanzo.net=tap");
+        } else if let Some(ref cidr) = self.guest_cidr {
+            cmdline.push_str(&format!(" hanzo.guest_cidr={cidr}"));
+        }
+        cmdline.push(' ');
+        cmdline.push_str(&auth::cmdline_arg(&token));
+        boot_loader.set_command_line(&cmdline);
 
         let memory_bytes = self.memory_mb * 1024 * 1024;
         let config = VirtualMachineConfiguration::new(&boot_loader, self.cpus, memory_bytes);
@@ -203,10 +256,15 @@ impl VmConfigBuilder {
 
         let nbd_attachment;
         let disk_attachment;
-        let block_device = if let Some(ref uri) = self.nbd_uri {
-            nbd_attachment = NbdAttachment::new(uri, 30.0, false)
+        let root_device = if let Some(ref uri) = self.nbd_uri {
+            nbd_attachment = NbdAttachment::new(uri, 30.0, self.rootfs_read_only)
                 .map_err(|e| anyhow::anyhow!("Failed to create NBD attachment: {}", e))?;
             VirtioBlockDevice::new(&nbd_attachment)
+        } else if self.rootfs_read_only {
+            disk_attachment = DiskImageAttachment::new(&rootfs_path, true).map_err(|e| {
+                anyhow::anyhow!("Failed to create read-only rootfs attachment: {}", e)
+            })?;
+            VirtioBlockDevice::new(&disk_attachment)
         } else {
             let sync_mode = if self.sync_disk {
                 DiskImageSynchronizationMode::Fsync
@@ -222,9 +280,50 @@ impl VmConfigBuilder {
             .map_err(|e| anyhow::anyhow!("Failed to create disk attachment: {}", e))?;
             VirtioBlockDevice::new(&disk_attachment)
         };
-        config.set_storage_devices(&[&block_device]);
+        let mut extra_attachments = Vec::with_capacity(self.extra_disks.len());
+        for d in &self.extra_disks {
+            let att = if d.read_only {
+                DiskImageAttachment::new(&d.path, true)
+            } else {
+                DiskImageAttachment::new_with_options(
+                    &d.path,
+                    false,
+                    DiskImageCachingMode::Cached,
+                    DiskImageSynchronizationMode::Fsync,
+                )
+            }
+            .map_err(|e| anyhow::anyhow!("Failed to attach disk '{}': {}", d.path, e))?;
+            extra_attachments.push(att);
+        }
+        let extra_devices: Vec<VirtioBlockDevice> = extra_attachments
+            .iter()
+            .map(|att| VirtioBlockDevice::new(att))
+            .collect();
+        let mut storage_refs: Vec<&dyn StorageDevice> = Vec::with_capacity(1 + extra_devices.len());
+        storage_refs.push(&root_device);
+        for dev in &extra_devices {
+            storage_refs.push(dev);
+        }
+        config.set_storage_devices(&storage_refs);
 
-        if let Some(fd) = self.network_fd {
+        if let Some(ref tap) = self.network_tap {
+            #[cfg(target_os = "linux")]
+            {
+                let tap_attachment = TapNetworkAttachment::new(&tap.iface);
+                let net_device = VirtioNetworkDevice::new_with_tap(&tap_attachment);
+                let mac = tap
+                    .mac
+                    .map(MACAddress::from_bytes)
+                    .unwrap_or_else(MACAddress::random_local);
+                net_device.set_mac_address(&mac);
+                config.set_network_devices(&[net_device]);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = tap;
+                bail!("--net-tap is only supported on Linux");
+            }
+        } else if let Some(fd) = self.network_fd {
             let net_attachment = FileHandleNetworkAttachment::new(fd);
             let net_device = VirtioNetworkDevice::new_with_attachment(&net_attachment);
             net_device.set_mac_address(&MACAddress::random_local());

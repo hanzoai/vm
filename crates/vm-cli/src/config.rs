@@ -11,6 +11,9 @@ pub(crate) struct Config {
     pub memory: Option<u64>,
     pub disk_size: Option<u64>,
     pub allow_net: Option<bool>,
+    pub guest_cidr: Option<String>,
+    pub net_tap: Option<String>,
+    pub disks: Option<Vec<String>>,
     pub allow_host_writes: Option<bool>,
     pub ports: Option<Vec<String>>,
     pub mounts: Option<Vec<String>>,
@@ -136,6 +139,9 @@ impl Config {
     /// Reject a malformed config up front, so `hanzo-vm run` fails the same way
     /// whether or not networking is enabled.
     pub fn validate(&self) -> Result<()> {
+        if let Some(ref cidr) = self.guest_cidr {
+            vm_proxy::GuestCidr::parse(cidr).map_err(|e| anyhow::anyhow!(e))?;
+        }
         if let Some(ref secrets) = self.secrets {
             for (name, entry) in secrets {
                 entry.to_secret_config(name)?;
@@ -157,6 +163,9 @@ impl Config {
             config_dir: self.config_dir.clone(),
             ..Default::default()
         };
+        if let Some(ref cidr) = self.guest_cidr {
+            proxy.guest_cidr = vm_proxy::GuestCidr::parse(cidr).map_err(|e| anyhow::anyhow!(e))?;
+        }
 
         if let Some(ref secrets) = self.secrets {
             for (name, entry) in secrets {

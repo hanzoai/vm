@@ -81,19 +81,19 @@ fn cli_version_and_capabilities_emit_expected_contract() {
     assert!(ver.status.success());
     let ver_str = String::from_utf8_lossy(&ver.stdout);
     assert!(ver_str.contains("hanzo-container"));
-    assert!(ver_str.contains("io.containerd.kvm.v2"));
+    assert!(ver_str.contains("hanzo-vm"));
 
     let caps = Command::new(bin()).arg("capabilities").output().unwrap();
     assert!(caps.status.success());
     let json: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
-    assert_eq!(json["runtime"], "hanzo-container");
-    assert_eq!(json["runtime_type"], "io.containerd.kvm.v2");
+    assert_eq!(json["runtime"], "hanzo-vm");
+    assert_eq!(json["runtime_type"], "hanzo-vm");
     assert_eq!(json["protocol"], "zap-v1");
     assert_eq!(json["transport"], "zap+unix");
     assert_eq!(json["guest_transport"], "zap+vsock");
     assert_eq!(
         json["containerd_discovery_symlink"],
-        "containerd-shim-kvm-v2 -> hanzo-container"
+        "hanzo-vm -> hanzo-container"
     );
     assert_eq!(json["hip_1146"]["cri_sandbox"], true);
     assert_eq!(json["hip_1146"]["guest_seccomp"], true);

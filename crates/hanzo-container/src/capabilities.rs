@@ -134,10 +134,10 @@ pub fn current_capabilities() -> RuntimeCapabilities {
     profiles.push("s3".to_string());
 
     RuntimeCapabilities {
-        runtime: "hanzo-container".to_string(),
+        runtime: crate::protocol::RUNTIME_TYPE.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        runtime_type: "io.containerd.kvm.v2".to_string(),
-        containerd_discovery_symlink: "containerd-shim-kvm-v2 -> hanzo-container".to_string(),
+        runtime_type: crate::protocol::RUNTIME_TYPE.to_string(),
+        containerd_discovery_symlink: "hanzo-vm -> hanzo-container".to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         vmm_backend: backend,
@@ -174,8 +174,8 @@ mod tests {
     #[test]
     fn capabilities_reflect_host_backend_and_hip1146_surface() {
         let caps = current_capabilities();
-        assert_eq!(caps.runtime, "hanzo-container");
-        assert_eq!(caps.runtime_type, "io.containerd.kvm.v2");
+        assert_eq!(caps.runtime, "hanzo-vm");
+        assert_eq!(caps.runtime_type, "hanzo-vm");
         assert_eq!(caps.measurement_algorithm, "sha384");
         assert_eq!(caps.protocol, "zap-v1");
         assert_eq!(caps.transport, "zap+unix");

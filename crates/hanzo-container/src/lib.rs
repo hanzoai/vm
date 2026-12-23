@@ -1,5 +1,5 @@
 //! `hanzo-container`: native microVM container runtime for Kubernetes and
-//! containerd (`RuntimeClass: kvm`, `runtime_type = "io.containerd.kvm.v2"`).
+//! native binary ZAP microVM container runtime (`RuntimeClass: hanzo-vm`, platform-agnostic across Linux KVM, macOS Virtualization.framework, and Windows WHP).
 //!
 //! Built directly on `hanzoai/vm` (`vm-core`, `vm-proto`, `vm-measure`,
 //! `vm-store`), providing:
@@ -30,10 +30,10 @@ pub use protocol::{
     read_zap_request_frame, read_zap_response_frame, serve_zap_tcp_listener,
     serve_zap_unix_listener, write_zap_request_frame, write_zap_response_frame, RpcCode,
     TaskRpcRequest, TaskRpcResponse, TaskRpcResult, TaskService, ZapFrameHeader, ZapOpcode,
-    ZapTcpClient, ZapUnixClient, MAX_ZAP_FRAME_BYTES, RUNTIME_TYPE_V2, TASK_API_VERSION,
-    ZAP_FLAG_ERROR, ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE, ZAP_FLAG_TCP, ZAP_FLAG_VSOCK,
-    ZAP_HEADER_LEN, ZAP_MAGIC, ZAP_TCP_TRANSPORT, ZAP_UNIX_TRANSPORT, ZAP_VSOCK_TRANSPORT,
-    ZAP_WIRE_PROTOCOL,
+    ZapTcpClient, ZapUnixClient, MAX_ZAP_FRAME_BYTES, RUNTIME_TYPE, RUNTIME_TYPE_V2,
+    TASK_API_VERSION, ZAP_FLAG_ERROR, ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE, ZAP_FLAG_TCP,
+    ZAP_FLAG_VSOCK, ZAP_HEADER_LEN, ZAP_MAGIC, ZAP_TCP_TRANSPORT, ZAP_UNIX_TRANSPORT,
+    ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
 };
 pub use runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,

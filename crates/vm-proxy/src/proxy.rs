@@ -740,7 +740,7 @@ mod tests {
             SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
             SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 5432),
             SocketAddr::new(std::net::IpAddr::V4(vip), 8443),
-            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080),
+            SocketAddr::new(std::net::IpAddr::V4(config.guest_cidr.gateway_ip()), 8080),
         ];
 
         for dst in blocked_targets {
@@ -805,7 +805,7 @@ mod tests {
         let (data_tx, data_rx) = mpsc::unbounded_channel();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let id = ConnectionId::dummy();
-        let dst = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080);
+        let dst = SocketAddr::new(std::net::IpAddr::V4(config.guest_cidr.gateway_ip()), 8080);
 
         data_tx.send(b"ping".to_vec()).unwrap();
 

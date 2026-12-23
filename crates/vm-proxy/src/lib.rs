@@ -9,7 +9,9 @@ mod stream;
 mod substitute;
 mod tls;
 
-pub use config::{allocate_zt_vip, ProxyConfig, ZeroTrustConfig, ZtServiceMapping};
+pub use config::{
+    allocate_zt_vip, GuestCidr, ProxyConfig, ZeroTrustConfig, ZtServiceMapping, DEFAULT_GUEST_CIDR,
+};
 pub use tls::{CertificateAuthority, GuestTlsPolicy};
 
 use std::collections::HashMap;
@@ -121,10 +123,11 @@ pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle>
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
+    let guest_cidr = config.guest_cidr;
     let stack_thread = std::thread::Builder::new()
         .name("vm-netstack".into())
         .spawn(move || {
-            let mut stack = NetworkStack::new(host_fd, event_tx, cmd_rx);
+            let mut stack = NetworkStack::new(host_fd, guest_cidr, event_tx, cmd_rx);
             stack.run();
         })?;
 

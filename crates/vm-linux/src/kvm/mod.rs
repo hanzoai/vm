@@ -49,6 +49,13 @@ pub struct KvmVm {
     _gic: DeviceFd,
 }
 
+#[derive(Debug, Clone)]
+pub struct VmDiskConfig {
+    pub path: String,
+    pub read_only: bool,
+    pub ephemeral: bool,
+}
+
 pub struct VmCreateConfig {
     pub cpu_count: usize,
     pub memory_bytes: u64,
@@ -57,10 +64,9 @@ pub struct VmCreateConfig {
     pub command_line: String,
     pub serial_write_fd: Option<i32>,
     pub serial_read_fd: Option<i32>,
-    pub disk_path: Option<String>,
-    pub disk_read_only: bool,
-    pub disk_ephemeral: bool,
+    pub disks: Vec<VmDiskConfig>,
     pub network_fd: Option<i32>,
+    pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
     /// Virtio-fs mounts: (tag, host_path, read_only).
@@ -143,14 +149,10 @@ impl KvmVm {
         // (otherwise TLS certs are "not yet valid" since 1970-01-01).
         bus.add(RTC_BASE, RTC_SIZE, Box::new(Pl031::new()));
 
-        // Virtio block
-        if let Some(ref disk_path) = config.disk_path {
-            let blk = BlockBackend::new_with_mode(
-                disk_path,
-                config.disk_read_only,
-                config.disk_ephemeral,
-            )
-            .map_err(|e| VzError::new(format!("failed to open disk: {}", e)))?;
+        // Virtio block devices (/dev/vda, /dev/vdb, ...)
+        for disk in &config.disks {
+            let blk = BlockBackend::new_with_mode(&disk.path, disk.read_only, disk.ephemeral)
+                .map_err(|e| VzError::new(format!("failed to open disk '{}': {}", disk.path, e)))?;
             let spi = VIRTIO_SPI_BASE + virtio_idx;
             let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
             bus.add(
@@ -212,8 +214,31 @@ impl KvmVm {
             virtio_idx += 1;
         }
 
-        // Virtio net
-        if let Some(net_fd) = config.network_fd {
+        // Virtio net (native TAP L2 NIC or proxy socketpair)
+        if let Some(ref tap_iface) = config.network_tap {
+            let mac = config
+                .network_mac
+                .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            let net = NetBackend::new_tap(tap_iface, mac).map_err(|e| {
+                VzError::new(format!(
+                    "failed to attach TAP interface '{}': {}",
+                    tap_iface, e
+                ))
+            })?;
+            let spi = VIRTIO_SPI_BASE + virtio_idx;
+            let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
+            bus.add(
+                base,
+                VIRTIO_MMIO_SIZE,
+                Box::new(VirtioMmioDevice::new(
+                    Box::new(net),
+                    spi,
+                    vm_fd.clone(),
+                    mem.clone(),
+                )),
+            );
+            virtio_idx += 1;
+        } else if let Some(net_fd) = config.network_fd {
             let mac = config
                 .network_mac
                 .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);

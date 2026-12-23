@@ -11,6 +11,13 @@ use crate::serial::VirtioConsoleSerialPort;
 use crate::socket::VirtioSocketDevice;
 use crate::storage::StorageDevice;
 
+#[derive(Debug, Clone)]
+pub(crate) struct DiskConfig {
+    pub path: String,
+    pub read_only: bool,
+    pub ephemeral: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ConfigData {
     pub cpu_count: usize,
@@ -20,10 +27,9 @@ pub(crate) struct ConfigData {
     pub command_line: String,
     pub serial_read_fd: Option<RawFd>,
     pub serial_write_fd: Option<RawFd>,
-    pub disk_path: Option<String>,
-    pub disk_read_only: bool,
-    pub disk_ephemeral: bool,
+    pub disks: Vec<DiskConfig>,
     pub network_fd: Option<RawFd>,
+    pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
     pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
@@ -48,10 +54,9 @@ impl VirtualMachineConfiguration {
                     .unwrap_or_default(),
                 serial_read_fd: None,
                 serial_write_fd: None,
-                disk_path: None,
-                disk_read_only: false,
-                disk_ephemeral: false,
+                disks: Vec::new(),
                 network_fd: None,
+                network_tap: None,
                 network_mac: None,
                 has_socket: false,
                 mounts: Vec::new(),
@@ -85,11 +90,16 @@ impl VirtualMachineConfiguration {
     }
 
     pub fn set_storage_devices(&self, devices: &[&dyn StorageDevice]) {
-        if let Some(device) = devices.first() {
-            let mut inner = self.inner.borrow_mut();
-            inner.disk_path = device.get_disk_path().map(|s| s.to_string());
-            inner.disk_read_only = device.get_read_only();
-            inner.disk_ephemeral = device.get_ephemeral();
+        let mut inner = self.inner.borrow_mut();
+        inner.disks.clear();
+        for device in devices {
+            if let Some(path) = device.get_disk_path() {
+                inner.disks.push(DiskConfig {
+                    path: path.to_string(),
+                    read_only: device.get_read_only(),
+                    ephemeral: device.get_ephemeral(),
+                });
+            }
         }
     }
 
@@ -97,6 +107,7 @@ impl VirtualMachineConfiguration {
         if let Some(device) = devices.first() {
             let mut inner = self.inner.borrow_mut();
             inner.network_fd = device.fd;
+            inner.network_tap = device.tap.clone();
             let mac = device.mac_bytes();
             if mac != [0; 6] {
                 inner.network_mac = Some(mac);

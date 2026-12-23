@@ -19,7 +19,9 @@ pub use directory_sharing::{SharedDirectory, VirtioFileSystemDevice};
 pub use entropy::VirtioEntropyDevice;
 pub use error::{Result, VzError};
 pub use memory_balloon::VirtioMemoryBalloonDevice;
-pub use network::{FileHandleNetworkAttachment, MACAddress, VirtioNetworkDevice};
+pub use network::{
+    FileHandleNetworkAttachment, MACAddress, TapNetworkAttachment, VirtioNetworkDevice,
+};
 pub use serial::{FileHandleSerialAttachment, VirtioConsoleSerialPort};
 pub use socket::VirtioSocketDevice;
 pub use storage::{

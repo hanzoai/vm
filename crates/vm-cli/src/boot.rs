@@ -24,7 +24,7 @@ pub(crate) fn clone_file(src: &str, dst: &str) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub(crate) use vm::clone_file;
 
-use vm::{MountConfig, PortMapping, Sandbox};
+use vm::{DiskConfig, MountConfig, PortMapping, Sandbox, TapConfig};
 
 use crate::assets;
 use crate::cli::VmArgs;
@@ -59,7 +59,10 @@ pub(crate) struct Plan {
     pub cpus: usize,
     pub memory: u64,
     pub disk_size: u64,
+    pub no_copy_rootfs: bool,
+    pub extra_disks: Vec<DiskConfig>,
     pub proxy_config: Option<vm_proxy::config::ProxyConfig>,
+    pub net_tap: Option<TapConfig>,
     pub zt_plan: Option<ZtPlan>,
     pub verbose: bool,
     pub forwards: Vec<PortMapping>,
@@ -132,12 +135,39 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     trace_boot("plan start");
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
-    let disk_size = vm.disk_size.or(cfg.disk_size).unwrap_or(4096);
+    let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
+    let no_copy_rootfs = vm.no_copy_rootfs;
     let allow_net = vm.allow_net || cfg.allow_net.unwrap_or(false);
     let allow_host_writes = vm.allow_host_writes || cfg.allow_host_writes.unwrap_or(false);
+    let allow_absolute_mounts = vm.allow_absolute_mounts;
     let verbose = vm.verbose;
 
+    let net_tap = match vm.net_tap.as_deref().or(cfg.net_tap.as_deref()) {
+        Some(spec) => Some(
+            parse_tap_spec(spec).with_context(|| format!("invalid --net-tap spec: '{spec}'"))?,
+        ),
+        None => None,
+    };
     let (proxy_config, zt_plan) = build_network_plan(vm, cfg, allow_net)?;
+    if net_tap.is_some() && proxy_config.is_some() {
+        bail!("--net-tap cannot be combined with --allow-net or --zt");
+    }
+
+    // Merge secondary disks: CLI flags + config file
+    let mut disk_strs: Vec<&str> = vm.disk.iter().map(|s| s.as_str()).collect();
+    if let Some(ref cfg_disks) = cfg.disks {
+        for d in cfg_disks {
+            disk_strs.push(d.as_str());
+        }
+    }
+    let mut extra_disks = Vec::with_capacity(disk_strs.len());
+    for s in &disk_strs {
+        let dc = parse_disk_spec(s).with_context(|| format!("invalid --disk spec: '{s}'"))?;
+        if !std::path::Path::new(&dc.path).exists() {
+            bail!("attached disk not found at {}", dc.path);
+        }
+        extra_disks.push(dc);
+    }
 
     // Merge port forwards: CLI flags + config file
     let mut port_strs: Vec<&str> = vm.port.iter().map(|s| s.as_str()).collect();
@@ -167,7 +197,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     }
 
     if !mounts.is_empty() {
-        validate_mounts(&mounts, allow_host_writes)?;
+        validate_mounts(&mounts, allow_host_writes, allow_absolute_mounts)?;
     }
 
     let data_dir = vm::default_data_dir();
@@ -244,7 +274,20 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         }
     };
 
-    validate_source_size(&source, cas_index.is_some(), disk_size)?;
+    let disk_size = if no_copy_rootfs {
+        anyhow::ensure!(
+            cas_index.is_none(),
+            "--no-copy-rootfs cannot be used with a CAS checkpoint"
+        );
+        match explicit_disk_size {
+            Some(mb) => mb,
+            None => std::fs::metadata(&source)?.len().div_ceil(MIB).max(1),
+        }
+    } else {
+        let mb = explicit_disk_size.unwrap_or(4096);
+        validate_source_size(&source, cas_index.is_some(), mb)?;
+        mb
+    };
     trace_boot("plan done (config + assets checked)");
     Ok(Plan {
         source_rootfs: source,
@@ -254,7 +297,10 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         cpus,
         memory,
         disk_size,
+        no_copy_rootfs,
+        extra_disks,
         proxy_config,
+        net_tap,
         zt_plan,
         verbose,
         forwards,
@@ -305,7 +351,18 @@ pub(crate) fn prepare_vm_with_persist(
     // Ephemeral Linux runs avoid copying the entire rootfs into /dev/shm:
     //   - aarch64 (vm-linux): mounts source_rootfs directly with in-memory 4 KiB CoW overlay
     //   - x86_64 (vm-ch): creates a 256 KiB qcow2 v3 thin overlay backed by source_rootfs
-    if plan.cas_index.is_none() {
+    if plan.no_copy_rootfs {
+        anyhow::ensure!(
+            !persist,
+            "--no-copy-rootfs cannot be combined with --persist"
+        );
+        anyhow::ensure!(
+            plan.cas_index.is_none(),
+            "--no-copy-rootfs cannot be used with a CAS checkpoint"
+        );
+        work_rootfs = plan.source_rootfs.clone();
+        skip_resize = true;
+    } else if plan.cas_index.is_none() {
         if persist && std::path::Path::new(&work_rootfs).exists() {
             stamp::require(&work_rootfs, &format!("persistent disk {}", work_rootfs))?;
             if verbose {
@@ -530,14 +587,26 @@ pub(crate) fn build_sandbox(
     let mut builder = Sandbox::builder()
         .kernel(&prepared.kernel_path)
         .rootfs(&prepared.work_rootfs)
+        .rootfs_read_only(prepared.no_copy_rootfs)
         .cpus(prepared.cpus)
         .memory_mb(prepared.memory)
         .console(console)
         .verbose(prepared.verbose)
         .sync_disk(!prepared.discard_disk);
 
-    if let Some(fd) = network_fd {
+    for disk in &prepared.extra_disks {
+        builder = builder.disk(disk.clone());
+    }
+
+    if let Some(ref tap) = prepared.net_tap {
+        builder = builder.network_tap(tap.clone());
+    } else if let Some(fd) = network_fd {
         builder = builder.network_fd(fd);
+        if let Some(ref proxy) = prepared.proxy_config {
+            if proxy.guest_cidr != vm_proxy::GuestCidr::DEFAULT {
+                builder = builder.guest_cidr(proxy.guest_cidr.to_string());
+            }
+        }
     }
 
     if let Some(uri) = nbd_uri {
@@ -734,6 +803,10 @@ fn build_network_plan(
 
     let mut proxy = cfg.to_proxy_config()?;
 
+    if let Some(ref cidr) = vm.guest_cidr {
+        proxy.guest_cidr = vm_proxy::GuestCidr::parse(cidr).map_err(|e| anyhow::anyhow!(e))?;
+    }
+
     if let Some(resolver) = vm.dns_resolver {
         proxy.dns_resolver = resolver;
     }
@@ -867,19 +940,36 @@ fn parse_mount_spec(s: &str) -> Result<MountConfig> {
     parse_mount_parts(&host_path, guest, mode)
 }
 
-fn validate_mounts(mounts: &[MountConfig], allow_host_writes: bool) -> Result<()> {
+fn validate_mounts(
+    mounts: &[MountConfig],
+    allow_host_writes: bool,
+    allow_absolute_mounts: bool,
+) -> Result<()> {
+    if allow_absolute_mounts {
+        return validate_mounts_policy(mounts, allow_host_writes, true, std::path::Path::new("/"));
+    }
     let cwd = std::env::current_dir().context("failed to determine current working directory")?;
     let cwd =
         std::fs::canonicalize(&cwd).context("failed to canonicalize current working directory")?;
-    validate_mounts_with_cwd(mounts, allow_host_writes, &cwd)
+    validate_mounts_policy(mounts, allow_host_writes, false, &cwd)
 }
 
+#[cfg(test)]
 fn validate_mounts_with_cwd(
     mounts: &[MountConfig],
     allow_host_writes: bool,
     cwd: &std::path::Path,
 ) -> Result<()> {
-    if cwd == std::path::Path::new("/") {
+    validate_mounts_policy(mounts, allow_host_writes, false, cwd)
+}
+
+fn validate_mounts_policy(
+    mounts: &[MountConfig],
+    allow_host_writes: bool,
+    allow_absolute_mounts: bool,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    if !allow_absolute_mounts && cwd == std::path::Path::new("/") {
         bail!(
             "cannot use mounts when the current working directory is '/'. \
              Change to a project directory first."
@@ -893,7 +983,7 @@ fn validate_mounts_with_cwd(
             bail!("mounting '/' as a host path is not allowed. Mount a specific subdirectory instead.");
         }
 
-        if !host.starts_with(cwd) {
+        if !allow_absolute_mounts && !host.starts_with(cwd) {
             bail!(
                 "mount host path '{}' is outside the current working directory '{}'. \
                  Only paths within CWD can be mounted.",
@@ -913,6 +1003,67 @@ fn validate_mounts_with_cwd(
     }
 
     Ok(())
+}
+
+/// Parse `--disk PATH[:ro|:rw]` (default mode: `rw`).
+pub(crate) fn parse_disk_spec(s: &str) -> Result<DiskConfig> {
+    let (path, read_only) = match s.rsplit_once(':') {
+        Some((p, mode)) if !mode.contains('/') => match mode {
+            "ro" => (p, true),
+            "rw" => (p, false),
+            other => bail!("invalid disk mode '{other}': expected 'ro' or 'rw'"),
+        },
+        _ => (s, false),
+    };
+    if path.is_empty() {
+        bail!("disk path cannot be empty");
+    }
+    Ok(DiskConfig {
+        path: path.to_string(),
+        read_only,
+    })
+}
+
+/// Parse `--net-tap IFACE[:MAC]` where `IFACE` is a Linux TAP device name (<=15 bytes)
+/// and optional `MAC` is a unicast colon-separated 6-byte hardware address.
+pub(crate) fn parse_tap_spec(s: &str) -> Result<TapConfig> {
+    let (iface, mac_str) = match s.split_once(':') {
+        Some((i, m)) => (i, Some(m)),
+        None => (s, None),
+    };
+    if iface.is_empty() || iface.len() >= 16 {
+        bail!("TAP interface name '{iface}' must be 1..=15 bytes");
+    }
+    if iface.bytes().any(|b| !b.is_ascii_graphic() || b == b'/') {
+        bail!("invalid characters in TAP interface name '{iface}'");
+    }
+    let mac = match mac_str {
+        Some(m) => Some(parse_mac_address(m)?),
+        None => None,
+    };
+    Ok(TapConfig {
+        iface: iface.to_string(),
+        mac,
+    })
+}
+
+fn parse_mac_address(s: &str) -> Result<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        bail!("invalid MAC address '{s}': expected 6 colon-separated hex octets");
+    }
+    let mut bytes = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 {
+            bail!("invalid MAC octet '{part}' in '{s}'");
+        }
+        bytes[i] = u8::from_str_radix(part, 16)
+            .with_context(|| format!("invalid hex octet '{part}' in MAC '{s}'"))?;
+    }
+    if bytes == [0; 6] || (bytes[0] & 0x01) != 0 {
+        bail!("MAC address '{s}' must be a non-zero unicast address");
+    }
+    Ok(bytes)
 }
 
 /// Parse `NAME=ENV_VAR@host1,host2` into (name, from, hosts).
@@ -1180,5 +1331,142 @@ mod tests {
         let (proxy, zt_plan) = build_network_plan(&vm, &cfg, false).unwrap();
         assert!(proxy.is_none());
         assert!(zt_plan.is_none());
+    }
+
+    #[test]
+    fn parse_disk_spec_handles_modes_and_rejects_bad_input() {
+        let d1 = parse_disk_spec("/var/lib/hanzo/data.raw").unwrap();
+        assert_eq!(d1.path, "/var/lib/hanzo/data.raw");
+        assert!(!d1.read_only);
+
+        let d2 = parse_disk_spec("/var/lib/hanzo/data.raw:ro").unwrap();
+        assert_eq!(d2.path, "/var/lib/hanzo/data.raw");
+        assert!(d2.read_only);
+
+        let d3 = parse_disk_spec("/dev/nvme0n1p3:rw").unwrap();
+        assert_eq!(d3.path, "/dev/nvme0n1p3");
+        assert!(!d3.read_only);
+
+        assert!(parse_disk_spec(":ro").is_err());
+        assert!(parse_disk_spec("/var/lib/hanzo/data.raw:bogus").is_err());
+    }
+
+    #[test]
+    fn parse_tap_spec_validates_iface_and_mac() {
+        let t1 = parse_tap_spec("tap-k3s0").unwrap();
+        assert_eq!(t1.iface, "tap-k3s0");
+        assert_eq!(t1.mac, None);
+
+        let t2 = parse_tap_spec("tap-k3s0:02:aa:bb:cc:dd:ee").unwrap();
+        assert_eq!(t2.iface, "tap-k3s0");
+        assert_eq!(t2.mac, Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]));
+
+        assert!(parse_tap_spec("").is_err());
+        assert!(parse_tap_spec("this-iface-name-is-way-too-long").is_err());
+        assert!(parse_tap_spec("tap0:01:00:00:00:00:01").is_err()); // multicast
+        assert!(parse_tap_spec("tap0:00:00:00:00:00:00").is_err()); // all-zero
+        assert!(parse_tap_spec("tap0:02:aa:bb").is_err()); // too short
+    }
+
+    #[test]
+    fn allow_absolute_mounts_permits_host_paths_but_still_enforces_root_and_rw_guards() {
+        let mounts = vec![MountConfig {
+            host_path: "/var/lib/hanzo/tls".to_string(),
+            guest_path: "/etc/hanzo/tls".to_string(),
+            read_only: true,
+        }];
+        let cwd = std::path::Path::new("/srv/app");
+        assert!(validate_mounts_policy(&mounts, false, false, cwd).is_err());
+        assert!(validate_mounts_policy(&mounts, false, true, cwd).is_ok());
+        assert!(validate_mounts_policy(&mounts, false, true, std::path::Path::new("/")).is_ok());
+
+        // Still refuses mounting host root '/'
+        let root_mount = vec![MountConfig {
+            host_path: "/".to_string(),
+            guest_path: "/host".to_string(),
+            read_only: true,
+        }];
+        assert!(validate_mounts_policy(&root_mount, false, true, cwd).is_err());
+
+        // Still requires --allow-host-writes for :rw mounts
+        let rw_mount = vec![MountConfig {
+            host_path: "/var/lib/hanzo/data".to_string(),
+            guest_path: "/var/lib/data".to_string(),
+            read_only: false,
+        }];
+        assert!(validate_mounts_policy(&rw_mount, false, true, cwd).is_err());
+        assert!(validate_mounts_policy(&rw_mount, true, true, cwd).is_ok());
+    }
+
+    #[test]
+    fn no_copy_rootfs_uses_golden_image_directly_and_rejects_persist() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("Image");
+        let root = dir.path().join("golden.ext4");
+        let extra = dir.path().join("data.raw");
+        std::fs::write(&kernel, "synthetic kernel").unwrap();
+        std::fs::write(&root, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&extra, vec![0u8; 1024 * 1024]).unwrap();
+        stamp::grant(root.to_str().unwrap()).unwrap();
+
+        let parsed = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--no-copy-rootfs",
+            "--disk",
+            &format!("{}:rw", extra.display()),
+            "--net-tap",
+            "tap-k3s0:02:11:22:33:44:55",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        let p = plan(&vm, &Config::default(), None).unwrap();
+        assert!(p.no_copy_rootfs);
+        assert_eq!(p.extra_disks.len(), 1);
+        assert!(!p.extra_disks[0].read_only);
+        assert_eq!(p.net_tap.as_ref().unwrap().iface, "tap-k3s0");
+
+        let prepared = prepare_vm_with_persist(p, true, None).unwrap();
+        assert_eq!(prepared.work_rootfs, root.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&prepared.instance_dir);
+
+        // --no-copy-rootfs + --persist is rejected
+        let p2 = plan(&vm, &Config::default(), None).unwrap();
+        let err = prepare_vm_with_persist(p2, false, Some("node1"))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("--no-copy-rootfs"));
+    }
+
+    #[test]
+    fn custom_guest_cidr_propagates_to_proxy_plan() {
+        use clap::Parser;
+        let parsed = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--allow-net",
+            "--guest-cidr",
+            "172.28.40.0/24",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        let (proxy, _) = build_network_plan(&vm, &Config::default(), true).unwrap();
+        let proxy = proxy.expect("proxy config present");
+        assert_eq!(proxy.guest_cidr.to_string(), "172.28.40.0/24");
+        assert_eq!(
+            proxy.guest_cidr.gateway_ip(),
+            std::net::Ipv4Addr::new(172, 28, 40, 1)
+        );
     }
 }

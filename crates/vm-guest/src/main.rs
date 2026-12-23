@@ -331,7 +331,47 @@ mod guest {
     // virtio-net device is present (--allow-net proxy), eth0 gets the static
     // proxy address. When an initramfs configured it already, this is a no-op.
 
-    /// Static proxy network: 10.0.0.2/24, gateway + DNS at 10.0.0.1.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum GuestNetMode {
+        /// Host-managed L2 TAP NIC (`hanzo.net=tap`): bring link up and let guest/DHCP/CNI assign L3.
+        Tap,
+        /// `vm-proxy` virtual network: static guest IP `.2` and gateway/DNS `.1` inside CIDR.
+        Proxy { guest_cidr: String, gateway: String },
+    }
+
+    pub(crate) fn parse_guest_net_cmdline(cmdline: &str) -> GuestNetMode {
+        for tok in cmdline.split_whitespace() {
+            if tok == "hanzo.net=tap" {
+                return GuestNetMode::Tap;
+            }
+            if let Some(cidr) = tok.strip_prefix("hanzo.guest_cidr=") {
+                if let Some((ip_str, prefix_str)) = cidr.split_once('/') {
+                    if let (Ok(ip), Ok(prefix)) = (
+                        ip_str.parse::<std::net::Ipv4Addr>(),
+                        prefix_str.parse::<u8>(),
+                    ) {
+                        if (1..=30).contains(&prefix) {
+                            let mask = u32::MAX << (32 - prefix);
+                            let base = u32::from(ip) & mask;
+                            let gw = std::net::Ipv4Addr::from(base + 1);
+                            let guest = std::net::Ipv4Addr::from(base + 2);
+                            return GuestNetMode::Proxy {
+                                guest_cidr: format!("{guest}/{prefix}"),
+                                gateway: gw.to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        // RFC 6598 default (100.64.250.0/24): never collides with RFC 1918 LANs.
+        GuestNetMode::Proxy {
+            guest_cidr: "100.64.250.2/24".to_string(),
+            gateway: "100.64.250.1".to_string(),
+        }
+    }
+
+    /// Configure `eth0` from `/proc/cmdline` (`hanzo.net=tap` or `hanzo.guest_cidr=...`).
     fn configure_eth0() {
         let ip = |args: &[&str]| {
             let _ = Command::new("ip")
@@ -340,10 +380,23 @@ mod guest {
                 .stderr(Stdio::null())
                 .status();
         };
-        ip(&["addr", "add", "10.0.0.2/24", "dev", "eth0"]);
-        ip(&["link", "set", "eth0", "up"]);
-        ip(&["route", "add", "default", "via", "10.0.0.1"]);
-        let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.0.1\n");
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        match parse_guest_net_cmdline(&cmdline) {
+            GuestNetMode::Tap => {
+                ip(&["link", "set", "eth0", "up"]);
+                eprintln!("vm-guest: eth0 link up (tap mode)");
+            }
+            GuestNetMode::Proxy {
+                guest_cidr,
+                gateway,
+            } => {
+                ip(&["addr", "add", &guest_cidr, "dev", "eth0"]);
+                ip(&["link", "set", "eth0", "up"]);
+                ip(&["route", "add", "default", "via", &gateway]);
+                let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {gateway}\n"));
+                eprintln!("vm-guest: eth0 configured ({guest_cidr} via {gateway})");
+            }
+        }
     }
 
     fn setup_networking() {
@@ -382,7 +435,6 @@ mod guest {
                 eprintln!("vm-guest: network already configured (by initramfs)");
             } else {
                 configure_eth0();
-                eprintln!("vm-guest: eth0 configured (10.0.0.2 via 10.0.0.1)");
             }
         }
     }
@@ -1921,6 +1973,28 @@ mod guest {
             for cid in [0, 1, 3, 4, u32::MAX] {
                 assert!(!SockaddrVm::new(5000, cid).is_host(FULL), "cid {cid}");
             }
+        }
+
+        #[test]
+        fn guest_net_cmdline_defaults_to_rfc6598_and_parses_custom_and_tap() {
+            assert_eq!(
+                parse_guest_net_cmdline("root=/dev/vda rw quiet"),
+                GuestNetMode::Proxy {
+                    guest_cidr: "100.64.250.2/24".into(),
+                    gateway: "100.64.250.1".into(),
+                }
+            );
+            assert_eq!(
+                parse_guest_net_cmdline("root=/dev/vda hanzo.guest_cidr=172.28.40.0/24 quiet"),
+                GuestNetMode::Proxy {
+                    guest_cidr: "172.28.40.2/24".into(),
+                    gateway: "172.28.40.1".into(),
+                }
+            );
+            assert_eq!(
+                parse_guest_net_cmdline("root=/dev/vda hanzo.net=tap quiet"),
+                GuestNetMode::Tap
+            );
         }
 
         #[test]
