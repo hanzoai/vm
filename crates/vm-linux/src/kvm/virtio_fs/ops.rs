@@ -223,12 +223,13 @@ impl VirtioFsBackend {
         let node = inodes.node(nodeid)?;
         let path = handle_path(&node);
 
-        if has(FATTR_MODE) {
-            check(unsafe { libc::chmod(path.as_ptr(), req.mode as libc::mode_t) })?;
-        }
-        if has(FATTR_UID | FATTR_GID) {
-            let uid = if has(FATTR_UID) { req.uid } else { u32::MAX };
-            let gid = if has(FATTR_GID) { req.gid } else { u32::MAX };
+        // Setting what is already set succeeds, also for a file whose owner the
+        // host would not let us act for. The owner comes first: changing it
+        // clears the set-user-ID bit.
+        let now = node.metadata()?;
+        let uid = if has(FATTR_UID) { req.uid } else { now.uid() };
+        let gid = if has(FATTR_GID) { req.gid } else { now.gid() };
+        if (uid, gid) != (now.uid(), now.gid()) {
             check(unsafe {
                 libc::fchownat(
                     node.as_raw_fd(),
@@ -238,6 +239,9 @@ impl VirtioFsBackend {
                     libc::AT_EMPTY_PATH,
                 )
             })?;
+        }
+        if has(FATTR_MODE) && req.mode & 0o7777 != node.metadata()?.mode() & 0o7777 {
+            check(unsafe { libc::chmod(path.as_ptr(), req.mode & 0o7777) })?;
         }
         if has(FATTR_SIZE) {
             let size = req.size as libc::off_t;
@@ -610,7 +614,11 @@ impl VirtioFsBackend {
         let req: FuseFsyncIn = take(reader)?;
         let fhs = self.fhs.lock().unwrap();
         let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
-        file.sync_all()?;
+        if req.fsync_flags & FUSE_FSYNC_FDATASYNC != 0 {
+            file.sync_data()?;
+        } else {
+            file.sync_all()?;
+        }
         Ok(0)
     }
 

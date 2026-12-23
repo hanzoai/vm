@@ -485,6 +485,24 @@ fn forgotten_files_leave_nothing_behind() {
 }
 
 #[test]
+fn owner_and_mode_set_together_both_hold() {
+    let g = Guest::new();
+    let id = g.create(ROOT, "tool", "x").unwrap();
+    let was = g.getattr(id).unwrap();
+    let req = FuseSetattrIn {
+        valid: FATTR_MODE | FATTR_UID | FATTR_GID,
+        mode: 0o4755,
+        uid: was.uid,
+        gid: was.gid,
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        g.call(FUSE_SETATTR, id, &bytes(&req)).unwrap();
+        assert_eq!(g.getattr(id).unwrap().mode & 0o7777, 0o4755);
+    }
+}
+
+#[test]
 fn special_files() {
     let g = Guest::new();
     let make = |name: &str, mode: u32| {

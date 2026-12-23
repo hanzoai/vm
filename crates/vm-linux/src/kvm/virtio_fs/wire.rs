@@ -183,6 +183,7 @@ pub(super) const FATTR_GID: u32 = 1 << 2;
 pub(super) const FATTR_SIZE: u32 = 1 << 3;
 pub(super) const FATTR_ATIME: u32 = 1 << 4;
 pub(super) const FATTR_MTIME: u32 = 1 << 5;
+pub(super) const FUSE_FSYNC_FDATASYNC: u32 = 1;
 pub(super) const FATTR_FH: u32 = 1 << 6;
 pub(super) const FATTR_ATIME_NOW: u32 = 1 << 7;
 pub(super) const FATTR_MTIME_NOW: u32 = 1 << 8;
