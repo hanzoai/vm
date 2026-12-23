@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `vm-linux`: a file in a shared directory stays itself after it is renamed,
+  linked, replaced or deleted while open. Before, a guest could read or write a
+  different file than the one it had opened by name. Links, pipes, sockets and
+  `fallocate` work in a share. The host needs Linux 5.6.
+
 ## 2.2.2
 
 - Every cloud-hypervisor VM has its own guest CID. They all had CID 3. The

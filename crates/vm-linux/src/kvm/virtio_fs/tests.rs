@@ -1,0 +1,627 @@
+//! The FUSE messages a guest sends, against a real directory.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+use super::inodes::ROOT;
+use super::wire::*;
+use super::{DescSpan, VirtioFsBackend};
+
+const ASK: u64 = 0x1000;
+const REPLY: u64 = 0x8_0000;
+
+struct Guest {
+    mem: GuestMemoryMmap,
+    fs: VirtioFsBackend,
+    dir: PathBuf,
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn bytes<T: Copy>(v: &T) -> Vec<u8> {
+    unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+        .to_vec()
+}
+
+fn parse<T: Copy + Default>(b: &[u8]) -> T {
+    assert!(b.len() >= std::mem::size_of::<T>());
+    unsafe { std::ptr::read_unaligned(b.as_ptr().cast()) }
+}
+
+fn cstr(name: &str) -> Vec<u8> {
+    [name.as_bytes(), b"\0"].concat()
+}
+
+type Reply<T> = Result<T, i32>;
+
+impl Guest {
+    fn new() -> Self {
+        Self::with(false)
+    }
+
+    fn with(read_only: bool) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("virtio-fs-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Guest {
+            mem: GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap(),
+            fs: VirtioFsBackend::new("t", dir.to_str().unwrap(), read_only).unwrap(),
+            dir,
+        }
+    }
+
+    fn call(&self, opcode: u32, nodeid: u64, body: &[u8]) -> Reply<Vec<u8>> {
+        let head = FuseInHeader {
+            len: (std::mem::size_of::<FuseInHeader>() + body.len()) as u32,
+            opcode,
+            unique: 7,
+            nodeid,
+            ..Default::default()
+        };
+        let ask = [bytes(&head), body.to_vec()].concat();
+        self.mem.write_slice(&ask, GuestAddress(ASK)).unwrap();
+        let spans = [
+            DescSpan {
+                addr: ASK,
+                len: ask.len() as u32,
+                writable: false,
+            },
+            DescSpan {
+                addr: REPLY,
+                len: 0x4_0000,
+                writable: true,
+            },
+        ];
+        let len = self.fs.handle_request(&self.mem, &spans) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; len];
+        self.mem.read_slice(&mut out, GuestAddress(REPLY)).unwrap();
+        let head: FuseOutHeader = parse(&out);
+        assert_eq!((head.len as usize, head.unique), (len, 7));
+        match head.error {
+            0 => Ok(out.split_off(std::mem::size_of::<FuseOutHeader>())),
+            e => Err(-e),
+        }
+    }
+
+    fn entry(&self, opcode: u32, nodeid: u64, body: &[u8]) -> Reply<FuseEntryOut> {
+        self.call(opcode, nodeid, body).map(|b| parse(&b))
+    }
+
+    fn lookup(&self, dir: u64, name: &str) -> Reply<u64> {
+        self.entry(FUSE_LOOKUP, dir, &cstr(name)).map(|e| e.nodeid)
+    }
+
+    fn mkdir(&self, dir: u64, name: &str) -> Reply<u64> {
+        let req = FuseMkdirIn {
+            mode: 0o755,
+            umask: 0,
+        };
+        self.entry(FUSE_MKDIR, dir, &[bytes(&req), cstr(name)].concat())
+            .map(|e| e.nodeid)
+    }
+
+    /// Create `name` holding `text`, close it and return its nodeid.
+    fn create(&self, dir: u64, name: &str, text: &str) -> Reply<u64> {
+        let (id, fh) = self.create_open(dir, name, libc::O_RDWR)?;
+        self.write(fh, text)?;
+        self.release(fh);
+        Ok(id)
+    }
+
+    fn create_open(&self, dir: u64, name: &str, flags: i32) -> Reply<(u64, u64)> {
+        let req = FuseCreateIn {
+            flags: flags as u32,
+            mode: 0o644,
+            ..Default::default()
+        };
+        let out = self.call(FUSE_CREATE, dir, &[bytes(&req), cstr(name)].concat())?;
+        let open: FuseOpenOut = parse(&out[std::mem::size_of::<FuseEntryOut>()..]);
+        Ok((parse::<FuseEntryOut>(&out).nodeid, open.fh))
+    }
+
+    fn open(&self, id: u64, flags: i32) -> Reply<u64> {
+        let req = FuseOpenIn {
+            flags: flags as u32,
+            unused: 0,
+        };
+        self.call(FUSE_OPEN, id, &bytes(&req))
+            .map(|b| parse::<FuseOpenOut>(&b).fh)
+    }
+
+    fn release(&self, fh: u64) {
+        let req = FuseReleaseIn {
+            fh,
+            ..Default::default()
+        };
+        self.call(FUSE_RELEASE, 0, &bytes(&req)).unwrap();
+    }
+
+    fn write(&self, fh: u64, text: &str) -> Reply<()> {
+        let req = FuseWriteIn {
+            fh,
+            size: text.len() as u32,
+            ..Default::default()
+        };
+        self.call(FUSE_WRITE, 0, &[bytes(&req), text.into()].concat())
+            .map(drop)
+    }
+
+    fn read_fh(&self, fh: u64) -> String {
+        let req = FuseReadIn {
+            fh,
+            size: 4096,
+            ..Default::default()
+        };
+        String::from_utf8(self.call(FUSE_READ, 0, &bytes(&req)).unwrap()).unwrap()
+    }
+
+    fn read(&self, id: u64) -> Reply<String> {
+        let fh = self.open(id, libc::O_RDONLY)?;
+        let text = self.read_fh(fh);
+        self.release(fh);
+        Ok(text)
+    }
+
+    /// Replace the contents, as `>` does.
+    fn overwrite(&self, id: u64, text: &str) -> Reply<()> {
+        let fh = self.open(id, libc::O_WRONLY | libc::O_TRUNC)?;
+        self.write(fh, text)?;
+        self.release(fh);
+        Ok(())
+    }
+
+    fn getattr(&self, id: u64) -> Reply<FuseAttr> {
+        self.call(FUSE_GETATTR, id, &bytes(&FuseGetattrIn::default()))
+            .map(|b| parse::<FuseAttrOut>(&b).attr)
+    }
+
+    fn rename(&self, from: (u64, &str), to: (u64, &str), flags: u32) -> Reply<()> {
+        let req = FuseRename2In {
+            newdir: to.0,
+            flags,
+            padding: 0,
+        };
+        let body = [bytes(&req), cstr(from.1), cstr(to.1)].concat();
+        self.call(FUSE_RENAME2, from.0, &body).map(drop)
+    }
+
+    fn link(&self, id: u64, dir: u64, name: &str) -> Reply<u64> {
+        let body = [bytes(&FuseLinkIn { oldnodeid: id }), cstr(name)].concat();
+        self.entry(FUSE_LINK, dir, &body).map(|e| e.nodeid)
+    }
+
+    fn unlink(&self, dir: u64, name: &str) -> Reply<()> {
+        self.call(FUSE_UNLINK, dir, &cstr(name)).map(drop)
+    }
+
+    fn forget(&self, id: u64, nlookup: u64) {
+        self.call(FUSE_FORGET, id, &bytes(&FuseForgetIn { nlookup }))
+            .unwrap();
+    }
+
+    fn host(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(name)).unwrap()
+    }
+
+    fn known(&self) -> usize {
+        self.fs.inodes.lock().unwrap().len()
+    }
+}
+
+#[test]
+fn a_renamed_file_is_still_itself() {
+    let g = Guest::new();
+    let first = g.create(ROOT, "t", "first").unwrap();
+    g.rename((ROOT, "t"), (ROOT, "f"), 0).unwrap();
+    let second = g.create(ROOT, "t", "second").unwrap();
+    assert_ne!(first, second);
+    assert_eq!(g.read(first).unwrap(), "first");
+    assert_eq!(g.read(second).unwrap(), "second");
+
+    // How a database recycles a log segment: rename it, then write it under its new name.
+    g.rename((ROOT, "f"), (ROOT, "wal2"), 0).unwrap();
+    g.overwrite(first, "wrote-to-wal2").unwrap();
+    assert_eq!(g.host("wal2"), "wrote-to-wal2");
+    assert_eq!(g.host("t"), "second");
+}
+
+#[test]
+fn files_in_a_renamed_directory_stay_reachable() {
+    let g = Guest::new();
+    let part = g.mkdir(ROOT, "tmp_part").unwrap();
+    let deep = g.mkdir(part, "deep").unwrap();
+    let data = g.create(deep, "data.bin", "rows").unwrap();
+    g.rename((ROOT, "tmp_part"), (ROOT, "part"), 0).unwrap();
+    let other = g.mkdir(ROOT, "tmp_part").unwrap();
+    let other = g.mkdir(other, "deep").unwrap();
+    g.create(other, "data.bin", "other rows").unwrap();
+    assert_eq!(g.read(data).unwrap(), "rows");
+    g.create(deep, "more", "x").unwrap();
+    assert_eq!(g.host("part/deep/more"), "x");
+}
+
+#[test]
+fn a_replaced_file_lives_until_the_guest_lets_go() {
+    let g = Guest::new();
+    let (old, fh) = g.create_open(ROOT, "state", libc::O_RDWR).unwrap();
+    g.write(fh, "old").unwrap();
+    let new = g.create(ROOT, "state.tmp", "new").unwrap();
+    g.rename((ROOT, "state.tmp"), (ROOT, "state"), 0).unwrap();
+    assert_eq!(g.read_fh(fh), "old");
+    assert_eq!(g.read(old).unwrap(), "old");
+    assert_eq!(g.read(new).unwrap(), "new");
+    assert_eq!(g.lookup(ROOT, "state").unwrap(), new);
+}
+
+#[test]
+fn a_deleted_open_file_keeps_working() {
+    let g = Guest::new();
+    let (id, fh) = g.create_open(ROOT, "scratch", libc::O_RDWR).unwrap();
+    g.write(fh, "0123456789").unwrap();
+    g.unlink(ROOT, "scratch").unwrap();
+    assert_eq!(g.lookup(ROOT, "scratch"), Err(libc::ENOENT));
+    let attr = g.getattr(id).unwrap();
+    assert_eq!((attr.size, attr.nlink), (10, 0));
+
+    for valid in [FATTR_SIZE | FATTR_FH, FATTR_SIZE] {
+        let req = FuseSetattrIn {
+            valid,
+            fh,
+            size: if valid & FATTR_FH != 0 { 6 } else { 4 },
+            ..Default::default()
+        };
+        g.call(FUSE_SETATTR, id, &bytes(&req)).unwrap();
+        assert_eq!(g.getattr(id).unwrap().size, req.size);
+    }
+    assert_eq!(g.read_fh(fh), "0123");
+    g.release(fh);
+    g.forget(id, 1);
+    assert_eq!(g.known(), 1);
+}
+
+#[test]
+fn a_reused_inode_number_is_a_new_file() {
+    let g = Guest::new();
+    let mut reused = 0;
+    for i in 0..64 {
+        let (a, b) = (format!("a{i}"), format!("b{i}"));
+        std::fs::write(g.dir.join(&a), "old").unwrap();
+        let ino = std::fs::metadata(g.dir.join(&a)).unwrap().ino();
+        let old = g.lookup(ROOT, &a).unwrap();
+        // The host does this, so the guest never hears that `a` has gone.
+        std::fs::remove_file(g.dir.join(&a)).unwrap();
+        std::fs::write(g.dir.join(&b), "new").unwrap();
+        reused += (std::fs::metadata(g.dir.join(&b)).unwrap().ino() == ino) as u32;
+        let new = g.lookup(ROOT, &b).unwrap();
+        assert_eq!(g.read(new).unwrap(), "new");
+        assert_ne!(old, new);
+        assert_eq!(g.read(old), Err(libc::ESTALE));
+    }
+    println!("inode number reused {reused} times of 64");
+}
+
+#[test]
+fn links_of_both_kinds_work() {
+    let g = Guest::new();
+    let dir = g.mkdir(ROOT, "vol-1").unwrap();
+    g.create(dir, "1.dat", "blob").unwrap();
+    let body = [cstr("vol"), cstr("vol-1")].concat();
+    let sym = g.entry(FUSE_SYMLINK, ROOT, &body).unwrap();
+    assert_eq!(sym.attr.mode & libc::S_IFMT, libc::S_IFLNK);
+    assert_eq!(g.call(FUSE_READLINK, sym.nodeid, &[]).unwrap(), b"vol-1");
+    assert_eq!(std::fs::read(g.dir.join("vol/1.dat")).unwrap(), b"blob");
+
+    let file = g.create(ROOT, "a", "shared").unwrap();
+    assert_eq!(g.link(file, dir, "b").unwrap(), file);
+    assert_eq!(g.getattr(file).unwrap().nlink, 2);
+    // Renaming one link onto the other leaves both.
+    g.rename((ROOT, "a"), (dir, "b"), 0).unwrap();
+    assert_eq!(g.lookup(ROOT, "a").unwrap(), file);
+    // Either name may go; the file stays reachable by the other.
+    g.unlink(dir, "b").unwrap();
+    assert_eq!(g.read(file).unwrap(), "shared");
+    g.link(file, dir, "c").unwrap();
+    g.unlink(ROOT, "a").unwrap();
+    assert_eq!(g.read(file).unwrap(), "shared");
+}
+
+#[test]
+fn a_link_cannot_lead_out_of_the_share() {
+    let g = Guest::new();
+    let outside = Guest::new();
+    std::fs::write(outside.dir.join("secret"), "secret").unwrap();
+    let body = [
+        cstr("out"),
+        cstr(outside.dir.join("secret").to_str().unwrap()),
+    ]
+    .concat();
+    let sym = g.entry(FUSE_SYMLINK, ROOT, &body).unwrap().nodeid;
+    assert_eq!(g.open(sym, libc::O_RDONLY), Err(libc::ELOOP));
+    assert_eq!(
+        g.create_open(ROOT, "out", libc::O_RDWR).map(drop),
+        Err(libc::ELOOP)
+    );
+
+    // A directory the guest knows is swapped for a link to one outside.
+    let dir = g.mkdir(ROOT, "d").unwrap();
+    let file = g.create(dir, "secret", "mine").unwrap();
+    std::fs::rename(g.dir.join("d"), g.dir.join("gone")).unwrap();
+    symlink(&outside.dir, g.dir.join("d")).unwrap();
+    assert_eq!(g.read(file), Err(libc::ESTALE));
+    assert_eq!(g.lookup(dir, "secret"), Err(libc::ESTALE));
+    assert_eq!(g.create(dir, "new", "x"), Err(libc::ESTALE));
+    assert!(!outside.dir.join("new").exists());
+
+    for name in ["..", ".", "a/b", ""] {
+        assert_eq!(g.lookup(ROOT, name), Err(libc::EINVAL), "{name:?}");
+    }
+}
+
+#[test]
+fn rename_flags_are_kept() {
+    let g = Guest::new();
+    let a = g.create(ROOT, "a", "A").unwrap();
+    let b = g.create(ROOT, "b", "B").unwrap();
+    let keep = libc::RENAME_NOREPLACE;
+    assert_eq!(g.rename((ROOT, "a"), (ROOT, "b"), keep), Err(libc::EEXIST));
+    assert_eq!((g.host("a"), g.host("b")), ("A".into(), "B".into()));
+    let swap = libc::RENAME_EXCHANGE;
+    g.rename((ROOT, "a"), (ROOT, "b"), swap).unwrap();
+    assert_eq!((g.host("a"), g.host("b")), ("B".into(), "A".into()));
+    g.overwrite(a, "A2").unwrap();
+    g.overwrite(b, "B2").unwrap();
+    assert_eq!((g.host("a"), g.host("b")), ("B2".into(), "A2".into()));
+}
+
+/// Every name in one listing with `size` bytes per request; `each` runs after a request.
+fn list(g: &Guest, dir: u64, plus: bool, size: u32, mut each: impl FnMut(usize)) -> Vec<String> {
+    let fh = parse::<FuseOpenOut>(&g.call(FUSE_OPENDIR, dir, &[0; 8]).unwrap()).fh;
+    let (op, head) = if plus {
+        (FUSE_READDIRPLUS, std::mem::size_of::<FuseEntryOut>())
+    } else {
+        (FUSE_READDIR, 0)
+    };
+    let (mut names, mut offset, mut round) = (Vec::new(), 0, 0);
+    loop {
+        let req = FuseReadIn {
+            fh,
+            offset,
+            size,
+            ..Default::default()
+        };
+        let out = g.call(op, dir, &bytes(&req)).unwrap();
+        assert!(out.len() <= size as usize);
+        if out.is_empty() {
+            break;
+        }
+        let mut pos = 0;
+        while pos < out.len() {
+            let d: FuseDirent = parse(&out[pos + head..]);
+            let at = pos + head + std::mem::size_of::<FuseDirent>();
+            let name = std::str::from_utf8(&out[at..at + d.namelen as usize]).unwrap();
+            if plus {
+                let e: FuseEntryOut = parse(&out[pos..]);
+                let dots = name == "." || name == "..";
+                assert_eq!(e.nodeid == 0, dots, "{name}");
+                assert!(dots || e.attr.ino == d.ino, "{name}");
+            }
+            names.push(name.to_string());
+            offset = d.off;
+            pos = at + (d.namelen as usize).next_multiple_of(8);
+        }
+        each(round);
+        round += 1;
+    }
+    g.call(
+        FUSE_RELEASEDIR,
+        dir,
+        &bytes(&FuseReleaseIn {
+            fh,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    names
+}
+
+#[test]
+fn a_listing_is_complete_while_files_are_deleted() {
+    for plus in [false, true] {
+        let g = Guest::new();
+        for i in 0..5000 {
+            std::fs::write(g.dir.join(format!("f{i}")), "").unwrap();
+        }
+        // Even files go one by one during the listing; every odd one must be listed once.
+        let seen = list(&g, ROOT, plus, 4096, |round| {
+            for i in (round * 20..(round * 20 + 20).min(2500)).map(|i| i * 2) {
+                let _ = std::fs::remove_file(g.dir.join(format!("f{i}")));
+            }
+        });
+        let unique: BTreeSet<_> = seen.iter().collect();
+        assert_eq!(unique.len(), seen.len(), "a name was listed twice");
+        for i in (1..5000).step_by(2) {
+            assert!(unique.contains(&format!("f{i}")), "f{i} is missing");
+        }
+        assert!(unique.contains(&".".to_string()) && unique.contains(&"..".to_string()));
+    }
+}
+
+#[test]
+fn forgotten_files_leave_nothing_behind() {
+    let g = Guest::new();
+    let d = g.mkdir(ROOT, "d").unwrap();
+    let e = g.mkdir(d, "e").unwrap();
+    let f = g.create(e, "f", "x").unwrap();
+    assert_eq!(g.lookup(e, "f").unwrap(), f);
+    assert_eq!(g.known(), 4);
+    // The directories go first; `f` must still resolve through them.
+    g.forget(d, 1);
+    g.forget(e, 1);
+    assert_eq!(g.read(f).unwrap(), "x");
+    g.forget(f, 1);
+    assert_eq!(g.known(), 4);
+    let one = FuseForgetOne {
+        nodeid: f,
+        nlookup: 1,
+    };
+    let batch = FuseBatchForgetIn { count: 1, dummy: 0 };
+    g.call(FUSE_BATCH_FORGET, 0, &[bytes(&batch), bytes(&one)].concat())
+        .unwrap();
+    assert_eq!(g.known(), 1);
+}
+
+#[test]
+fn special_files() {
+    let g = Guest::new();
+    let make = |name: &str, mode: u32| {
+        let req = FuseMknodIn {
+            mode,
+            ..Default::default()
+        };
+        g.entry(FUSE_MKNOD, ROOT, &[bytes(&req), cstr(name)].concat())
+    };
+    let pipe = make("pipe", libc::S_IFIFO | 0o600).unwrap();
+    let kind = std::fs::metadata(g.dir.join("pipe")).unwrap().file_type();
+    assert!(kind.is_fifo());
+    // Must fail at once; opening the pipe on the host would hang the VM.
+    assert_eq!(g.open(pipe.nodeid, libc::O_RDONLY), Err(libc::EINVAL));
+    assert!(make("sock", libc::S_IFSOCK | 0o600).is_ok());
+    let disk = make("disk", libc::S_IFBLK | 0o600);
+    assert_eq!(disk.map(|e| e.nodeid), Err(libc::EPERM));
+}
+
+#[test]
+fn a_read_only_share_changes_nothing() {
+    let g = Guest::with(true);
+    std::fs::write(g.dir.join("f"), "text").unwrap();
+    let f = g.lookup(ROOT, "f").unwrap();
+    assert_eq!(g.read(f).unwrap(), "text");
+    let no = Err(libc::EROFS);
+    assert_eq!(g.open(f, libc::O_RDWR).map(drop), no);
+    assert_eq!(g.create(ROOT, "x", "").map(drop), no);
+    assert_eq!(g.mkdir(ROOT, "x").map(drop), no);
+    assert_eq!(g.link(f, ROOT, "x").map(drop), no);
+    assert_eq!(g.rename((ROOT, "f"), (ROOT, "x"), 0), no);
+    assert_eq!(g.unlink(ROOT, "f"), no);
+    let body = [cstr("x"), cstr("f")].concat();
+    assert_eq!(g.call(FUSE_SYMLINK, ROOT, &body).map(drop), no);
+    let set = bytes(&FuseSetattrIn::default());
+    assert_eq!(g.call(FUSE_SETATTR, f, &set).map(drop), no);
+    let left = std::fs::read_dir(&g.dir).unwrap().count();
+    assert_eq!((left, g.host("f")), (1, "text".into()));
+}
+
+fn next(seed: &mut u64) -> usize {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*seed >> 33) as usize
+}
+
+/// Every file's text is its own, so a nodeid that leads anywhere else is caught at once.
+#[test]
+fn random_changes_never_mix_files_up() {
+    let g = Guest::new();
+    let mut seed = 20261223;
+    let mut dirs = vec![ROOT];
+    for i in 0..6 {
+        let up = dirs[next(&mut seed) % dirs.len()];
+        dirs.push(g.mkdir(up, &format!("d{i}")).unwrap());
+    }
+    let mut text: BTreeMap<u64, String> = BTreeMap::new();
+    let mut at: BTreeMap<(u64, String), u64> = BTreeMap::new();
+    let mut held: BTreeMap<u64, u64> = BTreeMap::new();
+    for step in 0..30_000 {
+        let place = |seed: &mut u64| {
+            let dir = dirs[next(seed) % dirs.len()];
+            (dir, format!("n{}", next(seed) % 12))
+        };
+        let (from, to) = (place(&mut seed), place(&mut seed));
+        let (have, there) = (at.get(&from).copied(), at.get(&to).copied());
+        match (next(&mut seed) % 7, have) {
+            (0 | 1, None) => {
+                let s = format!("text {step}");
+                let id = g.create(from.0, &from.1, &s).unwrap();
+                assert!(text.insert(id, s).is_none(), "a nodeid was given out twice");
+                at.insert(from, id);
+                *held.entry(id).or_default() += 1;
+            }
+            (2, Some(id)) => {
+                g.unlink(from.0, &from.1).unwrap();
+                at.remove(&from);
+                assert_eq!(g.read(id).unwrap(), text[&id]);
+            }
+            (3 | 4, Some(id)) => {
+                g.rename((from.0, &from.1), (to.0, &to.1), 0).unwrap();
+                if there != Some(id) {
+                    at.remove(&from);
+                    at.insert(to, id);
+                }
+            }
+            (5, Some(id)) => match g.link(id, to.0, &to.1) {
+                Ok(same) => {
+                    assert_eq!(same, id);
+                    assert!(there.is_none());
+                    at.insert(to, id);
+                    *held.entry(id).or_default() += 1;
+                }
+                Err(e) => assert!(e == libc::EEXIST && there.is_some()),
+            },
+            (6, Some(id)) => {
+                let s = format!("again {step}");
+                g.overwrite(id, &s).unwrap();
+                text.insert(id, s);
+            }
+            _ => {}
+        }
+        if step % 50 == 0 {
+            for ((dir, name), id) in &at {
+                assert_eq!(g.lookup(*dir, name).unwrap(), *id, "step {step}");
+                *held.get_mut(id).unwrap() += 1;
+            }
+            for (id, s) in &text {
+                assert_eq!(&g.read(*id).unwrap(), s, "step {step}");
+            }
+            // The guest drops what has no name left.
+            let live: BTreeSet<u64> = at.values().copied().collect();
+            for id in text.keys().copied().collect::<Vec<_>>() {
+                if !live.contains(&id) {
+                    text.remove(&id);
+                    g.forget(id, held.remove(&id).unwrap());
+                }
+            }
+            assert_eq!(g.known(), 1 + 6 + live.len());
+        }
+    }
+}
+
+#[test]
+fn a_directory_of_many_files_needs_few_descriptors() {
+    let g = Guest::new();
+    let count = |p: &Path| std::fs::read_dir(p).unwrap().count();
+    for i in 0..3000 {
+        std::fs::write(
+            g.dir.join(OsStr::from_bytes(format!("r{i}").as_bytes())),
+            "",
+        )
+        .unwrap();
+    }
+    let names = list(&g, ROOT, true, 65536, |_| {});
+    assert_eq!((names.len(), g.known()), (3002, 3001));
+    // Other tests run in this process, so allow for theirs.
+    assert!(count(Path::new("/proc/self/fd")) < 500);
+}
