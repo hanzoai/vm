@@ -1,6 +1,6 @@
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kvm_ioctls::VmFd;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
@@ -311,6 +311,54 @@ impl VirtioQueueState {
     }
 }
 
+/// Synchronizes virtio `interrupt_status` updates with `KVM_IRQ_LINE` so an
+/// async RX/vsock thread raising an IRQ cannot race with `INTERRUPT_ACK`
+/// dropping the line while a bit is still set.
+pub struct IrqState {
+    bits: Mutex<u32>,
+}
+
+impl IrqState {
+    pub fn new() -> Self {
+        IrqState {
+            bits: Mutex::new(0),
+        }
+    }
+
+    pub fn load(&self) -> u32 {
+        *self.bits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn raise(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
+        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *bits;
+        *bits |= mask;
+        if prev == 0 {
+            let _ = vm_fd.set_irq_line(irq, true);
+        }
+    }
+
+    pub fn ack(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
+        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
+        *bits &= !mask;
+        if *bits == 0 {
+            let _ = vm_fd.set_irq_line(irq, false);
+        }
+    }
+
+    pub fn clear(&self, vm_fd: &VmFd, irq: u32) {
+        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
+        *bits = 0;
+        let _ = vm_fd.set_irq_line(irq, false);
+    }
+}
+
+impl Default for IrqState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub trait VirtioBackend: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
@@ -324,8 +372,10 @@ pub trait VirtioBackend: Send {
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
-        interrupt_status: Arc<AtomicU32>,
+        irq_state: Arc<IrqState>,
     );
+    /// Process newly available descriptors on `queue_idx`. Returns `true` when
+    /// at least one entry was pushed to a used ring and the guest needs an IRQ.
     fn process_queue(
         &mut self,
         queue_idx: u16,
@@ -333,7 +383,7 @@ pub trait VirtioBackend: Send {
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
-    );
+    ) -> bool;
     fn reset(&mut self);
 }
 
@@ -345,7 +395,7 @@ pub struct VirtioMmioDevice {
     drv_features_sel: u32,
     queue_sel: u32,
     status: u32,
-    interrupt_status: Arc<AtomicU32>,
+    irq_state: Arc<IrqState>,
     vm_fd: Arc<VmFd>,
     mem: GuestMemoryMmap,
     irq: u32,
@@ -373,7 +423,7 @@ impl VirtioMmioDevice {
             drv_features_sel: 0,
             queue_sel: 0,
             status: 0,
-            interrupt_status: Arc::new(AtomicU32::new(0)),
+            irq_state: Arc::new(IrqState::new()),
             vm_fd,
             mem,
             // KVM_IRQ_LINE on ARM: SPI N maps to intid N+32
@@ -408,7 +458,7 @@ impl MmioDevice for VirtioMmioDevice {
             }
             VIRTIO_MMIO_QUEUE_NUM_MAX => self.selected_queue().map_or(0, |q| q.max_size as u32),
             VIRTIO_MMIO_QUEUE_READY => self.selected_queue().map_or(0, |q| q.ready as u32),
-            VIRTIO_MMIO_INTERRUPT_STATUS => self.interrupt_status.load(Ordering::Acquire),
+            VIRTIO_MMIO_INTERRUPT_STATUS => self.irq_state.load(),
             VIRTIO_MMIO_STATUS => self.status,
             VIRTIO_MMIO_CONFIG_GENERATION => 0,
             o if o >= VIRTIO_MMIO_CONFIG => self.backend.config_read(o - VIRTIO_MMIO_CONFIG),
@@ -447,28 +497,25 @@ impl MmioDevice for VirtioMmioDevice {
                 }
             }
             VIRTIO_MMIO_QUEUE_NOTIFY => {
-                self.backend.process_queue(
+                if self.backend.process_queue(
                     val as u16,
                     &mut self.queues,
                     &self.mem,
                     &self.vm_fd,
                     self.irq,
-                );
-                self.interrupt_status.fetch_or(1, Ordering::Release);
-                let _ = self.vm_fd.set_irq_line(self.irq, true);
+                ) {
+                    self.irq_state.raise(&self.vm_fd, self.irq, 1);
+                }
             }
             VIRTIO_MMIO_INTERRUPT_ACK => {
-                self.interrupt_status.fetch_and(!val, Ordering::AcqRel);
-                if self.interrupt_status.load(Ordering::Acquire) == 0 {
-                    let _ = self.vm_fd.set_irq_line(self.irq, false);
-                }
+                self.irq_state.ack(&self.vm_fd, self.irq, val);
             }
             VIRTIO_MMIO_STATUS => {
                 self.status = val;
                 if val == 0 {
                     self.backend.reset();
                     self.activated = false;
-                    self.interrupt_status.store(0, Ordering::Release);
+                    self.irq_state.clear(&self.vm_fd, self.irq);
                 }
                 if !self.activated
                     && (val & VIRTIO_STATUS_DRIVER_OK) != 0
@@ -480,7 +527,7 @@ impl MmioDevice for VirtioMmioDevice {
                         &self.mem,
                         &self.vm_fd,
                         self.irq,
-                        self.interrupt_status.clone(),
+                        self.irq_state.clone(),
                     );
                 }
             }
@@ -538,8 +585,12 @@ struct VringDesc {
 }
 
 pub fn avail_idx(mem: &GuestMemoryMmap, avail_addr: u64) -> u16 {
-    mem.read_obj::<u16>(GuestAddress(avail_addr + 2))
-        .unwrap_or(0)
+    let idx = mem
+        .read_obj::<u16>(GuestAddress(avail_addr + 2))
+        .unwrap_or(0);
+    // Pair with the guest's release write before observing ring entries.
+    fence(Ordering::Acquire);
+    idx
 }
 
 pub fn avail_ring_entry(mem: &GuestMemoryMmap, avail_addr: u64, queue_size: u16, idx: u16) -> u16 {
@@ -573,6 +624,9 @@ pub fn write_used(
     let ring_off = 4 + (used_idx % queue_size) as u64 * 8;
     let _ = mem.write_obj(desc_id, GuestAddress(used_addr + ring_off));
     let _ = mem.write_obj(len, GuestAddress(used_addr + ring_off + 4));
+    // Ensure descriptor entry and payload writes are visible before used.idx
+    // on weakly-ordered architectures (ARM64).
+    fence(Ordering::Release);
     let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(used_addr + 2));
 }
 
@@ -748,7 +802,7 @@ impl VirtioBackend for BlockBackend {
         _: &GuestMemoryMmap,
         _: &Arc<VmFd>,
         _: u32,
-        _: Arc<AtomicU32>,
+        _: Arc<IrqState>,
     ) {
     }
 
@@ -759,13 +813,14 @@ impl VirtioBackend for BlockBackend {
         mem: &GuestMemoryMmap,
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
-    ) {
+    ) -> bool {
         let q = match queues.get_mut(0) {
-            Some(q) if q.ready => q,
-            _ => return,
+            Some(q) if q.ready && q.size > 0 => q,
+            _ => return false,
         };
 
         let current_avail = avail_idx(mem, q.avail_addr);
+        let mut completed = false;
 
         while q.last_avail_idx != current_avail {
             let head = avail_ring_entry(mem, q.avail_addr, q.size, q.last_avail_idx);
@@ -849,7 +904,9 @@ impl VirtioBackend for BlockBackend {
                 total_data_len + 1,
             );
             q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
+            completed = true;
         }
+        completed
     }
 
     fn reset(&mut self) {}
@@ -868,6 +925,197 @@ const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const IFF_VNET_HDR: libc::c_short = 0x4000;
 
+const NET_QUEUE_MAX_SIZE: u16 = 1024;
+const NET_RX_BATCH_MAX: usize = 64;
+
+/// Return a 4-byte little-endian window of a 6-byte MAC starting at `offset`
+/// so byte-wise `ioread8` / halfword / word reads all observe the full MAC.
+fn mac_config_window(mac: &[u8; 6], offset: u64) -> u32 {
+    let off = offset as usize;
+    let mut out = [0u8; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        if off + i < mac.len() {
+            *slot = mac[off + i];
+        }
+    }
+    u32::from_le_bytes(out)
+}
+
+/// Scatter `prefix` followed by `payload` across a writable virtio descriptor
+/// chain starting at `head` (bounded by `max_steps`). Returns bytes written,
+/// or `None` if the chain is non-writable, cyclic, or too short.
+fn write_rx_chain(
+    mem: &GuestMemoryMmap,
+    desc_addr: u64,
+    head: u16,
+    max_steps: u16,
+    prefix: &[u8],
+    payload: &[u8],
+) -> Option<usize> {
+    let total = prefix.len() + payload.len();
+    let mut written = 0usize;
+    let mut cur = head;
+    let mut steps = 0u16;
+
+    loop {
+        if steps >= max_steps {
+            return None;
+        }
+        steps += 1;
+        let desc = read_desc(mem, desc_addr, cur);
+        if (desc.flags & VRING_DESC_F_WRITE) == 0 {
+            return None;
+        }
+        let mut cap = desc.len as usize;
+        let mut dst = desc.addr;
+
+        if written < prefix.len() && cap > 0 {
+            let chunk = &prefix[written..prefix.len().min(written + cap)];
+            mem.write_slice(chunk, GuestAddress(dst)).ok()?;
+            written += chunk.len();
+            dst += chunk.len() as u64;
+            cap -= chunk.len();
+        }
+        if written >= prefix.len() && written < total && cap > 0 {
+            let p_off = written - prefix.len();
+            let chunk = &payload[p_off..payload.len().min(p_off + cap)];
+            mem.write_slice(chunk, GuestAddress(dst)).ok()?;
+            written += chunk.len();
+        }
+        if written >= total {
+            return Some(written);
+        }
+        if (desc.flags & VRING_DESC_F_NEXT) == 0 {
+            return None;
+        }
+        cur = desc.next;
+    }
+}
+
+/// Deliver one frame into the guest RX queue, advancing `last_avail` and
+/// returning the head descriptor (with `len = 0` on malformed/short chains) so
+/// no descriptor is leaked. Returns `None` only when no RX buffers are posted.
+fn deliver_rx_frame(
+    mem: &GuestMemoryMmap,
+    rx_q: &VirtioQueueState,
+    last_avail: &mut u16,
+    used_idx: &mut u16,
+    is_tap: bool,
+    frame: &[u8],
+) -> bool {
+    let current_avail = avail_idx(mem, rx_q.avail_addr);
+    if *last_avail == current_avail {
+        return false;
+    }
+    let head = avail_ring_entry(mem, rx_q.avail_addr, rx_q.size, *last_avail);
+    let prefix: &[u8] = if is_tap {
+        &[]
+    } else {
+        &[0u8; VIRTIO_NET_HDR_SIZE]
+    };
+    let written = write_rx_chain(mem, rx_q.desc_addr, head, rx_q.size, prefix, frame).unwrap_or(0);
+    write_used(
+        mem,
+        rx_q.used_addr,
+        rx_q.size,
+        *used_idx,
+        head as u32,
+        written as u32,
+    );
+    *used_idx = used_idx.wrapping_add(1);
+    *last_avail = last_avail.wrapping_add(1);
+    true
+}
+
+/// Send one TX frame over a non-blocking TAP or socketpair fd, retrying `EINTR`
+/// and waiting briefly for `POLLOUT` on `EAGAIN` before giving up.
+fn send_tx_frame(fd: RawFd, is_tap: bool, buf: &[u8]) -> isize {
+    let ptr = if is_tap {
+        buf.as_ptr()
+    } else {
+        buf[VIRTIO_NET_HDR_SIZE..].as_ptr()
+    };
+    let len = if is_tap {
+        buf.len()
+    } else {
+        buf.len() - VIRTIO_NET_HDR_SIZE
+    };
+    let mut waited = false;
+    loop {
+        let rc = unsafe {
+            if is_tap {
+                libc::write(fd, ptr as *const _, len)
+            } else {
+                libc::send(fd, ptr as *const _, len, libc::MSG_NOSIGNAL)
+            }
+        };
+        if rc >= 0 {
+            return rc;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock && !waited {
+            waited = true;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut pfd, 1, 2) };
+            continue;
+        }
+        return rc;
+    }
+}
+
+/// Drain TX descriptors into `fd`, reusing `scratch` to avoid per-packet heap
+/// allocations. Returns `true` when at least one descriptor was completed.
+fn drain_tx_queue(
+    fd: RawFd,
+    is_tap: bool,
+    q: &mut VirtioQueueState,
+    mem: &GuestMemoryMmap,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    if !q.ready || q.size == 0 {
+        return false;
+    }
+    let current_avail = avail_idx(mem, q.avail_addr);
+    let mut completed = false;
+    while q.last_avail_idx != current_avail {
+        let head = avail_ring_entry(mem, q.avail_addr, q.size, q.last_avail_idx);
+        scratch.clear();
+        let mut cur = head;
+        let mut steps = 0u16;
+        loop {
+            if steps >= q.size {
+                break;
+            }
+            steps += 1;
+            let desc = read_desc(mem, q.desc_addr, cur);
+            let start = scratch.len();
+            let dlen = desc.len as usize;
+            scratch.resize(start + dlen, 0);
+            let _ = mem.read_slice(&mut scratch[start..start + dlen], GuestAddress(desc.addr));
+            if desc.flags & VRING_DESC_F_NEXT == 0 {
+                break;
+            }
+            cur = desc.next;
+        }
+
+        if scratch.len() > VIRTIO_NET_HDR_SIZE {
+            let _ = send_tx_frame(fd, is_tap, scratch);
+        }
+
+        write_used(mem, q.used_addr, q.size, q.last_avail_idx, head as u32, 0);
+        q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
+        completed = true;
+    }
+    completed
+}
+
 pub struct NetBackend {
     fd: RawFd,
     /// Owned `/dev/net/tun` descriptor when attached to a host TAP interface.
@@ -876,6 +1124,7 @@ pub struct NetBackend {
     /// (uses read/write with inline 12-byte virtio_net_hdr_v1). False for proxy SOCK_DGRAM.
     is_tap: bool,
     mac: [u8; 6],
+    tx_buf: Vec<u8>,
     rx_running: Arc<AtomicBool>,
     rx_thread: Option<std::thread::JoinHandle<()>>,
     /// Wakes the rx thread out of poll() so reset() joins immediately
@@ -890,6 +1139,7 @@ impl NetBackend {
             _owned_fd: None,
             is_tap: false,
             mac,
+            tx_buf: Vec::with_capacity(2048),
             rx_running: Arc::new(AtomicBool::new(false)),
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
@@ -943,6 +1193,7 @@ impl NetBackend {
             _owned_fd: Some(owned),
             is_tap: true,
             mac,
+            tx_buf: Vec::with_capacity(2048),
             rx_running: Arc::new(AtomicBool::new(false)),
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
@@ -963,15 +1214,11 @@ impl VirtioBackend for NetBackend {
         2
     }
     fn queue_max_size(&self) -> u16 {
-        256
+        NET_QUEUE_MAX_SIZE
     }
 
     fn config_read(&self, offset: u64) -> u32 {
-        match offset {
-            0 => u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]),
-            4 => u16::from_le_bytes([self.mac[4], self.mac[5]]) as u32,
-            _ => 0,
-        }
+        mac_config_window(&self.mac, offset)
     }
 
     fn config_write(&mut self, _: u64, _: u32) {}
@@ -982,7 +1229,7 @@ impl VirtioBackend for NetBackend {
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
-        interrupt_status: Arc<AtomicU32>,
+        irq_state: Arc<IrqState>,
     ) {
         // Set fd to non-blocking
         unsafe {
@@ -992,7 +1239,7 @@ impl VirtioBackend for NetBackend {
 
         // Spawn RX polling thread
         let rx_q = match queues.first() {
-            Some(q) if q.ready => q.clone(),
+            Some(q) if q.ready && q.size > 0 => q.clone(),
             _ => return,
         };
 
@@ -1016,7 +1263,7 @@ impl VirtioBackend for NetBackend {
                         rx_q,
                         vm_fd,
                         irq,
-                        interrupt_status,
+                        irq_state,
                         running,
                     );
                 })
@@ -1031,54 +1278,15 @@ impl VirtioBackend for NetBackend {
         mem: &GuestMemoryMmap,
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
-    ) {
+    ) -> bool {
         if queue_idx != 1 {
-            return; // RX handled by thread
+            return false; // RX handled by thread
         }
         let q = match queues.get_mut(1) {
-            Some(q) if q.ready => q,
-            _ => return,
+            Some(q) if q.ready && q.size > 0 => q,
+            _ => return false,
         };
-
-        let current_avail = avail_idx(mem, q.avail_addr);
-        while q.last_avail_idx != current_avail {
-            let head = avail_ring_entry(mem, q.avail_addr, q.size, q.last_avail_idx);
-
-            let mut packet = Vec::new();
-            let mut desc = read_desc(mem, q.desc_addr, head);
-            loop {
-                let mut buf = vec![0u8; desc.len as usize];
-                let _ = mem.read_slice(&mut buf, GuestAddress(desc.addr));
-                packet.extend_from_slice(&buf);
-                if desc.flags & VRING_DESC_F_NEXT == 0 {
-                    break;
-                }
-                desc = read_desc(mem, q.desc_addr, desc.next);
-            }
-
-            if packet.len() > VIRTIO_NET_HDR_SIZE {
-                if self.is_tap {
-                    // TAP has IFF_VNET_HDR with 12-byte virtio_net_hdr_v1: pass full buffer.
-                    unsafe {
-                        libc::write(self.fd, packet.as_ptr() as *const _, packet.len());
-                    }
-                } else {
-                    // Proxy socketpair carries raw Ethernet frames without virtio-net header.
-                    let frame = &packet[VIRTIO_NET_HDR_SIZE..];
-                    unsafe {
-                        libc::send(
-                            self.fd,
-                            frame.as_ptr() as *const _,
-                            frame.len(),
-                            libc::MSG_NOSIGNAL,
-                        );
-                    }
-                }
-            }
-
-            write_used(mem, q.used_addr, q.size, q.last_avail_idx, head as u32, 0);
-            q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
-        }
+        drain_tx_queue(self.fd, self.is_tap, q, mem, &mut self.tx_buf)
     }
 
     fn reset(&mut self) {
@@ -1097,7 +1305,8 @@ impl Drop for NetBackend {
     }
 }
 
-/// RX loop: poll socketpair → push frames into guest RX queue → inject interrupt.
+/// RX loop: poll TAP/socketpair, drain up to `NET_RX_BATCH_MAX` frames into
+/// the guest RX queue, and raise a single coalesced interrupt per batch.
 #[allow(clippy::too_many_arguments)]
 fn net_rx_loop(
     fd: RawFd,
@@ -1107,11 +1316,13 @@ fn net_rx_loop(
     rx_q: VirtioQueueState,
     vm_fd: Arc<VmFd>,
     irq: u32,
-    interrupt_status: Arc<AtomicU32>,
+    irq_state: Arc<IrqState>,
     running: Arc<AtomicBool>,
 ) {
     let mut last_avail = rx_q.last_avail_idx;
-    let mut used_idx: u16 = 0;
+    let mut used_idx: u16 = mem
+        .read_obj::<u16>(GuestAddress(rx_q.used_addr + 2))
+        .unwrap_or(0);
     let mut buf = vec![0u8; 65535];
 
     while running.load(Ordering::Acquire) {
@@ -1138,56 +1349,35 @@ fn net_rx_loop(
             continue; // shutdown eventfd woke us
         }
 
-        let n = if is_tap {
-            unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) }
-        } else {
-            unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) }
-        };
-        if n <= 0 {
-            continue;
-        }
-        let frame = &buf[..n as usize];
-
-        // Check for available RX descriptors
-        let current_avail = avail_idx(&mem, rx_q.avail_addr);
-        if last_avail == current_avail {
-            continue; // drop frame — no buffers
-        }
-
-        let head = avail_ring_entry(&mem, rx_q.avail_addr, rx_q.size, last_avail);
-        let desc = read_desc(&mem, rx_q.desc_addr, head);
-
-        let total = if is_tap {
-            frame.len()
-        } else {
-            VIRTIO_NET_HDR_SIZE + frame.len()
-        };
-        if (desc.flags & VRING_DESC_F_WRITE) != 0 && desc.len as usize >= total {
-            if is_tap {
-                // TAP read already starts with the 12-byte virtio_net_hdr_v1.
-                let _ = mem.write_slice(frame, GuestAddress(desc.addr));
+        let mut delivered = 0usize;
+        let mut overflowed = false;
+        while delivered < NET_RX_BATCH_MAX && running.load(Ordering::Acquire) {
+            let n = if is_tap {
+                unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) }
             } else {
-                // Proxy socketpair carries raw Ethernet frame; prepend zero header.
-                let header = [0u8; VIRTIO_NET_HDR_SIZE];
-                let _ = mem.write_slice(&header, GuestAddress(desc.addr));
-                let _ =
-                    mem.write_slice(frame, GuestAddress(desc.addr + VIRTIO_NET_HDR_SIZE as u64));
+                unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) }
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break; // EAGAIN / EWOULDBLOCK
             }
+            if n == 0 {
+                break;
+            }
+            let frame = &buf[..n as usize];
+            if deliver_rx_frame(&mem, &rx_q, &mut last_avail, &mut used_idx, is_tap, frame) {
+                delivered += 1;
+            } else {
+                overflowed = true;
+                break;
+            }
+        }
 
-            write_used(
-                &mem,
-                rx_q.used_addr,
-                rx_q.size,
-                used_idx,
-                head as u32,
-                total as u32,
-            );
-            used_idx = used_idx.wrapping_add(1);
-            last_avail = last_avail.wrapping_add(1);
-
-            // Signal the guest
-            interrupt_status.fetch_or(1, Ordering::Release);
-            let _ = vm_fd.set_irq_line(irq, true);
+        if delivered > 0 || overflowed {
+            irq_state.raise(&vm_fd, irq, 1);
         }
     }
 }
@@ -1340,7 +1530,7 @@ impl VirtioBackend for VhostVsockBackend {
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
-        _interrupt_status: Arc<AtomicU32>,
+        irq_state: Arc<IrqState>,
     ) {
         let vhost_fd = self.claim.file.as_raw_fd();
         // A partially programmed queue must not become a client endpoint.
@@ -1472,8 +1662,7 @@ impl VirtioBackend for VhostVsockBackend {
                                 if pfd.revents & (libc::POLLIN | libc::POLLNVAL) == libc::POLLIN {
                                     let mut val: u64 = 0;
                                     libc::read(pfd.fd, &mut val as *mut _ as *mut libc::c_void, 8);
-                                    _interrupt_status.fetch_or(1, Ordering::Release);
-                                    let _ = vm_fd_clone.set_irq_line(irq, true);
+                                    irq_state.raise(&vm_fd_clone, irq, 1);
                                 }
                             }
                             // shutdown_evt readable → the flag flipped;
@@ -1493,11 +1682,12 @@ impl VirtioBackend for VhostVsockBackend {
         _mem: &GuestMemoryMmap,
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
-    ) {
+    ) -> bool {
         // Signal the kick eventfd so the vhost kernel module processes the queue.
         if let Some(evt) = self.kick_evts.get(queue_idx as usize) {
             let _ = evt.write(1);
         }
+        false
     }
 
     fn reset(&mut self) {
@@ -1527,5 +1717,312 @@ impl VirtioBackend for VhostVsockBackend {
 impl Drop for VhostVsockBackend {
     fn drop(&mut self) {
         self.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_mem(size: usize) -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).unwrap()
+    }
+
+    fn write_desc(mem: &GuestMemoryMmap, table: u64, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
+        let off = table + idx as u64 * 16;
+        mem.write_obj(addr, GuestAddress(off)).unwrap();
+        mem.write_obj(len, GuestAddress(off + 8)).unwrap();
+        mem.write_obj(flags, GuestAddress(off + 12)).unwrap();
+        mem.write_obj(next, GuestAddress(off + 14)).unwrap();
+    }
+
+    #[test]
+    fn net_config_read_byte_window_returns_full_mac() {
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x22];
+        let mut got = [0u8; 6];
+        for i in 0..6 {
+            got[i] = mac_config_window(&mac, i as u64).to_le_bytes()[0];
+        }
+        assert_eq!(got, mac);
+        assert_eq!(mac_config_window(&mac, 0), u32::from_le_bytes([0x02, 0xaa, 0xbb, 0xcc]));
+        assert_eq!(mac_config_window(&mac, 4), u32::from_le_bytes([0xdd, 0x22, 0x00, 0x00]));
+        assert_eq!(mac_config_window(&mac, 6), 0);
+    }
+
+    #[test]
+    fn rx_chain_scatters_across_multiple_descriptors_and_guards_bounds() {
+        let mem = test_mem(0x10000);
+        let desc = 0x1000;
+        write_desc(&mem, desc, 0, 0x4000, 8, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 1);
+        write_desc(&mem, desc, 1, 0x5000, 10, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 2);
+        write_desc(&mem, desc, 2, 0x6000, 16, VRING_DESC_F_WRITE, 0);
+
+        let prefix = [0x11u8; VIRTIO_NET_HDR_SIZE];
+        let payload: Vec<u8> = (0u8..14).collect();
+        let written = write_rx_chain(&mem, desc, 0, 8, &prefix, &payload).unwrap();
+        assert_eq!(written, prefix.len() + payload.len());
+
+        let mut b0 = [0u8; 8];
+        let mut b1 = [0u8; 10];
+        let mut b2 = [0u8; 8];
+        mem.read_slice(&mut b0, GuestAddress(0x4000)).unwrap();
+        mem.read_slice(&mut b1, GuestAddress(0x5000)).unwrap();
+        mem.read_slice(&mut b2, GuestAddress(0x6000)).unwrap();
+        assert_eq!(&b0, &prefix[..8]);
+        assert_eq!(&b1[..4], &prefix[8..]);
+        assert_eq!(&b1[4..], &payload[..6]);
+        assert_eq!(&b2, &payload[6..]);
+
+        // Reject cyclic chain cleanly.
+        write_desc(&mem, desc, 0, 0x4000, 4, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 0);
+        assert!(write_rx_chain(&mem, desc, 0, 4, &prefix, &payload).is_none());
+
+        // Reject non-writable descriptor.
+        write_desc(&mem, desc, 0, 0x4000, 64, 0, 0);
+        assert!(write_rx_chain(&mem, desc, 0, 4, &prefix, &payload).is_none());
+    }
+
+    #[test]
+    fn deliver_rx_frame_returns_oversized_descriptor_without_stalling() {
+        let mem = test_mem(0x10000);
+        let q = VirtioQueueState {
+            size: 4,
+            ready: true,
+            desc_addr: 0x1000,
+            avail_addr: 0x2000,
+            used_addr: 0x3000,
+            last_avail_idx: 0,
+        };
+        write_desc(&mem, q.desc_addr, 0, 0x4000, 32, VRING_DESC_F_WRITE, 0);
+        write_desc(&mem, q.desc_addr, 1, 0x5000, 2048, VRING_DESC_F_WRITE, 0);
+        mem.write_obj(0u16, GuestAddress(q.avail_addr + 4)).unwrap();
+        mem.write_obj(1u16, GuestAddress(q.avail_addr + 6)).unwrap();
+        mem.write_obj(2u16, GuestAddress(q.avail_addr + 2)).unwrap();
+
+        let mut last_avail = 0u16;
+        let mut used_idx = 0u16;
+        let big = vec![0xabu8; 100];
+        let small = vec![0xcdu8; 64];
+
+        // Oversized frame consumes desc 0 with len=0 instead of wedging the ring.
+        assert!(deliver_rx_frame(&mem, &q, &mut last_avail, &mut used_idx, true, &big));
+        assert_eq!(last_avail, 1);
+        assert_eq!(used_idx, 1);
+        assert_eq!(mem.read_obj::<u32>(GuestAddress(q.used_addr + 8)).unwrap(), 0);
+
+        // Next descriptor still delivers cleanly.
+        assert!(deliver_rx_frame(&mem, &q, &mut last_avail, &mut used_idx, true, &small));
+        assert_eq!(last_avail, 2);
+        assert_eq!(used_idx, 2);
+        assert_eq!(mem.read_obj::<u32>(GuestAddress(q.used_addr + 16)).unwrap(), 64);
+
+        // Empty ring returns false.
+        assert!(!deliver_rx_frame(&mem, &q, &mut last_avail, &mut used_idx, true, &small));
+    }
+
+    #[test]
+    fn tx_and_rx_loopback_socketpair_roundtrip() {
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let mem = test_mem(0x40000);
+        let mut tx_q = VirtioQueueState {
+            size: 16,
+            ready: true,
+            desc_addr: 0x1000,
+            avail_addr: 0x2000,
+            used_addr: 0x3000,
+            last_avail_idx: 0,
+        };
+        let rx_q = VirtioQueueState {
+            size: 16,
+            ready: true,
+            desc_addr: 0x5000,
+            avail_addr: 0x6000,
+            used_addr: 0x7000,
+            last_avail_idx: 0,
+        };
+        let frame = vec![0x42u8; 128];
+        let hdr = [0u8; VIRTIO_NET_HDR_SIZE];
+        mem.write_slice(&hdr, GuestAddress(0x10000)).unwrap();
+        mem.write_slice(&frame, GuestAddress(0x11000)).unwrap();
+        write_desc(&mem, tx_q.desc_addr, 0, 0x10000, VIRTIO_NET_HDR_SIZE as u32, VRING_DESC_F_NEXT, 1);
+        write_desc(&mem, tx_q.desc_addr, 1, 0x11000, frame.len() as u32, 0, 0);
+        mem.write_obj(0u16, GuestAddress(tx_q.avail_addr + 4)).unwrap();
+        mem.write_obj(1u16, GuestAddress(tx_q.avail_addr + 2)).unwrap();
+
+        let mut scratch = Vec::with_capacity(256);
+        assert!(drain_tx_queue(fds[0], false, &mut tx_q, &mem, &mut scratch));
+        assert!(!drain_tx_queue(fds[0], false, &mut tx_q, &mem, &mut scratch));
+
+        let mut recv_buf = vec![0u8; 512];
+        let n = unsafe { libc::recv(fds[1], recv_buf.as_mut_ptr() as *mut _, recv_buf.len(), 0) };
+        assert_eq!(n as usize, frame.len());
+
+        write_desc(&mem, rx_q.desc_addr, 0, 0x12000, 256, VRING_DESC_F_WRITE, 0);
+        mem.write_obj(0u16, GuestAddress(rx_q.avail_addr + 4)).unwrap();
+        mem.write_obj(1u16, GuestAddress(rx_q.avail_addr + 2)).unwrap();
+        let mut last_avail = 0u16;
+        let mut used_idx = 0u16;
+        assert!(deliver_rx_frame(&mem, &rx_q, &mut last_avail, &mut used_idx, false, &recv_buf[..n as usize]));
+        let mut got = vec![0u8; frame.len()];
+        mem.read_slice(&mut got, GuestAddress(0x12000 + VIRTIO_NET_HDR_SIZE as u64)).unwrap();
+        assert_eq!(got, frame);
+
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_tx_rx_ring_alloc_vs_reuse() {
+        use std::time::Instant;
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let mem = test_mem(0x80000);
+        let qsize: u16 = 256;
+        let frames_total: usize = 65_536;
+        let payload_len: usize = 1400;
+        let hdr = [0u8; VIRTIO_NET_HDR_SIZE];
+        let payload = vec![0x5au8; payload_len];
+        mem.write_slice(&hdr, GuestAddress(0x20000)).unwrap();
+        mem.write_slice(&payload, GuestAddress(0x21000)).unwrap();
+
+        let tx_desc = 0x1000u64;
+        let tx_avail = 0x4000u64;
+        let tx_used = 0x6000u64;
+        for i in 0..qsize {
+            let d0 = i * 2;
+            let d1 = d0 + 1;
+            write_desc(&mem, tx_desc, d0, 0x20000, VIRTIO_NET_HDR_SIZE as u32, VRING_DESC_F_NEXT, d1);
+            write_desc(&mem, tx_desc, d1, 0x21000, payload_len as u32, 0, 0);
+            mem.write_obj(d0, GuestAddress(tx_avail + 4 + i as u64 * 2)).unwrap();
+        }
+        let mut sink = vec![0u8; 2048];
+        let drain_peer = |rfd: RawFd, sink: &mut [u8]| {
+            while unsafe { libc::recv(rfd, sink.as_mut_ptr() as *mut _, sink.len(), 0) } > 0 {}
+        };
+
+        // Baseline: old per-packet Vec::new() + per-descriptor vec![0u8; len]
+        let mut avail_cursor = 0u16;
+        let mut last_avail = 0u16;
+        let t0 = Instant::now();
+        let mut done = 0usize;
+        while done < frames_total {
+            let batch = 32.min(frames_total - done) as u16;
+            avail_cursor = avail_cursor.wrapping_add(batch);
+            mem.write_obj(avail_cursor, GuestAddress(tx_avail + 2)).unwrap();
+            let cur = avail_idx(&mem, tx_avail);
+            while last_avail != cur {
+                let head = avail_ring_entry(&mem, tx_avail, qsize, last_avail);
+                let mut packet = Vec::new();
+                let mut desc = read_desc(&mem, tx_desc, head);
+                loop {
+                    let mut b = vec![0u8; desc.len as usize];
+                    let _ = mem.read_slice(&mut b, GuestAddress(desc.addr));
+                    packet.extend_from_slice(&b);
+                    if desc.flags & VRING_DESC_F_NEXT == 0 {
+                        break;
+                    }
+                    desc = read_desc(&mem, tx_desc, desc.next);
+                }
+                if packet.len() > VIRTIO_NET_HDR_SIZE {
+                    let f = &packet[VIRTIO_NET_HDR_SIZE..];
+                    unsafe { libc::send(fds[0], f.as_ptr() as *const _, f.len(), libc::MSG_NOSIGNAL) };
+                }
+                write_used(&mem, tx_used, qsize, last_avail, head as u32, 0);
+                last_avail = last_avail.wrapping_add(1);
+            }
+            drain_peer(fds[1], &mut sink);
+            done += batch as usize;
+        }
+        let base_s = t0.elapsed().as_secs_f64();
+
+        // Optimized: reusable scratch Vec + drain_tx_queue (zero per-packet allocs)
+        let mut tx_q = VirtioQueueState {
+            size: qsize,
+            ready: true,
+            desc_addr: tx_desc,
+            avail_addr: tx_avail,
+            used_addr: tx_used,
+            last_avail_idx: last_avail,
+        };
+        let mut scratch = Vec::with_capacity(2048);
+        let t1 = Instant::now();
+        let mut done = 0usize;
+        while done < frames_total {
+            let batch = 32.min(frames_total - done) as u16;
+            avail_cursor = avail_cursor.wrapping_add(batch);
+            mem.write_obj(avail_cursor, GuestAddress(tx_avail + 2)).unwrap();
+            assert!(drain_tx_queue(fds[0], false, &mut tx_q, &mem, &mut scratch));
+            drain_peer(fds[1], &mut sink);
+            done += batch as usize;
+        }
+        let opt_s = t1.elapsed().as_secs_f64();
+
+        // RX chained scatter + batch delivery (1400B payload + 12B hdr)
+        let rx_q = VirtioQueueState {
+            size: qsize,
+            ready: true,
+            desc_addr: 0x9000,
+            avail_addr: 0xc000,
+            used_addr: 0xe000,
+            last_avail_idx: 0,
+        };
+        for i in 0..qsize {
+            let d = i;
+            write_desc(&mem, rx_q.desc_addr, d, 0x30000 + (i as u64 % 32) * 2048, 2048, VRING_DESC_F_WRITE, 0);
+            mem.write_obj(d, GuestAddress(rx_q.avail_addr + 4 + i as u64 * 2)).unwrap();
+        }
+        let mut rx_avail = 0u16;
+        let mut rx_last = 0u16;
+        let mut rx_used = 0u16;
+        let t2 = Instant::now();
+        let mut rx_done = 0usize;
+        while rx_done < frames_total {
+            let batch = NET_RX_BATCH_MAX.min(frames_total - rx_done) as u16;
+            rx_avail = rx_avail.wrapping_add(batch);
+            mem.write_obj(rx_avail, GuestAddress(rx_q.avail_addr + 2)).unwrap();
+            for _ in 0..batch {
+                assert!(deliver_rx_frame(&mem, &rx_q, &mut rx_last, &mut rx_used, false, &payload));
+            }
+            rx_done += batch as usize;
+        }
+        let rx_s = t2.elapsed().as_secs_f64();
+
+        let mb = (frames_total * payload_len) as f64 / (1024.0 * 1024.0);
+        println!(
+            "BENCH frames={} payload={}B tx_base={:.0}pps/{:.1}MBs({:.3}s) tx_opt={:.0}pps/{:.1}MBs({:.3}s) speedup={:.2}x rx_opt={:.0}pps/{:.1}MBs({:.3}s)",
+            frames_total,
+            payload_len,
+            frames_total as f64 / base_s,
+            mb / base_s,
+            base_s,
+            frames_total as f64 / opt_s,
+            mb / opt_s,
+            opt_s,
+            base_s / opt_s,
+            frames_total as f64 / rx_s,
+            mb / rx_s,
+            rx_s,
+        );
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 }
