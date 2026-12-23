@@ -1019,6 +1019,7 @@ fn encode_stdio(v: &StdioSpec, w: &mut BinWriter) {
     w.str(&v.stdout);
     w.str(&v.stderr);
     w.bool(v.terminal);
+    w.bool(v.cri_log_format);
 }
 
 fn decode_stdio(r: &mut BinReader<'_>) -> io::Result<StdioSpec> {
@@ -1027,6 +1028,7 @@ fn decode_stdio(r: &mut BinReader<'_>) -> io::Result<StdioSpec> {
         stdout: r.str()?,
         stderr: r.str()?,
         terminal: r.bool()?,
+        cri_log_format: r.bool()?,
     })
 }
 
