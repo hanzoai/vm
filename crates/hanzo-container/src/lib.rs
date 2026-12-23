@@ -26,14 +26,14 @@ pub use oci::{
 pub use protocol::{
     bind_tcp_socket, bind_unix_socket, decode_zap_payload, derive_abstract_socket_name,
     derive_socket_path, encode_zap_payload, format_zap_tcp_address, format_zap_unix_address,
-    format_zap_vsock_address, parse_zap_tcp_address, parse_zap_unix_address,
-    read_zap_request_frame, read_zap_response_frame, serve_zap_tcp_listener,
-    serve_zap_unix_listener, write_zap_request_frame, write_zap_response_frame, RpcCode,
-    TaskRpcRequest, TaskRpcResponse, TaskRpcResult, TaskService, ZapFrameHeader, ZapOpcode,
-    ZapTcpClient, ZapUnixClient, MAX_ZAP_FRAME_BYTES, RUNTIME_TYPE, RUNTIME_TYPE_V2,
-    TASK_API_VERSION, ZAP_FLAG_ERROR, ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE, ZAP_FLAG_TCP,
-    ZAP_FLAG_VSOCK, ZAP_HEADER_LEN, ZAP_MAGIC, ZAP_TCP_TRANSPORT, ZAP_UNIX_TRANSPORT,
-    ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
+    format_zap_vsock_address, load_pq_tls_client_config, load_pq_tls_server_config,
+    parse_zap_tcp_address, parse_zap_unix_address, pq_tls_provider, read_zap_request_frame,
+    read_zap_response_frame, serve_zap_tcp_listener, serve_zap_unix_listener,
+    write_zap_request_frame, write_zap_response_frame, RpcCode, TaskRpcRequest, TaskRpcResponse,
+    TaskRpcResult, TaskService, ZapFrameHeader, ZapOpcode, ZapTcpClient, ZapUnixClient,
+    MAX_ZAP_FRAME_BYTES, RUNTIME_TYPE, RUNTIME_TYPE_V2, TASK_API_VERSION, ZAP_FLAG_ERROR,
+    ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE, ZAP_FLAG_TCP, ZAP_FLAG_VSOCK, ZAP_HEADER_LEN, ZAP_MAGIC,
+    ZAP_TCP_TRANSPORT, ZAP_UNIX_TRANSPORT, ZAP_VERSION, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
 };
 pub use runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,

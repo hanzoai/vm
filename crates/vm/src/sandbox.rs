@@ -14,8 +14,9 @@ use crate::backend::terminal;
 use crate::backend::*;
 
 use vm_proto::auth::{self, Token};
+use vm_proto::frame::{self, BinCodec};
 use vm_proto::{
-    frame, ChmodRequest, CopyRequest, DiscardRequest, ExecRequest, ForwardRequest, ForwardResponse,
+    ChmodRequest, CopyRequest, DiscardRequest, ExecRequest, ForwardRequest, ForwardResponse,
     FsOkResponse, MkdirRequest, MountRequest, MountResponse, PortMapping, ReadDirRequest,
     ReadDirResponse, ReadFileRequest, RemoveRequest, RenameRequest, StatRequest, StatResponse,
     WatchRequest, WriteFileRequest, WriteFileResponse, VSOCK_PORT, VSOCK_PORT_FORWARD,
@@ -624,11 +625,11 @@ impl Sandbox {
     fn send_mount_requests(&self, writer: &mut impl Write, reader: &mut impl Read) -> Result<()> {
         let mounts = std::mem::take(&mut *self.mounts.lock().unwrap());
         for req in &mounts {
-            frame::send_json(writer, frame::MOUNT_REQ, &req).context("sending mount request")?;
+            frame::send_bin(writer, frame::MOUNT_REQ, req).context("sending mount request")?;
             let (_msg_type, payload) = frame::read_frame(reader)
                 .context("reading mount response")?
                 .context("guest closed connection during mount init")?;
-            let resp: MountResponse = match serde_json::from_slice(&payload) {
+            let resp = match MountResponse::from_bin_bytes(&payload) {
                 Ok(r) => r,
                 Err(_) => {
                     bail!(
@@ -681,7 +682,7 @@ impl Sandbox {
             cols: None,
             cwd: None,
         };
-        frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
 
         let mut exit_code = 0;
 
@@ -732,7 +733,9 @@ impl Sandbox {
         frame::write_frame(&mut writer, frame::ATTEST_REQ, bind)?;
         match frame::read_frame(&mut reader).context("reading attest response")? {
             Some((frame::ATTEST_RESP, payload)) => {
-                serde_json::from_slice(&payload).context("reading the guest's attestation status")
+                let (platform, report) = frame::decode_attest_status(&payload)
+                    .context("reading the guest's attestation status")?;
+                Ok(vm_measure::attest::Status { platform, report })
             }
             Some((frame::ERROR, payload)) => bail!("{}", String::from_utf8_lossy(&payload)),
             Some((other, _)) => bail!("unexpected frame type 0x{other:02x} in attest response"),
@@ -750,7 +753,7 @@ impl Sandbox {
         let req = ReadFileRequest {
             path: path.to_string(),
         };
-        frame::send_json(&mut writer, frame::READ_FILE_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::READ_FILE_REQ, &req)?;
 
         match frame::read_frame(&mut reader).context("reading read_file response")? {
             Some((frame::READ_FILE_RESP, payload)) => Ok(payload),
@@ -778,15 +781,15 @@ impl Sandbox {
             path: path.to_string(),
             len: content.len() as u64,
         };
-        frame::send_json(&mut writer, frame::WRITE_FILE_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::WRITE_FILE_REQ, &req)?;
         frame::write_frame(&mut writer, frame::WRITE_FILE_DATA, content)?;
 
         let (_msg_type, payload) = frame::read_frame(&mut reader)
             .context("reading write_file response")?
             .context("guest closed connection during write_file")?;
 
-        let resp: WriteFileResponse =
-            serde_json::from_slice(&payload).context("parsing write_file response")?;
+        let resp =
+            WriteFileResponse::from_bin_bytes(&payload).context("parsing write_file response")?;
 
         if !resp.ok {
             bail!(
@@ -799,19 +802,19 @@ impl Sandbox {
     }
 
     /// Send a request and expect FS_OK_RESP or ERROR. Used by void fs ops.
-    fn void_fs_op(&self, req_frame: u8, req: &impl serde::Serialize) -> Result<()> {
+    fn void_fs_op(&self, req_frame: u8, req: &impl frame::BinCodec) -> Result<()> {
         let stream = self.connect_vsock()?;
         let mut writer = stream.try_clone()?;
         let mut reader = stream;
 
         self.send_mount_requests(&mut writer, &mut reader)?;
 
-        frame::send_json(&mut writer, req_frame, req)?;
+        frame::send_bin(&mut writer, req_frame, req)?;
 
         match frame::read_frame(&mut reader).context("reading fs op response")? {
             Some((frame::FS_OK_RESP, payload)) => {
-                let resp: FsOkResponse =
-                    serde_json::from_slice(&payload).context("parsing fs ok response")?;
+                let resp =
+                    FsOkResponse::from_bin_bytes(&payload).context("parsing fs ok response")?;
                 if !resp.ok {
                     bail!("{}", resp.error.unwrap_or_else(|| "unknown error".into()));
                 }
@@ -858,20 +861,18 @@ impl Sandbox {
             extract,
             strip_components,
         };
-        frame::send_json(&mut writer, frame::DOWNLOAD_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::DOWNLOAD_REQ, &req)?;
 
         // Read progress frames until FS_OK_RESP or ERROR
         loop {
             match frame::read_frame(&mut reader)? {
                 Some((frame::DOWNLOAD_PROGRESS, payload)) => {
-                    if let Ok(progress) =
-                        serde_json::from_slice::<vm_proto::DownloadProgress>(&payload)
-                    {
+                    if let Ok(progress) = vm_proto::DownloadProgress::from_bin_bytes(&payload) {
                         on_progress(progress);
                     }
                 }
                 Some((frame::FS_OK_RESP, payload)) => {
-                    let resp: FsOkResponse = serde_json::from_slice(&payload)?;
+                    let resp = FsOkResponse::from_bin_bytes(&payload)?;
                     if !resp.ok {
                         bail!("{}", resp.error.unwrap_or_else(|| "download failed".into()));
                     }
@@ -898,11 +899,11 @@ impl Sandbox {
         let req = ReadDirRequest {
             path: path.to_string(),
         };
-        frame::send_json(&mut writer, frame::READ_DIR_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::READ_DIR_REQ, &req)?;
 
         match frame::read_frame(&mut reader).context("reading read_dir response")? {
             Some((frame::READ_DIR_RESP, payload)) => {
-                Ok(serde_json::from_slice(&payload).context("parsing read_dir response")?)
+                Ok(ReadDirResponse::from_bin_bytes(&payload).context("parsing read_dir response")?)
             }
             Some((frame::ERROR, payload)) => {
                 bail!("{}", String::from_utf8_lossy(&payload));
@@ -924,11 +925,11 @@ impl Sandbox {
         let req = StatRequest {
             path: path.to_string(),
         };
-        frame::send_json(&mut writer, frame::STAT_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::STAT_REQ, &req)?;
 
         match frame::read_frame(&mut reader).context("reading stat response")? {
             Some((frame::STAT_RESP, payload)) => {
-                Ok(serde_json::from_slice(&payload).context("parsing stat response")?)
+                Ok(StatResponse::from_bin_bytes(&payload).context("parsing stat response")?)
             }
             Some((frame::ERROR, payload)) => {
                 bail!("{}", String::from_utf8_lossy(&payload));
@@ -1015,7 +1016,7 @@ impl Sandbox {
             cols: None,
             cwd: cwd.map(|s| s.to_string()),
         };
-        frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
 
         Ok(stream)
     }
@@ -1056,7 +1057,7 @@ impl Sandbox {
             cols: Some(cols),
             cwd: cwd.map(|s| s.to_string()),
         };
-        frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
 
         Ok(stream)
     }
@@ -1074,7 +1075,7 @@ impl Sandbox {
             path: path.to_string(),
             recursive,
         };
-        frame::send_json(&mut writer, frame::WATCH_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::WATCH_REQ, &req)?;
 
         Ok(stream)
     }
@@ -1103,7 +1104,7 @@ impl Sandbox {
             cols: Some(cols),
             cwd: None,
         };
-        frame::send_json(&mut writer, frame::EXEC_REQ, &req)?;
+        frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
 
         // Enter raw mode - TerminalState restores on drop
         let _raw_guard = terminal::TerminalState::enter_raw_mode(stdin_fd);
@@ -1380,14 +1381,13 @@ fn open_forward_stream(vm: &VirtualMachine, token: &Token, guest_port: u16) -> R
 
     // Send forward request
     let req = ForwardRequest { port: guest_port };
-    frame::send_json(&mut vsock_stream, frame::FWD_REQ, &req)?;
+    frame::send_bin(&mut vsock_stream, frame::FWD_REQ, &req)?;
 
     // Read response frame
     let (_msg_type, payload) = frame::read_frame(&mut vsock_stream)
         .context("reading forward response")?
         .context("guest closed connection during forward handshake")?;
-    let resp: ForwardResponse =
-        serde_json::from_slice(&payload).context("parsing forward response")?;
+    let resp = ForwardResponse::from_bin_bytes(&payload).context("parsing forward response")?;
 
     if resp.status != "ok" {
         bail!(

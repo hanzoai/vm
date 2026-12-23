@@ -14,12 +14,13 @@ use tokio_rustls::TlsAcceptor;
 /// TLS key-exchange policy for the local guest <-> host secret-injection proxy.
 ///
 /// The proxy always enforces TLS 1.3 only (no TLS 1.2) and defaults to strict
-/// post-quantum key exchange (`X25519MLKEM768` only, zero classical fallback).
+/// pure post-quantum key exchange (`MLKEM1024` only, zero hybrid or classical
+/// fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuestTlsPolicy {
-    /// Strict TLS 1.3 + PQ key exchange (`X25519MLKEM768`) only (unconditional
-    /// default). Rejects classical-only clients (including `X25519` and NIST
-    /// P-curves) fail-closed.
+    /// Strict TLS 1.3 + pure PQ key exchange (`MLKEM1024`) only (unconditional
+    /// default). Rejects hybrid (`X25519MLKEM768`), classical (`X25519`, NIST
+    /// P-curves), and TLS 1.2 clients fail-closed.
     #[default]
     PqStrict,
     /// Explicit legacy opt-out: TLS 1.3 only, prioritizing PQ `X25519MLKEM768`
@@ -29,14 +30,14 @@ pub enum GuestTlsPolicy {
     /// # Security Warning
     /// Classical `X25519` key exchange is vulnerable to harvest-now-decrypt-later
     /// quantum attacks and is disabled by default. Opt in explicitly ONLY for
-    /// legacy guest runtimes whose TLS stacks do not yet support `X25519MLKEM768`.
+    /// legacy guest runtimes whose TLS stacks do not yet support `MLKEM1024`.
     LegacyClassicalFallback,
 }
 
 fn crypto_provider_for(policy: GuestTlsPolicy) -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = match policy {
-        GuestTlsPolicy::PqStrict => vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        GuestTlsPolicy::PqStrict => vec![aws_lc_rs::kx_group::MLKEM1024],
         GuestTlsPolicy::LegacyClassicalFallback => vec![
             aws_lc_rs::kx_group::X25519MLKEM768,
             aws_lc_rs::kx_group::X25519,
@@ -55,8 +56,8 @@ pub struct CertificateAuthority {
 }
 
 impl CertificateAuthority {
-    /// Generate a new self-signed root CA enforcing strict TLS 1.3 + PQ-only
-    /// key exchange (`X25519MLKEM768`, zero classical fallback) by default.
+    /// Generate a new self-signed root CA enforcing strict TLS 1.3 + pure PQ
+    /// key exchange (`MLKEM1024`, zero hybrid or classical fallback) by default.
     pub fn new() -> anyhow::Result<Self> {
         Self::with_policy(GuestTlsPolicy::PqStrict)
     }
@@ -231,8 +232,35 @@ mod tests {
         assert!(Arc::ptr_eq(&c1, &c2));
     }
 
+    fn tls12_client_hello() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version: TLS 1.2
+        body.extend_from_slice(&[0x42; 32]); // random
+        body.push(0x00); // session_id len
+        body.extend_from_slice(&[0x00, 0x02, 0xc0, 0x2f]); // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        body.extend_from_slice(&[0x01, 0x00]); // null compression
+        // supported_versions extension offering only TLS 1.2 (0x0303)
+        let ext = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x03];
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01); // ClientHello
+        let hs_len = body.len();
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.extend_from_slice(&[0x16, 0x03, 0x03]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
     #[test]
-    fn test_default_is_strict_pq_and_rejects_classical_x25519_fail_closed() {
+    fn test_default_is_strict_pq_mlkem1024_and_rejects_hybrid_classical_and_tls12() {
         init_crypto();
         assert_eq!(GuestTlsPolicy::default(), GuestTlsPolicy::PqStrict);
 
@@ -241,13 +269,20 @@ mod tests {
         let srv = ca.server_config_for_domain("api.example.com").unwrap();
         let ca_der = CertificateDer::from(ca.ca_cert.der().to_vec());
 
-        // PQ-capable guest negotiates X25519MLKEM768 over TLS 1.3.
+        // Pure PQ MLKEM1024 negotiates over TLS 1.3.
         let pq_client = client_cfg_with_kx(
             ca_der.clone(),
-            vec![aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519],
+            vec![aws_lc_rs::kx_group::MLKEM1024],
         );
         let group = run_handshake(srv.clone(), pq_client, "api.example.com").unwrap();
-        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(group, NamedGroup::MLKEM1024);
+
+        // Hybrid X25519MLKEM768-only TLS 1.3 client is rejected fail-closed by default.
+        let hybrid_client = client_cfg_with_kx(
+            ca_der.clone(),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        );
+        assert!(run_handshake(srv.clone(), hybrid_client, "api.example.com").is_err());
 
         // Classical X25519-only TLS 1.3 client is rejected fail-closed by default.
         let classical_client = client_cfg_with_kx(ca_der.clone(), vec![aws_lc_rs::kx_group::X25519]);
@@ -255,7 +290,14 @@ mod tests {
 
         // NIST P-256-only client is rejected fail-closed by default.
         let p256_client = client_cfg_with_kx(ca_der, vec![aws_lc_rs::kx_group::SECP256R1]);
-        assert!(run_handshake(srv, p256_client, "api.example.com").is_err());
+        assert!(run_handshake(srv.clone(), p256_client, "api.example.com").is_err());
+
+        // TLS 1.2 ClientHello is rejected fail-closed.
+        let mut server = ServerConnection::new(srv).unwrap();
+        let hello = tls12_client_hello();
+        let mut slice = hello.as_slice();
+        server.read_tls(&mut slice).unwrap();
+        assert!(server.process_new_packets().is_err());
     }
 
     #[test]

@@ -206,18 +206,21 @@ fn cli_start_daemon_serves_multi_container_pod_and_delete_cleans_up() {
     let sock_path = derive_socket_path(&state_dir, "k8s.io", "pod-live-1");
     assert!(sock_path.exists());
 
-    // 1b. Non-ZAP frame sent to daemon socket must be rejected cleanly without taking down server
-    {
+    // 1b. Non-ZAP1 frames (legacy length-prefixed JSON and old ZAP\x01 header) must be rejected cleanly
+    for bad in [
+        b"\x00\x00\x00\x0d{\"legacy\":1}".as_slice(),
+        b"ZAP\x01\x00\x01\x00\x10\x00\x00\x00\x01\x00\x00\x00\x01x".as_slice(),
+    ] {
         let mut raw = UnixStream::connect(&sock_path).unwrap();
-        raw.write_all(b"\x00\x00\x00\x0d{\"legacy\":1}").unwrap();
+        raw.write_all(bad).unwrap();
         let _ = raw.shutdown(std::net::Shutdown::Write);
         let mut resp = Vec::new();
         match raw.read_to_end(&mut resp) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
-            Err(e) => panic!("unexpected error reading rejected non-ZAP stream: {e}"),
+            Err(e) => panic!("unexpected error reading rejected non-ZAP1 stream: {e}"),
         }
-        assert!(resp.is_empty(), "daemon must reject non-ZAP frames cleanly");
+        assert!(resp.is_empty(), "daemon must reject non-ZAP1 frames cleanly");
     }
 
     // 2. Drive pod sandbox + workload container over native ZAP (`zap+unix://`) RPC
@@ -301,4 +304,18 @@ fn cli_start_daemon_serves_multi_container_pod_and_delete_cleans_up() {
     assert!(del_out.status.success());
     let _exit: serde_json::Value = serde_json::from_slice(&del_out.stdout).unwrap();
     assert!(!sock_path.exists());
+}
+
+#[test]
+fn cli_serve_listen_without_tls_certs_fails_closed() {
+    let out = Command::new(bin())
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--tls-cert") && stderr.contains("ML-KEM-1024"),
+        "unexpected stderr: {stderr}"
+    );
 }

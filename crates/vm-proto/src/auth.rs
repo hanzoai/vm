@@ -198,12 +198,22 @@ pub fn serve(
     token: Option<&Token>,
     claim: impl FnOnce() -> bool,
 ) -> bool {
-    let mut head = [0u8; 5];
-    if stream.read_exact(&mut head).is_err() || head != [0, 0, 0, TOKEN_LEN as u8 + 1, AUTH_REQ] {
+    let mut hdr = [0u8; frame::ZAP_HEADER_SIZE];
+    if stream.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let Ok((msg_type, flags, plen, req_id, want_crc)) = frame::parse_header(&hdr, TOKEN_LEN)
+    else {
+        return false;
+    };
+    if msg_type != AUTH_REQ || flags != 0 || plen != TOKEN_LEN || req_id != 0 {
         return false;
     }
     let mut offered = [0u8; TOKEN_LEN];
     if stream.read_exact(&mut offered).is_err() {
+        return false;
+    }
+    if frame::compute_frame_crc(&hdr, &offered) != want_crc {
         return false;
     }
     match token {
@@ -410,7 +420,15 @@ mod tests {
     fn missing_token_is_refused() {
         // A client that skips authentication and goes straight to a request.
         let (admitted, outcome) = exchange(Some(TOKEN), |s| {
-            frame::write_frame(s, frame::EXEC_REQ, br#"{"argv":["id"]}"#)?;
+            let req = crate::ExecRequest {
+                argv: vec!["id".into()],
+                env: std::collections::HashMap::new(),
+                tty: None,
+                rows: None,
+                cols: None,
+                cwd: None,
+            };
+            frame::send_bin(s, frame::EXEC_REQ, &req)?;
             match frame::read_frame(s) {
                 Ok(Some(_)) => Err(io::Error::other(
                     "the guest answered an unauthenticated request",
@@ -483,8 +501,8 @@ mod tests {
         let (mut peer, mut guest) = tcp_pair();
         let wait = Duration::from_millis(300);
         let trickle = std::thread::spawn(move || {
-            let frame = [0, 0, 0, TOKEN_LEN as u8 + 1, AUTH_REQ];
-            for byte in frame.iter().chain(&TOKEN) {
+            let frame = frame::encode_frame(AUTH_REQ, 0, 0, &TOKEN).unwrap();
+            for byte in frame.iter() {
                 if peer.write_all(&[*byte]).is_err() {
                     break;
                 }

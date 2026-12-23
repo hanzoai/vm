@@ -19,10 +19,11 @@ use serde::Serialize;
 
 use hanzo_container::{
     bind_tcp_socket, bind_unix_socket, current_capabilities, derive_socket_path,
-    format_zap_tcp_address, format_zap_unix_address, serve_zap_tcp_listener,
-    serve_zap_unix_listener, CheckpointParams, CreateParams, ExitOutcome, OciSpec, RestoreParams,
-    RuntimeConfig, RuntimeManager, SecurityPolicy, StdioSpec, TaskRpcRequest, TaskService,
-    VmAssets, VmPlan, ZapUnixClient, ZAP_UNIX_TRANSPORT, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
+    format_zap_tcp_address, format_zap_unix_address, load_pq_tls_server_config,
+    serve_zap_tcp_listener, serve_zap_unix_listener, CheckpointParams, CreateParams, ExitOutcome,
+    OciSpec, RestoreParams, RuntimeConfig, RuntimeManager, SecurityPolicy, StdioSpec,
+    TaskRpcRequest, TaskService, VmAssets, VmPlan, ZapUnixClient, ZAP_UNIX_TRANSPORT,
+    ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
 };
 
 #[derive(Debug, Parser)]
@@ -96,6 +97,15 @@ enum Commands {
         /// Optional TCP listen address for `zap+tcp://` (e.g. `0.0.0.0:9654`).
         #[arg(long)]
         listen: Option<String>,
+        /// PEM certificate chain path for mandatory TLS 1.3 ML-KEM-1024 on `--listen`.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key path for mandatory TLS 1.3 ML-KEM-1024 on `--listen`.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Optional PEM client CA bundle path to require mutual TLS on `--listen`.
+        #[arg(long)]
+        tls_client_ca: Option<PathBuf>,
     },
     /// Emit machine-readable HIP-1146 capability and backend matrix JSON.
     Capabilities,
@@ -159,8 +169,18 @@ fn main() -> Result<()> {
         Some(Commands::Serve {
             ref socket,
             ref listen,
+            ref tls_cert,
+            ref tls_key,
+            ref tls_client_ca,
         }) => {
-            cmd_serve(&cli, socket.clone(), listen.clone())?;
+            cmd_serve(
+                &cli,
+                socket.clone(),
+                listen.clone(),
+                tls_cert.clone(),
+                tls_key.clone(),
+                tls_client_ca.clone(),
+            )?;
         }
         Some(Commands::Benchmark { iterations }) => {
             let report = run_benchmark(iterations.max(1))?;
@@ -170,7 +190,7 @@ fn main() -> Result<()> {
             // Default containerd runtime v2 invocation without subcommand enters serve mode
             // when `--id` is set, otherwise prints usage guidance.
             if !cli.id.is_empty() {
-                cmd_serve(&cli, None, None)?;
+                cmd_serve(&cli, None, None, None, None, None)?;
             } else {
                 bail!(
                     "no subcommand specified (use --help, capabilities, benchmark, validate, start, delete, or serve)"
@@ -293,6 +313,9 @@ fn cmd_serve(
     cli: &Cli,
     socket_override: Option<PathBuf>,
     listen_addr: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
 ) -> Result<()> {
     let sock_path: Option<PathBuf> = match socket_override {
         Some(p) => Some(p),
@@ -305,6 +328,22 @@ fn cmd_serve(
             };
             Some(derive_socket_path(&cli.state_dir, &cli.namespace, id))
         }
+    };
+
+    let tcp_tls = if listen_addr.is_some() {
+        let cert = tls_cert.as_deref().context(
+            "--listen requires --tls-cert and --tls-key (TLS 1.3 ML-KEM-1024; plaintext zap+tcp is disabled)",
+        )?;
+        let key = tls_key.as_deref().context(
+            "--listen requires --tls-cert and --tls-key (TLS 1.3 ML-KEM-1024; plaintext zap+tcp is disabled)",
+        )?;
+        Some(load_pq_tls_server_config(
+            cert,
+            key,
+            tls_client_ca.as_deref(),
+        )?)
+    } else {
+        None
     };
 
     let cfg = if cli.simulate {
@@ -329,25 +368,25 @@ fn cmd_serve(
     };
     let service = Arc::new(TaskService::new(rt));
 
-    match (sock_path, listen_addr) {
-        (Some(sock), Some(addr)) => {
+    match (sock_path, listen_addr, tcp_tls) {
+        (Some(sock), Some(addr), Some(tls_cfg)) => {
             let unix_listener = bind_unix_socket(&sock)?;
             let tcp_listener = bind_tcp_socket(&addr)?;
             tracing::info!(
-                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {} and {}",
+                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {} and {} (TLS 1.3 ML-KEM-1024)",
                 format_zap_unix_address(&sock),
                 format_zap_tcp_address(&addr)
             );
             let tcp_svc = Arc::clone(&service);
             let tcp_handle = std::thread::Builder::new()
                 .name("hc-zap-tcp".into())
-                .spawn(move || serve_zap_tcp_listener(tcp_listener, tcp_svc))?;
+                .spawn(move || serve_zap_tcp_listener(tcp_listener, tls_cfg, tcp_svc))?;
             let unix_res = serve_zap_unix_listener(unix_listener, service);
             let _ = std::fs::remove_file(&sock);
             let _ = tcp_handle.join();
             unix_res
         }
-        (Some(sock), None) => {
+        (Some(sock), None, None) => {
             let listener = bind_unix_socket(&sock)?;
             tracing::info!(
                 "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
@@ -357,15 +396,15 @@ fn cmd_serve(
             let _ = std::fs::remove_file(&sock);
             res
         }
-        (None, Some(addr)) => {
+        (None, Some(addr), Some(tls_cfg)) => {
             let listener = bind_tcp_socket(&addr)?;
             tracing::info!(
-                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
+                "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {} (TLS 1.3 ML-KEM-1024)",
                 format_zap_tcp_address(&addr)
             );
-            serve_zap_tcp_listener(listener, service)
+            serve_zap_tcp_listener(listener, tls_cfg, service)
         }
-        (None, None) => bail!("serve requires --socket or --listen"),
+        _ => bail!("serve requires --socket or --listen"),
     }
 }
 
@@ -643,13 +682,20 @@ mod cli_tests {
             "/run/hanzo/vm.sock",
             "--listen",
             "0.0.0.0:9654",
+            "--tls-cert",
+            "/etc/hanzo/tls.crt",
+            "--tls-key",
+            "/etc/hanzo/tls.key",
         ])
         .unwrap();
         assert!(matches!(
             serve_cli.command,
             Some(Commands::Serve {
                 socket: Some(_),
-                listen: Some(_)
+                listen: Some(_),
+                tls_cert: Some(_),
+                tls_key: Some(_),
+                tls_client_ca: None,
             })
         ));
     }

@@ -14,7 +14,6 @@ path = "src/main.rs"
 vm-proto = { version = "2.2.2", path = "../vm-proto" }
 vm-measure = { version = "2.2.2", path = "../vm-measure" }
 libc = "0.2"
-serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 flate2 = "1"
 tar = "0.4.45"

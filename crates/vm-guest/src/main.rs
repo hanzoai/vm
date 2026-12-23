@@ -6,7 +6,7 @@ mod guest {
     use std::process::{Command, Stdio};
 
     use vm_proto::auth;
-    use vm_proto::frame;
+    use vm_proto::frame::{self, BinCodec};
     use vm_proto::{
         ChmodRequest, CopyRequest, DirEntry, DiscardRequest, DownloadProgress, DownloadRequest,
         ExecRequest, ForwardRequest, ForwardResponse, FsOkResponse, MkdirRequest, MountRequest,
@@ -220,6 +220,16 @@ mod guest {
             Some("mode=1777"),
         );
         mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", None);
+        std::fs::create_dir_all("/sys/fs/bpf").ok();
+        mount_fs("bpf", "/sys/fs/bpf", "bpf", None);
+        std::fs::create_dir_all("/run").ok();
+        mount_fs_with_flags(
+            "tmpfs",
+            "/run",
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0755"),
+        );
     }
 
     fn process_mount(req: &MountRequest) -> MountResponse {
@@ -555,20 +565,14 @@ mod guest {
         }
     }
 
-    /// Write a binary frame using `writev` for a single atomic syscall.
+    /// Write a ZAP1 binary frame using `writev` for a single atomic syscall.
     /// Used by the PTY poll loop where we have a raw fd instead of a std Write.
     fn write_frame_fd(fd: i32, msg_type: u8, payload: &[u8]) {
-        let len = 1u32 + payload.len() as u32;
-        let len_bytes = len.to_be_bytes();
-        let type_byte = [msg_type];
+        let hdr = frame::encode_header(msg_type, 0, 0, payload);
         let iov = [
             libc::iovec {
-                iov_base: len_bytes.as_ptr() as *mut libc::c_void,
-                iov_len: 4,
-            },
-            libc::iovec {
-                iov_base: type_byte.as_ptr() as *mut libc::c_void,
-                iov_len: 1,
+                iov_base: hdr.as_ptr() as *mut libc::c_void,
+                iov_len: hdr.len(),
             },
             libc::iovec {
                 iov_base: payload.as_ptr() as *mut libc::c_void,
@@ -576,7 +580,7 @@ mod guest {
             },
         ];
         unsafe {
-            libc::writev(fd, iov.as_ptr(), 3);
+            libc::writev(fd, iov.as_ptr(), 2);
         }
     }
 
@@ -600,7 +604,7 @@ mod guest {
                     }
                 },
                 frame::MOUNT_REQ => {
-                    let mount_req: MountRequest = match serde_json::from_slice(&payload) {
+                    let mount_req = match MountRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid mount request: {}", e);
@@ -609,10 +613,10 @@ mod guest {
                         }
                     };
                     let resp = process_mount(&mount_req);
-                    let _ = frame::send_json(&mut writer, frame::MOUNT_RESP, &resp);
+                    let _ = frame::send_bin(&mut writer, frame::MOUNT_RESP, &resp);
                 }
                 frame::EXEC_REQ => {
-                    let req: ExecRequest = match serde_json::from_slice(&payload) {
+                    let req = match ExecRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid exec request: {}", e);
@@ -641,7 +645,7 @@ mod guest {
                     return;
                 }
                 frame::WATCH_REQ => {
-                    let req: WatchRequest = match serde_json::from_slice(&payload) {
+                    let req = match WatchRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid watch request: {}", e);
@@ -653,7 +657,7 @@ mod guest {
                     return;
                 }
                 frame::READ_FILE_REQ => {
-                    let req: ReadFileRequest = match serde_json::from_slice(&payload) {
+                    let req = match ReadFileRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid read_file request: {}", e);
@@ -664,7 +668,7 @@ mod guest {
                     handle_read_file(&req, &mut writer);
                 }
                 frame::WRITE_FILE_REQ => {
-                    let req: WriteFileRequest = match serde_json::from_slice(&payload) {
+                    let req = match WriteFileRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid write_file request: {}", e);
@@ -675,7 +679,7 @@ mod guest {
                     handle_write_file(&req, &mut reader, &mut writer);
                 }
                 frame::MKDIR_REQ => {
-                    let req: MkdirRequest = match serde_json::from_slice(&payload) {
+                    let req = match MkdirRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid mkdir request: {}", e);
@@ -686,7 +690,7 @@ mod guest {
                     handle_mkdir(&req, &mut writer);
                 }
                 frame::READ_DIR_REQ => {
-                    let req: ReadDirRequest = match serde_json::from_slice(&payload) {
+                    let req = match ReadDirRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid read_dir request: {}", e);
@@ -697,7 +701,7 @@ mod guest {
                     handle_read_dir(&req, &mut writer);
                 }
                 frame::STAT_REQ => {
-                    let req: StatRequest = match serde_json::from_slice(&payload) {
+                    let req = match StatRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid stat request: {}", e);
@@ -708,7 +712,7 @@ mod guest {
                     handle_stat(&req, &mut writer);
                 }
                 frame::REMOVE_REQ => {
-                    let req: RemoveRequest = match serde_json::from_slice(&payload) {
+                    let req = match RemoveRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid remove request: {}", e);
@@ -719,7 +723,7 @@ mod guest {
                     handle_remove(&req, &mut writer);
                 }
                 frame::DISCARD_REQ => {
-                    let req: DiscardRequest = match serde_json::from_slice(&payload) {
+                    let req = match DiscardRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid discard request: {}", e);
@@ -730,7 +734,7 @@ mod guest {
                     handle_discard(&req, &mut writer);
                 }
                 frame::RENAME_REQ => {
-                    let req: RenameRequest = match serde_json::from_slice(&payload) {
+                    let req = match RenameRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid rename request: {}", e);
@@ -741,7 +745,7 @@ mod guest {
                     handle_rename(&req, &mut writer);
                 }
                 frame::COPY_REQ => {
-                    let req: CopyRequest = match serde_json::from_slice(&payload) {
+                    let req = match CopyRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid copy request: {}", e);
@@ -752,7 +756,7 @@ mod guest {
                     handle_copy(&req, &mut writer);
                 }
                 frame::CHMOD_REQ => {
-                    let req: ChmodRequest = match serde_json::from_slice(&payload) {
+                    let req = match ChmodRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid chmod request: {}", e);
@@ -763,7 +767,7 @@ mod guest {
                     handle_chmod(&req, &mut writer);
                 }
                 frame::DOWNLOAD_REQ => {
-                    let req: DownloadRequest = match serde_json::from_slice(&payload) {
+                    let req = match DownloadRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             let msg = format!("invalid download request: {}", e);
@@ -783,11 +787,9 @@ mod guest {
                         let _ = frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
                         continue;
                     };
-                    let _ = frame::send_json(
-                        &mut writer,
-                        frame::ATTEST_RESP,
-                        &vm_measure::attest::status(&bind),
-                    );
+                    let st = vm_measure::attest::status(&bind);
+                    let encoded = frame::encode_attest_status(&st.platform, st.report.as_deref());
+                    let _ = frame::write_frame(&mut writer, frame::ATTEST_RESP, &encoded);
                 }
                 _ => {} // unknown type, skip
             }
@@ -814,7 +816,7 @@ mod guest {
                     ok: false,
                     error: Some("expected WRITE_FILE_DATA frame".into()),
                 };
-                let _ = frame::send_json(writer, frame::WRITE_FILE_RESP, &resp);
+                let _ = frame::send_bin(writer, frame::WRITE_FILE_RESP, &resp);
                 return;
             }
         };
@@ -828,7 +830,7 @@ mod guest {
                     data.len()
                 )),
             };
-            let _ = frame::send_json(writer, frame::WRITE_FILE_RESP, &resp);
+            let _ = frame::send_bin(writer, frame::WRITE_FILE_RESP, &resp);
             return;
         }
 
@@ -845,14 +847,14 @@ mod guest {
                     ok: true,
                     error: None,
                 };
-                let _ = frame::send_json(writer, frame::WRITE_FILE_RESP, &resp);
+                let _ = frame::send_bin(writer, frame::WRITE_FILE_RESP, &resp);
             }
             Err(e) => {
                 let resp = WriteFileResponse {
                     ok: false,
                     error: Some(format!("write_file {}: {}", req.path, e)),
                 };
-                let _ = frame::send_json(writer, frame::WRITE_FILE_RESP, &resp);
+                let _ = frame::send_bin(writer, frame::WRITE_FILE_RESP, &resp);
             }
         }
     }
@@ -862,7 +864,7 @@ mod guest {
             ok: true,
             error: None,
         };
-        let _ = frame::send_json(writer, frame::FS_OK_RESP, &resp);
+        let _ = frame::send_bin(writer, frame::FS_OK_RESP, &resp);
     }
 
     fn send_fs_err(writer: &mut impl Write, msg: String) {
@@ -986,7 +988,7 @@ mod guest {
                                 bytes_downloaded,
                                 total_bytes,
                             };
-                            let _ = frame::send_json(writer, frame::DOWNLOAD_PROGRESS, &progress);
+                            let _ = frame::send_bin(writer, frame::DOWNLOAD_PROGRESS, &progress);
                         }
                     }
                     Err(e) => {
@@ -1030,7 +1032,7 @@ mod guest {
                     bytes_downloaded: self.progress.bytes,
                     total_bytes: self.progress.total_bytes,
                 };
-                let _ = frame::send_json(self.progress.writer, frame::DOWNLOAD_PROGRESS, &progress);
+                let _ = frame::send_bin(self.progress.writer, frame::DOWNLOAD_PROGRESS, &progress);
             }
             Ok(n)
         }
@@ -1056,7 +1058,7 @@ mod guest {
                     });
                 }
                 let resp = ReadDirResponse { entries };
-                let _ = frame::send_json(writer, frame::READ_DIR_RESP, &resp);
+                let _ = frame::send_bin(writer, frame::READ_DIR_RESP, &resp);
             }
             Err(e) => send_fs_err(writer, format!("read_dir {}: {}", req.path, e)),
         }
@@ -1080,7 +1082,7 @@ mod guest {
                     is_file: m.is_file(),
                     is_symlink: m.file_type().is_symlink(),
                 };
-                let _ = frame::send_json(writer, frame::STAT_RESP, &resp);
+                let _ = frame::send_bin(writer, frame::STAT_RESP, &resp);
             }
             Err(e) => send_fs_err(writer, format!("stat {}: {}", req.path, e)),
         }
@@ -1800,14 +1802,14 @@ mod guest {
             _ => return,
         };
 
-        let req: ForwardRequest = match serde_json::from_slice(&payload) {
+        let req = match ForwardRequest::from_bin_bytes(&payload) {
             Ok(r) => r,
             Err(e) => {
                 let resp = ForwardResponse {
                     status: "error".into(),
                     message: Some(format!("invalid request: {}", e)),
                 };
-                let _ = frame::send_json(&mut stream, frame::FWD_RESP, &resp);
+                let _ = frame::send_bin(&mut stream, frame::FWD_RESP, &resp);
                 return;
             }
         };
@@ -1821,7 +1823,7 @@ mod guest {
                     status: "error".into(),
                     message: Some(format!("connection refused: {}", e)),
                 };
-                let _ = frame::send_json(&mut stream, frame::FWD_RESP, &resp);
+                let _ = frame::send_bin(&mut stream, frame::FWD_RESP, &resp);
                 return;
             }
         };
@@ -1831,7 +1833,7 @@ mod guest {
             status: "ok".into(),
             message: None,
         };
-        if frame::send_json(&mut stream, frame::FWD_RESP, &resp).is_err() {
+        if frame::send_bin(&mut stream, frame::FWD_RESP, &resp).is_err() {
             return;
         }
 

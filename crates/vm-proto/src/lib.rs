@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io;
 
-/// Binary framing for all vsock communication.
+use frame::{BinCodec, BinReader, BinWriter};
+
+/// Pure binary ZAP1 framing for all vsock and runtime communication.
 ///
-/// Frame format: `[u32 BE length][u8 type][payload...]`
-/// Length = size of type byte + payload (excludes the 4-byte length prefix).
-/// Max frame size: 1 MB.
+/// Frame format (20-byte header, matching `hanzo/node/daemon/src/ha/zap.rs`):
+/// `[b"ZAP1"][ver:u8][msg_type:u8][flags:u16 LE][len:u32 LE][req_id:u32 LE][crc32:u32 LE][payload...]`
 pub mod frame;
 
 /// The per-run token that gates every connection to a guest.
@@ -16,7 +18,7 @@ pub mod cid;
 
 // --- Exec protocol ---
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
     #[serde(default)]
@@ -31,6 +33,28 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
 }
 
+impl BinCodec for ExecRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.vec_str(&self.argv);
+        w.map_str(&self.env);
+        w.opt_bool(self.tty);
+        w.opt_u16(self.rows);
+        w.opt_u16(self.cols);
+        w.opt_str(self.cwd.as_deref());
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            argv: r.vec_str()?,
+            env: r.map_str()?,
+            tty: r.opt_bool()?,
+            rows: r.opt_u16()?,
+            cols: r.opt_u16()?,
+            cwd: r.opt_str()?,
+        })
+    }
+}
+
 // --- Port forwarding protocol ---
 
 /// A host:guest port mapping for port forwarding over vsock.
@@ -41,23 +65,47 @@ pub struct PortMapping {
 }
 
 /// Sent by the host over vsock to request forwarding to a guest port.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardRequest {
     pub port: u16,
 }
 
+impl BinCodec for ForwardRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.u16(self.port);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self { port: r.u16()? })
+    }
+}
+
 /// Sent by the guest in response to a ForwardRequest.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardResponse {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
+impl BinCodec for ForwardResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.status);
+        w.opt_str(self.message.as_deref());
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            status: r.str()?,
+            message: r.opt_str()?,
+        })
+    }
+}
+
 // --- Mount protocol ---
 
 /// Sent by the host over vsock to instruct the guest to mount a virtiofs device.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountRequest {
     pub tag: String,
     pub guest_path: String,
@@ -67,8 +115,24 @@ pub struct MountRequest {
     pub read_only: bool,
 }
 
+impl BinCodec for MountRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.tag);
+        w.str(&self.guest_path);
+        w.bool(self.read_only);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            tag: r.str()?,
+            guest_path: r.str()?,
+            read_only: r.bool()?,
+        })
+    }
+}
+
 /// Sent by the guest in response to a MountRequest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountResponse {
     pub tag: String,
     pub ok: bool,
@@ -76,36 +140,104 @@ pub struct MountResponse {
     pub error: Option<String>,
 }
 
+impl BinCodec for MountResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.tag);
+        w.bool(self.ok);
+        w.opt_str(self.error.as_deref());
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            tag: r.str()?,
+            ok: r.bool()?,
+            error: r.opt_str()?,
+        })
+    }
+}
+
 // --- File I/O protocol ---
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadFileRequest {
     pub path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for ReadFileRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self { path: r.str()? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteFileRequest {
     pub path: String,
     pub len: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for WriteFileRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+        w.u64(self.len);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            path: r.str()?,
+            len: r.u64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteFileResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
+impl BinCodec for WriteFileResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.bool(self.ok);
+        w.opt_str(self.error.as_deref());
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            ok: r.bool()?,
+            error: r.opt_str()?,
+        })
+    }
+}
+
 // --- Filesystem operations protocol ---
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsOkResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for FsOkResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.bool(self.ok);
+        w.opt_str(self.error.as_deref());
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            ok: r.bool()?,
+            error: r.opt_str()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
     pub path: String,
@@ -120,25 +252,81 @@ pub struct DownloadRequest {
     pub strip_components: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for DownloadRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.url);
+        w.str(&self.path);
+        w.bool(self.extract);
+        w.u32(self.strip_components);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            url: r.str()?,
+            path: r.str()?,
+            extract: r.bool()?,
+            strip_components: r.u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadProgress {
     pub bytes_downloaded: u64,
     pub total_bytes: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for DownloadProgress {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.u64(self.bytes_downloaded);
+        w.opt_u64(self.total_bytes);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            bytes_downloaded: r.u64()?,
+            total_bytes: r.opt_u64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MkdirRequest {
     pub path: String,
     #[serde(default = "default_true")]
     pub recursive: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for MkdirRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+        w.bool(self.recursive);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            path: r.str()?,
+            recursive: r.bool()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadDirRequest {
     pub path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for ReadDirRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self { path: r.str()? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntry {
     pub name: String,
     #[serde(rename = "type")]
@@ -146,17 +334,67 @@ pub struct DirEntry {
     pub size: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for DirEntry {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.name);
+        w.str(&self.entry_type);
+        w.u64(self.size);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            name: r.str()?,
+            entry_type: r.str()?,
+            size: r.u64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadDirResponse {
     pub entries: Vec<DirEntry>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for ReadDirResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.u32(self.entries.len() as u32);
+        for entry in &self.entries {
+            entry.encode_bin(w);
+        }
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        let count = r.u32()? as usize;
+        if count > r.remaining() / 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "zap: truncated ReadDirResponse",
+            ));
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(DirEntry::decode_bin(r)?);
+        }
+        Ok(Self { entries })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatRequest {
     pub path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for StatRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self { path: r.str()? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatResponse {
     pub size: u64,
     pub mode: u32,
@@ -166,28 +404,88 @@ pub struct StatResponse {
     pub is_symlink: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for StatResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.u64(self.size);
+        w.u32(self.mode);
+        w.u64(self.mtime);
+        w.bool(self.is_dir);
+        w.bool(self.is_file);
+        w.bool(self.is_symlink);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            size: r.u64()?,
+            mode: r.u32()?,
+            mtime: r.u64()?,
+            is_dir: r.bool()?,
+            is_file: r.bool()?,
+            is_symlink: r.bool()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveRequest {
     pub path: String,
     #[serde(default)]
     pub recursive: bool,
 }
 
+impl BinCodec for RemoveRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+        w.bool(self.recursive);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            path: r.str()?,
+            recursive: r.bool()?,
+        })
+    }
+}
+
 /// Discard overlay changes for a file: removes it from the overlay upper dir,
 /// revealing the original host version from the lower layer.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscardRequest {
     /// Path relative to the overlay mount (e.g., "/workspace/src/main.rs")
     pub path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for DiscardRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self { path: r.str()? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenameRequest {
     pub old_path: String,
     pub new_path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for RenameRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.old_path);
+        w.str(&self.new_path);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            old_path: r.str()?,
+            new_path: r.str()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyRequest {
     pub src: String,
     pub dst: String,
@@ -195,19 +493,63 @@ pub struct CopyRequest {
     pub recursive: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+impl BinCodec for CopyRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.src);
+        w.str(&self.dst);
+        w.bool(self.recursive);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            src: r.str()?,
+            dst: r.str()?,
+            recursive: r.bool()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChmodRequest {
     pub path: String,
     pub mode: u32,
 }
 
+impl BinCodec for ChmodRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+        w.u32(self.mode);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            path: r.str()?,
+            mode: r.u32()?,
+        })
+    }
+}
+
 // --- File watching protocol ---
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchRequest {
     pub path: String,
     #[serde(default = "default_true")]
     pub recursive: bool,
+}
+
+impl BinCodec for WatchRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.str(&self.path);
+        w.bool(self.recursive);
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            path: r.str()?,
+            recursive: r.bool()?,
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -257,21 +599,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mount_request_read_only_true_by_default() {
-        let json = r#"{"tag":"mount0","guest_path":"/workspace"}"#;
-        let req: MountRequest = serde_json::from_str(json).unwrap();
-        assert!(req.read_only);
-    }
-
-    #[test]
-    fn mount_request_read_only_false_roundtrips() {
+    fn mount_request_binary_roundtrips() {
         let req = MountRequest {
             tag: "mount0".into(),
             guest_path: "/workspace".into(),
             read_only: false,
         };
-        let json = serde_json::to_string(&req).unwrap();
-        let req2: MountRequest = serde_json::from_str(&json).unwrap();
-        assert!(!req2.read_only);
+        let bytes = req.to_bin_bytes();
+        let req2 = MountRequest::from_bin_bytes(&bytes).unwrap();
+        assert_eq!(req2, req);
+    }
+
+    #[test]
+    fn exec_request_env_encoding_is_deterministic() {
+        let mut env_a = HashMap::new();
+        env_a.insert("Z".into(), "1".into());
+        env_a.insert("A".into(), "2".into());
+        env_a.insert("M".into(), "3".into());
+        let mut env_b = HashMap::new();
+        env_b.insert("A".into(), "2".into());
+        env_b.insert("M".into(), "3".into());
+        env_b.insert("Z".into(), "1".into());
+
+        let req_a = ExecRequest {
+            argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
+            env: env_a,
+            tty: Some(true),
+            rows: Some(24),
+            cols: Some(80),
+            cwd: Some("/workspace".into()),
+        };
+        let req_b = ExecRequest {
+            argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
+            env: env_b,
+            tty: Some(true),
+            rows: Some(24),
+            cols: Some(80),
+            cwd: Some("/workspace".into()),
+        };
+        let ba = req_a.to_bin_bytes();
+        let bb = req_b.to_bin_bytes();
+        assert_eq!(ba, bb);
+        assert_eq!(ExecRequest::from_bin_bytes(&ba).unwrap(), req_a);
+    }
+
+    #[test]
+    fn all_fs_and_forward_types_roundtrip_binary() {
+        let fwd = ForwardRequest { port: 8080 };
+        assert_eq!(ForwardRequest::from_bin_bytes(&fwd.to_bin_bytes()).unwrap(), fwd);
+        let fwd_r = ForwardResponse {
+            status: "ok".into(),
+            message: None,
+        };
+        assert_eq!(
+            ForwardResponse::from_bin_bytes(&fwd_r.to_bin_bytes()).unwrap(),
+            fwd_r
+        );
+        let rd = ReadDirResponse {
+            entries: vec![DirEntry {
+                name: "main.rs".into(),
+                entry_type: "file".into(),
+                size: 42,
+            }],
+        };
+        assert_eq!(
+            ReadDirResponse::from_bin_bytes(&rd.to_bin_bytes()).unwrap(),
+            rd
+        );
+        let st = StatResponse {
+            size: 123,
+            mode: 0o644,
+            mtime: 999,
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        };
+        assert_eq!(StatResponse::from_bin_bytes(&st.to_bin_bytes()).unwrap(), st);
+        let dl = DownloadRequest {
+            url: "https://example.com/a.tar.gz".into(),
+            path: "/opt/a".into(),
+            extract: true,
+            strip_components: 1,
+        };
+        assert_eq!(
+            DownloadRequest::from_bin_bytes(&dl.to_bin_bytes()).unwrap(),
+            dl
+        );
+        let dp = DownloadProgress {
+            bytes_downloaded: 1024,
+            total_bytes: Some(2048),
+        };
+        assert_eq!(
+            DownloadProgress::from_bin_bytes(&dp.to_bin_bytes()).unwrap(),
+            dp
+        );
     }
 }

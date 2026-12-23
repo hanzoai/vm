@@ -48,7 +48,7 @@ if [ "$(uname -m)" = "x86_64" ] && [ "$(uname -s)" = "Linux" ]; then
     no_loopback .config
 
     echo "    Compiling kernel (this takes a few minutes)..."
-    make ARCH=x86_64 -j"$(nproc)" vmlinux 2>&1 | tail -5
+    make ARCH=x86_64 -j"${JOBS:-$(nproc)}" vmlinux 2>&1 | tail -5
 
     # cloud-hypervisor direct-boots the uncompressed ELF via its PVH entry.
     strip -o "${DATA_DIR}/Image" vmlinux
@@ -63,7 +63,7 @@ elif [ "$(uname -m)" = "aarch64" ] && [ "$(uname -s)" = "Linux" ]; then
     no_loopback .config
 
     echo "    Compiling kernel (this takes a few minutes)..."
-    make ARCH=arm64 -j"$(nproc)" Image 2>&1 | tail -5
+    make ARCH=arm64 -j"${JOBS:-$(nproc)}" Image 2>&1 | tail -5
 
     cp arch/arm64/boot/Image "${DATA_DIR}/Image"
     echo "    Kernel built: $(du -h "${DATA_DIR}/Image" | cut -f1)"

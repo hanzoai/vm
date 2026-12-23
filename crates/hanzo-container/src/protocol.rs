@@ -1,53 +1,76 @@
-//! Native ZAP binary runtime protocol (`zap-v1`) over `zap+unix://`, `zap+tcp://`, and `zap+vsock://`.
+//! Native ZAP1 binary runtime protocol (`zap-v1`) over `zap+unix://`, `zap+tcp://`, and `zap+vsock://`.
 //!
 //! Implements the complete 19-method `hanzo-container` Task service contract:
 //! `State`, `Create`, `Start`, `Delete`, `Pids`, `Pause`, `Resume`, `Checkpoint`,
 //! `Kill`, `Exec`, `ResizePty`, `CloseIO`, `Update`, `Wait`, `Stats`, `Connect`,
-//! `Shutdown`, native `Restore`, and `Capabilities` over deterministic ZAP binary framing
-//! matching `hanzoai/zap` / `HIP-0300` / `HIP-1146`.
+//! `Shutdown`, native `Restore`, and `Capabilities` over pure deterministic ZAP1
+//! binary framing matching `hanzo/node/daemon/src/ha/zap.rs` (zero JSON on wire).
 //!
-//! ## Wire Frame Layout (`zap-v1`)
+//! ## Wire Frame Layout (`ZAP1`, 20-byte header)
 //!
-//! Every message begins with a fixed 16-byte big-endian ZAP header:
 //! ```text
-//! Bytes  0..4  : magic       = *b"ZAP\x01"
-//! Bytes  4..6  : flags       = u16 BE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008 | TCP=0x0010)
-//! Bytes  6..8  : opcode      = u16 BE (1..=19 mapped to ZapOpcode)
-//! Bytes  8..12 : request_id  = u32 BE (correlation ID echoed in response)
-//! Bytes 12..16 : payload_len = u32 BE (1..=MAX_ZAP_FRAME_BYTES)
+//! Bytes  0..4  : magic       = *b"ZAP1"
+//! Byte   4     : version     = 1u8
+//! Byte   5     : opcode      = u8 (1..=19 mapped to ZapOpcode)
+//! Bytes  6..8  : flags       = u16 LE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008 | TCP=0x0010)
+//! Bytes  8..12 : payload_len = u32 LE (1..=MAX_ZAP_FRAME_BYTES)
+//! Bytes 12..16 : request_id  = u32 LE (correlation ID echoed in response)
+//! Bytes 16..20 : crc32       = u32 LE (IEEE CRC32 over bytes 4..16 followed by payload)
 //! ```
 //!
-//! Followed immediately by a deterministic binary ZAP payload envelope:
+//! Followed immediately by a deterministic binary ZAP1 payload envelope:
 //! ```text
 //! [u8 wire_protocol_len]["zap-v1"]
 //! [u8 transport_len]["zap+unix" | "zap+tcp" | "zap+vsock"]
-//! [u32 BE body_len][canonical body bytes]
+//! [u32 LE body_len][deterministic binary body]
 //! ```
 //!
-//! Any non-ZAP frame (wrong magic, legacy length-prefixed framing, unknown opcode,
-//! mismatched transport/wire protocol, or header/body opcode mismatch) is rejected.
+//! `zap+tcp://` unconditionally enforces TLS 1.3 with pure post-quantum
+//! `MLKEM1024` key exchange (zero plaintext TCP, zero hybrid/classical fallback,
+//! zero TLS 1.2, zero insecure certificate verification).
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
+use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{
+    ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig,
+    ServerConnection, StreamOwned,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vm_proto::frame::{
+    compute_frame_crc, BinCodec, BinReader, BinWriter, ZAP_HEADER_SIZE,
+    ZAP_MAGIC as PROTO_ZAP_MAGIC, ZAP_VERSION as PROTO_ZAP_VERSION,
+};
+use vm_store::SuspendKind;
 
-use crate::capabilities::{current_capabilities, RuntimeCapabilities};
+use crate::capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
+use crate::oci::ContainerRole;
 use crate::runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,
-    ProcessInfo, RestoreParams, RuntimeManager, TaskState, UpdateResourcesParams,
+    ProcessInfo, RestoreParams, RuntimeManager, SandboxState, StdioSpec, TaskState, TaskStatus,
+    UpdateResourcesParams,
 };
 
-/// ZAP binary frame magic + version (`"ZAP\x01"`).
-pub const ZAP_MAGIC: [u8; 4] = *b"ZAP\x01";
+/// ZAP1 binary frame magic (`"ZAP1"`).
+pub const ZAP_MAGIC: [u8; 4] = PROTO_ZAP_MAGIC;
 
-/// Fixed byte length of the ZAP binary frame header.
-pub const ZAP_HEADER_LEN: usize = 16;
+/// ZAP1 frame version byte.
+pub const ZAP_VERSION: u8 = PROTO_ZAP_VERSION;
+
+/// Fixed byte length of the ZAP1 binary frame header (20 bytes with CRC32).
+pub const ZAP_HEADER_LEN: usize = ZAP_HEADER_SIZE;
 
 /// Canonical ZAP wire protocol identifier carried in every ZAP payload.
 pub const ZAP_WIRE_PROTOCOL: &str = "zap-v1";
@@ -58,7 +81,7 @@ pub const ZAP_UNIX_TRANSPORT: &str = "zap+unix";
 /// Guest microVM ZAP transport identifier (`zap+vsock://`).
 pub const ZAP_VSOCK_TRANSPORT: &str = "zap+vsock";
 
-/// Network ZAP transport identifier (`zap+tcp://`, fronted by Pure-PQ mTLS / Zero Trust).
+/// Network ZAP transport identifier (`zap+tcp://`, TLS 1.3 ML-KEM-1024 only).
 pub const ZAP_TCP_TRANSPORT: &str = "zap+tcp";
 
 /// ZAP header flag: client-to-server request frame.
@@ -82,6 +105,9 @@ const ZAP_KNOWN_FLAGS: u16 =
 /// Maximum ZAP frame payload size (4 MiB).
 pub const MAX_ZAP_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 
+/// Timeout for the TLS 1.3 ML-KEM-1024 handshake on `zap+tcp://` connections.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Runtime v2 Task API version reported by `Connect`.
 pub const TASK_API_VERSION: u32 = 2;
 
@@ -91,9 +117,9 @@ pub const RUNTIME_TYPE: &str = "hanzo-vm";
 /// Legacy alias retained for Rust API callers; resolves to `"hanzo-vm"`.
 pub const RUNTIME_TYPE_V2: &str = RUNTIME_TYPE;
 
-/// Explicit ZAP opcode mapping for all 19 `hanzo-container` Task RPC operations.
+/// Explicit ZAP1 opcode mapping for all 19 `hanzo-container` Task RPC operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
+#[repr(u8)]
 pub enum ZapOpcode {
     State = 1,
     Create = 2,
@@ -117,15 +143,15 @@ pub enum ZapOpcode {
 }
 
 impl ZapOpcode {
-    pub const fn as_u16(self) -> u16 {
-        self as u16
+    pub const fn as_u8(self) -> u8 {
+        self as u8
     }
 }
 
-impl TryFrom<u16> for ZapOpcode {
+impl TryFrom<u8> for ZapOpcode {
     type Error = anyhow::Error;
 
-    fn try_from(value: u16) -> Result<Self> {
+    fn try_from(value: u8) -> Result<Self> {
         match value {
             1 => Ok(Self::State),
             2 => Ok(Self::Create),
@@ -151,14 +177,17 @@ impl TryFrom<u16> for ZapOpcode {
     }
 }
 
-/// 16-byte binary ZAP frame header (`magic + flags + opcode + request_id + payload_len`).
+/// 20-byte binary ZAP1 frame header matching `hanzo/node/daemon/src/ha/zap.rs`:
+/// `[magic:4][ver:1][opcode:1][flags:u16 LE][payload_len:u32 LE][request_id:u32 LE][crc32:u32 LE]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZapFrameHeader {
     pub magic: [u8; 4],
-    pub flags: u16,
+    pub version: u8,
     pub opcode: ZapOpcode,
-    pub request_id: u32,
+    pub flags: u16,
     pub payload_len: u32,
+    pub request_id: u32,
+    pub crc32: u32,
 }
 
 impl ZapFrameHeader {
@@ -170,20 +199,26 @@ impl ZapFrameHeader {
         );
         Ok(Self {
             magic: ZAP_MAGIC,
-            flags,
+            version: ZAP_VERSION,
             opcode,
-            request_id,
+            flags,
             payload_len,
+            request_id,
+            crc32: 0,
         })
     }
 
-    pub fn to_bytes(&self) -> [u8; ZAP_HEADER_LEN] {
+    /// Encode this header with the IEEE CRC32 computed over bytes `4..16` and `payload`.
+    pub fn to_bytes(&self, payload: &[u8]) -> [u8; ZAP_HEADER_LEN] {
         let mut out = [0u8; ZAP_HEADER_LEN];
         out[0..4].copy_from_slice(&self.magic);
-        out[4..6].copy_from_slice(&self.flags.to_be_bytes());
-        out[6..8].copy_from_slice(&self.opcode.as_u16().to_be_bytes());
-        out[8..12].copy_from_slice(&self.request_id.to_be_bytes());
-        out[12..16].copy_from_slice(&self.payload_len.to_be_bytes());
+        out[4] = self.version;
+        out[5] = self.opcode.as_u8();
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[12..16].copy_from_slice(&self.request_id.to_le_bytes());
+        let crc = compute_frame_crc(&out, payload);
+        out[16..20].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
@@ -191,23 +226,30 @@ impl ZapFrameHeader {
         let magic = [buf[0], buf[1], buf[2], buf[3]];
         if magic != ZAP_MAGIC {
             bail!(
-                "invalid ZAP frame magic {magic:02x?}: expected ZAP\\x01 (non-ZAP frames are rejected)"
+                "invalid ZAP frame magic {magic:02x?}: expected ZAP1 (non-ZAP frames are rejected)"
             );
         }
-        let flags = u16::from_be_bytes([buf[4], buf[5]]);
+        let version = buf[4];
+        if version != ZAP_VERSION {
+            bail!("unsupported ZAP frame version {version}: expected {ZAP_VERSION}");
+        }
+        let opcode = ZapOpcode::try_from(buf[5])?;
+        let flags = u16::from_le_bytes([buf[6], buf[7]]);
         validate_zap_flags(flags)?;
-        let opcode = ZapOpcode::try_from(u16::from_be_bytes([buf[6], buf[7]]))?;
-        let request_id = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        let payload_len = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let payload_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
         if payload_len == 0 || payload_len > MAX_ZAP_FRAME_BYTES {
             bail!("ZAP frame payload_len {payload_len} out of bounds (1..={MAX_ZAP_FRAME_BYTES})");
         }
+        let request_id = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let crc32 = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
         Ok(Self {
             magic,
-            flags,
+            version,
             opcode,
-            request_id,
+            flags,
             payload_len,
+            request_id,
+            crc32,
         })
     }
 
@@ -321,7 +363,7 @@ pub enum RpcCode {
     Internal,
 }
 
-/// Complete 18-method `hanzo-container` Task RPC request union (`State..Shutdown` + native `Restore`).
+/// Complete 19-method `hanzo-container` Task RPC request union (`State..Shutdown`, `Restore`, `Capabilities`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "PascalCase")]
 pub enum TaskRpcRequest {
@@ -397,7 +439,7 @@ pub enum TaskRpcRequest {
 }
 
 impl TaskRpcRequest {
-    /// Map this request variant to its canonical 16-bit [`ZapOpcode`].
+    /// Map this request variant to its canonical 8-bit [`ZapOpcode`].
     pub const fn opcode(&self) -> ZapOpcode {
         match self {
             Self::State { .. } => ZapOpcode::State,
@@ -615,7 +657,724 @@ fn classify_error_code(msg: &str) -> RpcCode {
 }
 
 // ---------------------------------------------------------------------------
-// Native ZAP binary framing codec (`ZAP\x01` 16-byte header + deterministic body)
+// Deterministic binary codec implementations (zero JSON on wire)
+// ---------------------------------------------------------------------------
+
+fn invalid_tag(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+fn write_path(w: &mut BinWriter, path: &Path) {
+    let bytes = path.as_os_str().as_bytes();
+    w.u32(bytes.len() as u32);
+    w.buf.extend_from_slice(bytes);
+}
+
+fn read_path(r: &mut BinReader<'_>) -> io::Result<PathBuf> {
+    let bytes = r
+        .opt_bytes()?
+        .ok_or_else(|| invalid_tag("zap: missing path bytes"))?;
+    Ok(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+fn write_opt_path(w: &mut BinWriter, path: Option<&Path>) {
+    match path {
+        None => w.u8(0),
+        Some(p) => {
+            w.u8(1);
+            write_path(w, p);
+        }
+    }
+}
+
+fn read_opt_path(r: &mut BinReader<'_>) -> io::Result<Option<PathBuf>> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(read_path(r)?)),
+        _ => Err(invalid_tag("zap: invalid optional path tag")),
+    }
+}
+
+fn read_usize(r: &mut BinReader<'_>) -> io::Result<usize> {
+    usize::try_from(r.u64()?).map_err(|_| invalid_tag("zap: usize overflow"))
+}
+
+fn encode_vmm_backend(v: VmmBackend, w: &mut BinWriter) {
+    w.u8(match v {
+        VmmBackend::VmLinux => 0,
+        VmmBackend::VmCh => 1,
+        VmmBackend::VmDarwin => 2,
+    });
+}
+
+fn decode_vmm_backend(r: &mut BinReader<'_>) -> io::Result<VmmBackend> {
+    match r.u8()? {
+        0 => Ok(VmmBackend::VmLinux),
+        1 => Ok(VmmBackend::VmCh),
+        2 => Ok(VmmBackend::VmDarwin),
+        _ => Err(invalid_tag("zap: invalid VmmBackend tag")),
+    }
+}
+
+fn encode_container_role(v: ContainerRole, w: &mut BinWriter) {
+    w.u8(match v {
+        ContainerRole::Sandbox => 0,
+        ContainerRole::Workload => 1,
+    });
+}
+
+fn decode_container_role(r: &mut BinReader<'_>) -> io::Result<ContainerRole> {
+    match r.u8()? {
+        0 => Ok(ContainerRole::Sandbox),
+        1 => Ok(ContainerRole::Workload),
+        _ => Err(invalid_tag("zap: invalid ContainerRole tag")),
+    }
+}
+
+fn encode_suspend_kind(v: &SuspendKind, w: &mut BinWriter) {
+    w.u8(match v {
+        SuspendKind::DiskOnly => 0,
+        SuspendKind::FullSuspend => 1,
+    });
+}
+
+fn decode_suspend_kind(r: &mut BinReader<'_>) -> io::Result<SuspendKind> {
+    match r.u8()? {
+        0 => Ok(SuspendKind::DiskOnly),
+        1 => Ok(SuspendKind::FullSuspend),
+        _ => Err(invalid_tag("zap: invalid SuspendKind tag")),
+    }
+}
+
+fn encode_sandbox_state(v: SandboxState, w: &mut BinWriter) {
+    w.u8(match v {
+        SandboxState::Created => 0,
+        SandboxState::Running => 1,
+        SandboxState::Paused => 2,
+        SandboxState::Checkpointed => 3,
+        SandboxState::Stopped => 4,
+    });
+}
+
+fn decode_sandbox_state(r: &mut BinReader<'_>) -> io::Result<SandboxState> {
+    match r.u8()? {
+        0 => Ok(SandboxState::Created),
+        1 => Ok(SandboxState::Running),
+        2 => Ok(SandboxState::Paused),
+        3 => Ok(SandboxState::Checkpointed),
+        4 => Ok(SandboxState::Stopped),
+        _ => Err(invalid_tag("zap: invalid SandboxState tag")),
+    }
+}
+
+fn encode_task_status(v: TaskStatus, w: &mut BinWriter) {
+    w.u8(match v {
+        TaskStatus::Unknown => 0,
+        TaskStatus::Created => 1,
+        TaskStatus::Running => 2,
+        TaskStatus::Stopped => 3,
+        TaskStatus::Paused => 4,
+        TaskStatus::Pausing => 5,
+    });
+}
+
+fn decode_task_status(r: &mut BinReader<'_>) -> io::Result<TaskStatus> {
+    match r.u8()? {
+        0 => Ok(TaskStatus::Unknown),
+        1 => Ok(TaskStatus::Created),
+        2 => Ok(TaskStatus::Running),
+        3 => Ok(TaskStatus::Stopped),
+        4 => Ok(TaskStatus::Paused),
+        5 => Ok(TaskStatus::Pausing),
+        _ => Err(invalid_tag("zap: invalid TaskStatus tag")),
+    }
+}
+
+fn encode_stdio(v: &StdioSpec, w: &mut BinWriter) {
+    w.str(&v.stdin);
+    w.str(&v.stdout);
+    w.str(&v.stderr);
+    w.bool(v.terminal);
+}
+
+fn decode_stdio(r: &mut BinReader<'_>) -> io::Result<StdioSpec> {
+    Ok(StdioSpec {
+        stdin: r.str()?,
+        stdout: r.str()?,
+        stderr: r.str()?,
+        terminal: r.bool()?,
+    })
+}
+
+fn encode_create_params(v: &CreateParams, w: &mut BinWriter) {
+    w.str(&v.id);
+    write_path(w, &v.bundle);
+    encode_stdio(&v.stdio, w);
+    write_opt_path(w, v.restore_snapshot_dir.as_deref());
+    write_opt_path(w, v.restore_checkpoint_path.as_deref());
+    w.opt_str(v.sealing_key.as_deref());
+}
+
+fn decode_create_params(r: &mut BinReader<'_>) -> io::Result<CreateParams> {
+    Ok(CreateParams {
+        id: r.str()?,
+        bundle: read_path(r)?,
+        stdio: decode_stdio(r)?,
+        restore_snapshot_dir: read_opt_path(r)?,
+        restore_checkpoint_path: read_opt_path(r)?,
+        sealing_key: r.opt_str()?,
+    })
+}
+
+fn encode_exec_params(v: &ExecParams, w: &mut BinWriter) {
+    w.str(&v.container_id);
+    w.str(&v.exec_id);
+    w.vec_str(&v.args);
+    w.map_str(&v.env);
+    w.opt_str(v.cwd.as_deref());
+    encode_stdio(&v.stdio, w);
+}
+
+fn decode_exec_params(r: &mut BinReader<'_>) -> io::Result<ExecParams> {
+    Ok(ExecParams {
+        container_id: r.str()?,
+        exec_id: r.str()?,
+        args: r.vec_str()?,
+        env: r.map_str()?,
+        cwd: r.opt_str()?,
+        stdio: decode_stdio(r)?,
+    })
+}
+
+fn encode_checkpoint_params(v: &CheckpointParams, w: &mut BinWriter) {
+    w.str(&v.id);
+    write_path(w, &v.checkpoint_dir);
+    w.str(&v.owner);
+    w.opt_str(v.sealing_key.as_deref());
+    w.bool(v.include_memory);
+}
+
+fn decode_checkpoint_params(r: &mut BinReader<'_>) -> io::Result<CheckpointParams> {
+    Ok(CheckpointParams {
+        id: r.str()?,
+        checkpoint_dir: read_path(r)?,
+        owner: r.str()?,
+        sealing_key: r.opt_str()?,
+        include_memory: r.bool()?,
+    })
+}
+
+fn encode_restore_params(v: &RestoreParams, w: &mut BinWriter) {
+    w.str(&v.id);
+    write_path(w, &v.checkpoint_dir);
+    w.str(&v.owner);
+    w.opt_str(v.sealing_key.as_deref());
+}
+
+fn decode_restore_params(r: &mut BinReader<'_>) -> io::Result<RestoreParams> {
+    Ok(RestoreParams {
+        id: r.str()?,
+        checkpoint_dir: read_path(r)?,
+        owner: r.str()?,
+        sealing_key: r.opt_str()?,
+    })
+}
+
+fn encode_update_params(v: &UpdateResourcesParams, w: &mut BinWriter) {
+    w.str(&v.id);
+    w.opt_u64(v.cpus.map(|c| c as u64));
+    w.opt_u64(v.memory_mb);
+}
+
+fn decode_update_params(r: &mut BinReader<'_>) -> io::Result<UpdateResourcesParams> {
+    let id = r.str()?;
+    let cpus = match r.opt_u64()? {
+        None => None,
+        Some(n) => Some(usize::try_from(n).map_err(|_| invalid_tag("zap: cpus overflow"))?),
+    };
+    Ok(UpdateResourcesParams {
+        id,
+        cpus,
+        memory_mb: r.opt_u64()?,
+    })
+}
+
+fn encode_task_state(v: &TaskState, w: &mut BinWriter) {
+    w.str(&v.id);
+    write_path(w, &v.bundle);
+    w.u32(v.pid);
+    encode_task_status(v.status, w);
+    w.str(&v.stdin);
+    w.str(&v.stdout);
+    w.str(&v.stderr);
+    w.bool(v.terminal);
+    w.u32(v.exit_status);
+    w.u64(v.exited_at_unix_ns);
+    w.str(&v.exec_id);
+    encode_container_role(v.role, w);
+    w.str(&v.sandbox_id);
+    encode_vmm_backend(v.vmm_backend, w);
+    w.str(&v.launch_digest);
+    w.u16(v.pty_rows);
+    w.u16(v.pty_cols);
+    w.bool(v.io_closed);
+}
+
+fn decode_task_state(r: &mut BinReader<'_>) -> io::Result<TaskState> {
+    Ok(TaskState {
+        id: r.str()?,
+        bundle: read_path(r)?,
+        pid: r.u32()?,
+        status: decode_task_status(r)?,
+        stdin: r.str()?,
+        stdout: r.str()?,
+        stderr: r.str()?,
+        terminal: r.bool()?,
+        exit_status: r.u32()?,
+        exited_at_unix_ns: r.u64()?,
+        exec_id: r.str()?,
+        role: decode_container_role(r)?,
+        sandbox_id: r.str()?,
+        vmm_backend: decode_vmm_backend(r)?,
+        launch_digest: r.str()?,
+        pty_rows: r.u16()?,
+        pty_cols: r.u16()?,
+        io_closed: r.bool()?,
+    })
+}
+
+fn encode_exit_outcome(v: &ExitOutcome, w: &mut BinWriter) {
+    w.u32(v.pid);
+    w.u32(v.exit_status);
+    w.u64(v.exited_at_unix_ns);
+}
+
+fn decode_exit_outcome(r: &mut BinReader<'_>) -> io::Result<ExitOutcome> {
+    Ok(ExitOutcome {
+        pid: r.u32()?,
+        exit_status: r.u32()?,
+        exited_at_unix_ns: r.u64()?,
+    })
+}
+
+fn encode_process_info(v: &ProcessInfo, w: &mut BinWriter) {
+    w.u32(v.pid);
+    w.str(&v.exec_id);
+    encode_task_status(v.status, w);
+}
+
+fn decode_process_info(r: &mut BinReader<'_>) -> io::Result<ProcessInfo> {
+    Ok(ProcessInfo {
+        pid: r.u32()?,
+        exec_id: r.str()?,
+        status: decode_task_status(r)?,
+    })
+}
+
+fn encode_checkpoint_receipt(v: &CheckpointReceipt, w: &mut BinWriter) {
+    w.str(&v.sandbox_id);
+    w.u64(v.generation);
+    w.u64(v.round);
+    encode_suspend_kind(&v.kind, w);
+    w.str(&v.manifest_digest);
+    w.str(&v.disk_root);
+    write_path(w, &v.sealed_manifest_path);
+    write_opt_path(w, v.memory_snapshot_dir.as_deref());
+}
+
+fn decode_checkpoint_receipt(r: &mut BinReader<'_>) -> io::Result<CheckpointReceipt> {
+    Ok(CheckpointReceipt {
+        sandbox_id: r.str()?,
+        generation: r.u64()?,
+        round: r.u64()?,
+        kind: decode_suspend_kind(r)?,
+        manifest_digest: r.str()?,
+        disk_root: r.str()?,
+        sealed_manifest_path: read_path(r)?,
+        memory_snapshot_dir: read_opt_path(r)?,
+    })
+}
+
+fn encode_container_stats(v: &ContainerStats, w: &mut BinWriter) {
+    w.str(&v.id);
+    w.str(&v.sandbox_id);
+    encode_vmm_backend(v.vmm_backend, w);
+    encode_sandbox_state(v.sandbox_state, w);
+    w.u64(v.cpus as u64);
+    w.u64(v.memory_mb);
+    w.u64(v.active_processes as u64);
+    w.u64(v.checkpoints_taken);
+    w.u64(v.generation);
+    w.bool(v.exclusive_guest_cid);
+    w.opt_u32(v.guest_cid);
+    w.str(&v.launch_digest);
+}
+
+fn decode_container_stats(r: &mut BinReader<'_>) -> io::Result<ContainerStats> {
+    Ok(ContainerStats {
+        id: r.str()?,
+        sandbox_id: r.str()?,
+        vmm_backend: decode_vmm_backend(r)?,
+        sandbox_state: decode_sandbox_state(r)?,
+        cpus: read_usize(r)?,
+        memory_mb: r.u64()?,
+        active_processes: read_usize(r)?,
+        checkpoints_taken: r.u64()?,
+        generation: r.u64()?,
+        exclusive_guest_cid: r.bool()?,
+        guest_cid: r.opt_u32()?,
+        launch_digest: r.str()?,
+    })
+}
+
+fn encode_hip_features(v: &Hip1146Features, w: &mut BinWriter) {
+    w.bool(v.cri_sandbox);
+    w.bool(v.multi_container_exec);
+    w.bool(v.virtio_fs_pvcs);
+    w.bool(v.cni_netns);
+    w.bool(v.guest_seccomp);
+    w.bool(v.measured_boot);
+    w.bool(v.exclusive_guest_cid);
+    w.bool(v.aes256_gcm_s3_suspend);
+    w.bool(v.memory_snapshot_restore);
+    w.bool(v.disk_checkpoint);
+    w.bool(v.forbidden_mount_rejection);
+    w.bool(v.annotation_stripping);
+}
+
+fn decode_hip_features(r: &mut BinReader<'_>) -> io::Result<Hip1146Features> {
+    Ok(Hip1146Features {
+        cri_sandbox: r.bool()?,
+        multi_container_exec: r.bool()?,
+        virtio_fs_pvcs: r.bool()?,
+        cni_netns: r.bool()?,
+        guest_seccomp: r.bool()?,
+        measured_boot: r.bool()?,
+        exclusive_guest_cid: r.bool()?,
+        aes256_gcm_s3_suspend: r.bool()?,
+        memory_snapshot_restore: r.bool()?,
+        disk_checkpoint: r.bool()?,
+        forbidden_mount_rejection: r.bool()?,
+        annotation_stripping: r.bool()?,
+    })
+}
+
+fn encode_capabilities(v: &RuntimeCapabilities, w: &mut BinWriter) {
+    w.str(&v.runtime);
+    w.str(&v.version);
+    w.str(&v.runtime_type);
+    w.str(&v.containerd_discovery_symlink);
+    w.str(&v.os);
+    w.str(&v.arch);
+    encode_vmm_backend(v.vmm_backend, w);
+    w.bool(v.virtualization_supported);
+    w.bool(v.exclusive_guest_cid);
+    w.bool(v.guest_auth);
+    w.str(&v.guest_image_generation);
+    w.str(&v.measurement_algorithm);
+    w.str(&v.protocol);
+    w.str(&v.transport);
+    w.str(&v.guest_transport);
+    w.vec_str(&v.profiles);
+    encode_hip_features(&v.hip_1146, w);
+}
+
+fn decode_capabilities(r: &mut BinReader<'_>) -> io::Result<RuntimeCapabilities> {
+    Ok(RuntimeCapabilities {
+        runtime: r.str()?,
+        version: r.str()?,
+        runtime_type: r.str()?,
+        containerd_discovery_symlink: r.str()?,
+        os: r.str()?,
+        arch: r.str()?,
+        vmm_backend: decode_vmm_backend(r)?,
+        virtualization_supported: r.bool()?,
+        exclusive_guest_cid: r.bool()?,
+        guest_auth: r.bool()?,
+        guest_image_generation: r.str()?,
+        measurement_algorithm: r.str()?,
+        protocol: r.str()?,
+        transport: r.str()?,
+        guest_transport: r.str()?,
+        profiles: r.vec_str()?,
+        hip_1146: decode_hip_features(r)?,
+    })
+}
+
+impl BinCodec for RpcCode {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.u8(match self {
+            Self::Ok => 0,
+            Self::InvalidArgument => 1,
+            Self::NotFound => 2,
+            Self::AlreadyExists => 3,
+            Self::PermissionDenied => 4,
+            Self::FailedPrecondition => 5,
+            Self::Unimplemented => 6,
+            Self::Internal => 7,
+        });
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        match r.u8()? {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::InvalidArgument),
+            2 => Ok(Self::NotFound),
+            3 => Ok(Self::AlreadyExists),
+            4 => Ok(Self::PermissionDenied),
+            5 => Ok(Self::FailedPrecondition),
+            6 => Ok(Self::Unimplemented),
+            7 => Ok(Self::Internal),
+            _ => Err(invalid_tag("zap: invalid RpcCode tag")),
+        }
+    }
+}
+
+impl BinCodec for TaskRpcRequest {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        w.u8(self.opcode().as_u8());
+        match self {
+            Self::State { id, exec_id } => {
+                w.str(id);
+                w.str(exec_id);
+            }
+            Self::Create(params) => encode_create_params(params, w),
+            Self::Start { id, exec_id } => {
+                w.str(id);
+                w.str(exec_id);
+            }
+            Self::Delete { id, exec_id } => {
+                w.str(id);
+                w.str(exec_id);
+            }
+            Self::Pids { id } => w.str(id),
+            Self::Pause { id } => w.str(id),
+            Self::Resume { id } => w.str(id),
+            Self::Checkpoint(params) => encode_checkpoint_params(params, w),
+            Self::Restore(params) => encode_restore_params(params, w),
+            Self::Kill {
+                id,
+                exec_id,
+                signal,
+                all,
+            } => {
+                w.str(id);
+                w.str(exec_id);
+                w.u32(*signal);
+                w.bool(*all);
+            }
+            Self::Exec(params) => encode_exec_params(params, w),
+            Self::ResizePty {
+                id,
+                exec_id,
+                width,
+                height,
+            } => {
+                w.str(id);
+                w.str(exec_id);
+                w.u32(*width);
+                w.u32(*height);
+            }
+            Self::CloseIO { id, exec_id, stdin } => {
+                w.str(id);
+                w.str(exec_id);
+                w.bool(*stdin);
+            }
+            Self::Update(params) => encode_update_params(params, w),
+            Self::Wait { id, exec_id } => {
+                w.str(id);
+                w.str(exec_id);
+            }
+            Self::Stats { id } => w.str(id),
+            Self::Connect { id } => w.str(id),
+            Self::Shutdown { id, now } => {
+                w.str(id);
+                w.bool(*now);
+            }
+            Self::Capabilities => {}
+        }
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        let opcode = ZapOpcode::try_from(r.u8()?)
+            .map_err(|_| invalid_tag("zap: unknown TaskRpcRequest opcode"))?;
+        Ok(match opcode {
+            ZapOpcode::State => Self::State {
+                id: r.str()?,
+                exec_id: r.str()?,
+            },
+            ZapOpcode::Create => Self::Create(decode_create_params(r)?),
+            ZapOpcode::Start => Self::Start {
+                id: r.str()?,
+                exec_id: r.str()?,
+            },
+            ZapOpcode::Delete => Self::Delete {
+                id: r.str()?,
+                exec_id: r.str()?,
+            },
+            ZapOpcode::Pids => Self::Pids { id: r.str()? },
+            ZapOpcode::Pause => Self::Pause { id: r.str()? },
+            ZapOpcode::Resume => Self::Resume { id: r.str()? },
+            ZapOpcode::Checkpoint => Self::Checkpoint(decode_checkpoint_params(r)?),
+            ZapOpcode::Restore => Self::Restore(decode_restore_params(r)?),
+            ZapOpcode::Kill => Self::Kill {
+                id: r.str()?,
+                exec_id: r.str()?,
+                signal: r.u32()?,
+                all: r.bool()?,
+            },
+            ZapOpcode::Exec => Self::Exec(decode_exec_params(r)?),
+            ZapOpcode::ResizePty => Self::ResizePty {
+                id: r.str()?,
+                exec_id: r.str()?,
+                width: r.u32()?,
+                height: r.u32()?,
+            },
+            ZapOpcode::CloseIO => Self::CloseIO {
+                id: r.str()?,
+                exec_id: r.str()?,
+                stdin: r.bool()?,
+            },
+            ZapOpcode::Update => Self::Update(decode_update_params(r)?),
+            ZapOpcode::Wait => Self::Wait {
+                id: r.str()?,
+                exec_id: r.str()?,
+            },
+            ZapOpcode::Stats => Self::Stats { id: r.str()? },
+            ZapOpcode::Connect => Self::Connect { id: r.str()? },
+            ZapOpcode::Shutdown => Self::Shutdown {
+                id: r.str()?,
+                now: r.bool()?,
+            },
+            ZapOpcode::Capabilities => Self::Capabilities,
+        })
+    }
+}
+
+impl BinCodec for TaskRpcResult {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        match self {
+            Self::Empty => w.u8(0),
+            Self::Pid { pid } => {
+                w.u8(1);
+                w.u32(*pid);
+            }
+            Self::State(st) => {
+                w.u8(2);
+                encode_task_state(st, w);
+            }
+            Self::Exit(out) => {
+                w.u8(3);
+                encode_exit_outcome(out, w);
+            }
+            Self::Pids { processes } => {
+                w.u8(4);
+                w.u32(processes.len() as u32);
+                for p in processes {
+                    encode_process_info(p, w);
+                }
+            }
+            Self::Checkpoint(ckpt) => {
+                w.u8(5);
+                encode_checkpoint_receipt(ckpt, w);
+            }
+            Self::Restored {
+                workload_id,
+                generation,
+                round,
+            } => {
+                w.u8(6);
+                w.str(workload_id);
+                w.u64(*generation);
+                w.u64(*round);
+            }
+            Self::Stats(stats) => {
+                w.u8(7);
+                encode_container_stats(stats, w);
+            }
+            Self::Connect {
+                runtime_pid,
+                task_pid,
+                version,
+            } => {
+                w.u8(8);
+                w.u32(*runtime_pid);
+                w.u32(*task_pid);
+                w.u32(*version);
+            }
+            Self::Capabilities(caps) => {
+                w.u8(9);
+                encode_capabilities(caps, w);
+            }
+        }
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        match r.u8()? {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::Pid { pid: r.u32()? }),
+            2 => Ok(Self::State(decode_task_state(r)?)),
+            3 => Ok(Self::Exit(decode_exit_outcome(r)?)),
+            4 => {
+                let count = r.u32()? as usize;
+                if count > r.remaining() / 9 {
+                    return Err(invalid_tag("zap: truncated Pids result"));
+                }
+                let mut processes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    processes.push(decode_process_info(r)?);
+                }
+                Ok(Self::Pids { processes })
+            }
+            5 => Ok(Self::Checkpoint(decode_checkpoint_receipt(r)?)),
+            6 => Ok(Self::Restored {
+                workload_id: r.str()?,
+                generation: r.u64()?,
+                round: r.u64()?,
+            }),
+            7 => Ok(Self::Stats(decode_container_stats(r)?)),
+            8 => Ok(Self::Connect {
+                runtime_pid: r.u32()?,
+                task_pid: r.u32()?,
+                version: r.u32()?,
+            }),
+            9 => Ok(Self::Capabilities(decode_capabilities(r)?)),
+            _ => Err(invalid_tag("zap: invalid TaskRpcResult tag")),
+        }
+    }
+}
+
+impl BinCodec for TaskRpcResponse {
+    fn encode_bin(&self, w: &mut BinWriter) {
+        self.code.encode_bin(w);
+        w.opt_str(self.error.as_deref());
+        match &self.result {
+            None => w.u8(0),
+            Some(res) => {
+                w.u8(1);
+                res.encode_bin(w);
+            }
+        }
+    }
+
+    fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        let code = RpcCode::decode_bin(r)?;
+        let error = r.opt_str()?;
+        let result = match r.u8()? {
+            0 => None,
+            1 => Some(TaskRpcResult::decode_bin(r)?),
+            _ => return Err(invalid_tag("zap: invalid TaskRpcResponse result tag")),
+        };
+        Ok(Self {
+            code,
+            error,
+            result,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native ZAP1 binary framing codec (20-byte header + CRC32 + binary body)
 // ---------------------------------------------------------------------------
 
 fn validate_transport_name(transport: &str) -> Result<u16> {
@@ -629,13 +1388,11 @@ fn validate_transport_name(transport: &str) -> Result<u16> {
     }
 }
 
-/// Encode a canonical ZAP binary payload carrying explicit `wire_protocol = "zap-v1"`,
-/// `transport` (`"zap+unix"` or `"zap+vsock"`), and deterministic canonical body bytes.
-pub fn encode_zap_payload<T: Serialize>(transport: &str, msg: &T) -> Result<Vec<u8>> {
+/// Encode a canonical ZAP1 binary payload carrying explicit `wire_protocol = "zap-v1"`,
+/// `transport` (`"zap+unix"`, `"zap+tcp"`, or `"zap+vsock"`), and deterministic binary body bytes.
+pub fn encode_zap_payload<T: BinCodec>(transport: &str, msg: &T) -> Result<Vec<u8>> {
     validate_transport_name(transport)?;
-    // Round-trip through serde_json::Value so all maps serialize in deterministic BTreeMap key order.
-    let canonical_val = serde_json::to_value(msg).context("canonicalizing ZAP payload")?;
-    let body = serde_json::to_vec(&canonical_val).context("serializing ZAP body")?;
+    let body = msg.to_bin_bytes();
 
     let proto_bytes = ZAP_WIRE_PROTOCOL.as_bytes();
     let transport_bytes = transport.as_bytes();
@@ -650,16 +1407,13 @@ pub fn encode_zap_payload<T: Serialize>(transport: &str, msg: &T) -> Result<Vec<
     payload.extend_from_slice(proto_bytes);
     payload.push(transport_bytes.len() as u8);
     payload.extend_from_slice(transport_bytes);
-    payload.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
     payload.extend_from_slice(&body);
     Ok(payload)
 }
 
-/// Decode and strictly validate a canonical ZAP binary payload envelope.
-pub fn decode_zap_payload<T: for<'de> Deserialize<'de>>(
-    expected_transport: &str,
-    payload: &[u8],
-) -> Result<T> {
+/// Decode and strictly validate a canonical ZAP1 binary payload envelope.
+pub fn decode_zap_payload<T: BinCodec>(expected_transport: &str, payload: &[u8]) -> Result<T> {
     validate_transport_name(expected_transport)?;
     let mut cursor = 0usize;
 
@@ -703,7 +1457,7 @@ pub fn decode_zap_payload<T: for<'de> Deserialize<'de>>(
         cursor + 4 <= payload.len(),
         "truncated ZAP payload: missing body length"
     );
-    let body_len = u32::from_be_bytes([
+    let body_len = u32::from_le_bytes([
         payload[cursor],
         payload[cursor + 1],
         payload[cursor + 2],
@@ -717,11 +1471,10 @@ pub fn decode_zap_payload<T: for<'de> Deserialize<'de>>(
         payload.len().saturating_sub(cursor)
     );
 
-    serde_json::from_slice(&payload[cursor..cursor + body_len])
-        .context("decoding canonical ZAP body")
+    T::from_bin_bytes(&payload[cursor..cursor + body_len]).context("decoding canonical ZAP body")
 }
 
-/// Write a complete ZAP request frame (16-byte header + deterministic payload) to `writer`.
+/// Write a complete ZAP1 request frame (20-byte CRC header + binary payload) to `writer`.
 pub fn write_zap_request_frame(
     writer: &mut impl Write,
     transport: &str,
@@ -730,19 +1483,21 @@ pub fn write_zap_request_frame(
 ) -> Result<ZapFrameHeader> {
     let transport_flag = validate_transport_name(transport)?;
     let payload = encode_zap_payload(transport, req)?;
-    let header = ZapFrameHeader::new(
+    let mut header = ZapFrameHeader::new(
         ZAP_FLAG_REQUEST | transport_flag,
         req.opcode(),
         request_id,
         payload.len() as u32,
     )?;
-    writer.write_all(&header.to_bytes())?;
+    let hdr_bytes = header.to_bytes(&payload);
+    header.crc32 = u32::from_le_bytes([hdr_bytes[16], hdr_bytes[17], hdr_bytes[18], hdr_bytes[19]]);
+    writer.write_all(&hdr_bytes)?;
     writer.write_all(&payload)?;
     writer.flush()?;
     Ok(header)
 }
 
-/// Read a ZAP request frame from `reader`, returning `Ok(None)` on clean EOF at frame boundary.
+/// Read a CRC-verified ZAP1 request frame from `reader`, returning `Ok(None)` on clean EOF.
 pub fn read_zap_request_frame(
     reader: &mut impl Read,
     expected_transport: &str,
@@ -770,7 +1525,7 @@ pub fn read_zap_request_frame(
     Ok(Some((header, req)))
 }
 
-/// Write a complete ZAP response frame (16-byte header + deterministic payload) to `writer`.
+/// Write a complete ZAP1 response frame (20-byte CRC header + binary payload) to `writer`.
 pub fn write_zap_response_frame(
     writer: &mut impl Write,
     transport: &str,
@@ -785,19 +1540,21 @@ pub fn write_zap_response_frame(
         ZAP_FLAG_ERROR
     };
     let payload = encode_zap_payload(transport, resp)?;
-    let header = ZapFrameHeader::new(
+    let mut header = ZapFrameHeader::new(
         ZAP_FLAG_RESPONSE | transport_flag | err_flag,
         opcode,
         request_id,
         payload.len() as u32,
     )?;
-    writer.write_all(&header.to_bytes())?;
+    let hdr_bytes = header.to_bytes(&payload);
+    header.crc32 = u32::from_le_bytes([hdr_bytes[16], hdr_bytes[17], hdr_bytes[18], hdr_bytes[19]]);
+    writer.write_all(&hdr_bytes)?;
     writer.write_all(&payload)?;
     writer.flush()?;
     Ok(header)
 }
 
-/// Read a ZAP response frame from `reader`, returning `Ok(None)` on clean EOF at frame boundary.
+/// Read a CRC-verified ZAP1 response frame from `reader`, returning `Ok(None)` on clean EOF.
 pub fn read_zap_response_frame(
     reader: &mut impl Read,
     expected_transport: &str,
@@ -839,13 +1596,128 @@ fn read_raw_zap_frame(reader: &mut impl Read) -> Result<Option<(ZapFrameHeader, 
     header_buf[0] = first[0];
     reader
         .read_exact(&mut header_buf[1..])
-        .context("reading 16-byte ZAP frame header")?;
+        .context("reading 20-byte ZAP1 frame header")?;
     let header = ZapFrameHeader::from_bytes(&header_buf)?;
     let mut payload = vec![0u8; header.payload_len as usize];
     reader
         .read_exact(&mut payload)
-        .context("reading ZAP frame payload")?;
+        .context("reading ZAP1 frame payload")?;
+    let got_crc = compute_frame_crc(&header_buf, &payload);
+    ensure!(
+        got_crc == header.crc32,
+        "ZAP1 frame CRC32 mismatch: want {:08x}, got {:08x}",
+        header.crc32,
+        got_crc
+    );
     Ok(Some((header, payload)))
+}
+
+// ---------------------------------------------------------------------------
+// Pure-PQ ML-KEM-1024 TLS 1.3 helpers for `zap+tcp://`
+// ---------------------------------------------------------------------------
+
+/// Crypto provider restricted exclusively to pure post-quantum `MLKEM1024`.
+pub fn pq_tls_provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::MLKEM1024];
+    Arc::new(provider)
+}
+
+fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+        .with_context(|| format!("opening TLS certificate bundle {}", path.display()))?
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("parsing TLS certificates in {}", path.display()))?;
+    ensure!(
+        !certs.is_empty(),
+        "no TLS certificates found in {}",
+        path.display()
+    );
+    Ok(certs)
+}
+
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_file(path)
+        .with_context(|| format!("loading TLS private key {}", path.display()))
+}
+
+fn load_root_store(ca_path: &Path) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    let certs = load_cert_chain(ca_path)?;
+    for cert in certs {
+        roots
+            .add(cert)
+            .with_context(|| format!("adding CA certificate from {}", ca_path.display()))?;
+    }
+    Ok(roots)
+}
+
+/// Build a strict TLS 1.3 + `MLKEM1024`-only [`ServerConfig`] from PEM paths.
+///
+/// When `client_ca_path` is provided, mutual TLS (client certificate verification)
+/// is enforced against that CA bundle.
+pub fn load_pq_tls_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: Option<&Path>,
+) -> Result<Arc<ServerConfig>> {
+    let provider = pq_tls_provider();
+    let certs = load_cert_chain(cert_path)?;
+    let key = load_private_key(key_path)?;
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let config = if let Some(ca_path) = client_ca_path {
+        let roots = load_root_store(ca_path)?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .context("building mTLS client verifier")?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?
+    };
+    Ok(Arc::new(config))
+}
+
+/// Build a strict TLS 1.3 + `MLKEM1024`-only [`ClientConfig`] from a CA bundle.
+///
+/// Never allows insecure skip-verify. Pass `client_cert_key` for mutual TLS.
+pub fn load_pq_tls_client_config(
+    ca_cert_path: &Path,
+    client_cert_key: Option<(&Path, &Path)>,
+) -> Result<Arc<ClientConfig>> {
+    let provider = pq_tls_provider();
+    let roots = load_root_store(ca_cert_path)?;
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots);
+    let config = if let Some((cert_path, key_path)) = client_cert_key {
+        let certs = load_cert_chain(cert_path)?;
+        let key = load_private_key(key_path)?;
+        builder.with_client_auth_cert(certs, key)?
+    } else {
+        builder.with_no_client_auth()
+    };
+    Ok(Arc::new(config))
+}
+
+fn verify_pq_tls_session(
+    version: Option<ProtocolVersion>,
+    kx: Option<&dyn SupportedKxGroup>,
+) -> Result<()> {
+    ensure!(
+        version == Some(ProtocolVersion::TLSv1_3),
+        "zap+tcp requires TLS 1.3, negotiated {version:?}"
+    );
+    let group = kx.map(|g| g.name());
+    ensure!(
+        group == Some(NamedGroup::MLKEM1024),
+        "zap+tcp requires pure-PQ MLKEM1024 key exchange, negotiated {group:?}"
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -866,7 +1738,7 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve native ZAP (`zap-v1`) Task RPC requests on a single bidirectional stream.
+/// Serve native ZAP1 (`zap-v1`) Task RPC requests on a single bidirectional stream.
 fn serve_zap_stream<S: Read + Write>(
     stream: &mut S,
     transport: &str,
@@ -894,9 +1766,9 @@ fn serve_zap_stream<S: Read + Write>(
     }
 }
 
-/// Serve native ZAP (`zap-v1` / `zap+unix://`) Task RPC requests on `listener` until `Shutdown` succeeds.
+/// Serve native ZAP1 (`zap-v1` / `zap+unix://`) Task RPC requests on `listener` until `Shutdown` succeeds.
 ///
-/// Connections sending non-ZAP frames are cleanly rejected and closed without crashing the server.
+/// Connections sending non-ZAP1 frames are cleanly rejected and closed without crashing the server.
 pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -915,13 +1787,20 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
     Ok(())
 }
 
-/// Bind a TCP socket listener for native ZAP (`zap+tcp://`) Task RPC requests.
+/// Bind a TCP socket listener for TLS 1.3 ML-KEM-1024 ZAP1 (`zap+tcp://`) Task RPC requests.
 pub fn bind_tcp_socket(addr: &str) -> Result<TcpListener> {
     TcpListener::bind(addr).with_context(|| format!("binding ZAP TCP socket {addr}"))
 }
 
-/// Serve native ZAP (`zap-v1` / `zap+tcp://`) Task RPC requests on `listener` until `Shutdown` succeeds.
-pub fn serve_zap_tcp_listener(listener: TcpListener, service: Arc<TaskService>) -> Result<()> {
+/// Serve native ZAP1 (`zap-v1` / `zap+tcp://`) Task RPC requests over mandatory
+/// TLS 1.3 + pure-PQ `MLKEM1024` until `Shutdown` succeeds.
+///
+/// Plaintext TCP, TLS 1.2, hybrid, and classical key exchanges are rejected fail-closed.
+pub fn serve_zap_tcp_listener(
+    listener: TcpListener,
+    tls_config: Arc<ServerConfig>,
+    service: Arc<TaskService>,
+) -> Result<()> {
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
@@ -931,7 +1810,31 @@ pub fn serve_zap_tcp_listener(listener: TcpListener, service: Arc<TaskService>) 
             }
         };
         let _ = stream.set_nodelay(true);
-        if serve_zap_stream(&mut stream, ZAP_TCP_TRANSPORT, &service)
+        let _ = stream.set_read_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
+
+        let mut conn = match ServerConnection::new(Arc::clone(&tls_config)) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("ZAP TCP TLS init error: {e}");
+                continue;
+            }
+        };
+        let handshake = (|| -> Result<()> {
+            while conn.is_handshaking() {
+                conn.complete_io(&mut stream)?;
+            }
+            verify_pq_tls_session(conn.protocol_version(), conn.negotiated_key_exchange_group())
+        })();
+        if let Err(e) = handshake {
+            tracing::warn!("rejected ZAP TCP connection (PQ TLS 1.3 required): {e:#}");
+            continue;
+        }
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        if serve_zap_stream(&mut tls_stream, ZAP_TCP_TRANSPORT, &service)
             || service.runtime().is_shutdown()
         {
             return Ok(());
@@ -940,26 +1843,45 @@ pub fn serve_zap_tcp_listener(listener: TcpListener, service: Arc<TaskService>) 
     Ok(())
 }
 
-/// Native ZAP (`zap-v1` / `zap+tcp://`) RPC client.
+/// Native ZAP1 (`zap-v1` / `zap+tcp://`) RPC client over mandatory TLS 1.3 + `MLKEM1024`.
 pub struct ZapTcpClient {
-    stream: TcpStream,
+    stream: StreamOwned<ClientConnection, TcpStream>,
     next_request_id: u32,
 }
 
 impl ZapTcpClient {
-    pub fn connect(addr: &str) -> Result<Self> {
-        let stream =
+    pub fn connect(addr: &str, server_name: &str, tls_config: Arc<ClientConfig>) -> Result<Self> {
+        let mut tcp =
             TcpStream::connect(addr).with_context(|| format!("connecting to ZAP TCP {addr}"))?;
-        let _ = stream.set_nodelay(true);
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
+
+        let sni = ServerName::try_from(server_name.to_string())
+            .map_err(|_| anyhow::anyhow!("invalid TLS server name '{server_name}'"))?;
+        let mut conn = ClientConnection::new(tls_config, sni)
+            .context("initializing PQ TLS 1.3 client connection")?;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp)
+                .context("completing PQ TLS 1.3 handshake")?;
+        }
+        verify_pq_tls_session(conn.protocol_version(), conn.negotiated_key_exchange_group())?;
+        let _ = tcp.set_read_timeout(None);
+        let _ = tcp.set_write_timeout(None);
+
         Ok(Self {
-            stream,
+            stream: StreamOwned::new(conn, tcp),
             next_request_id: 1,
         })
     }
 
-    pub fn connect_address(address: &str) -> Result<Self> {
+    pub fn connect_address(
+        address: &str,
+        server_name: &str,
+        tls_config: Arc<ClientConfig>,
+    ) -> Result<Self> {
         let addr = parse_zap_tcp_address(address)?;
-        Self::connect(&addr)
+        Self::connect(&addr, server_name, tls_config)
     }
 
     pub fn call(&mut self, req: &TaskRpcRequest) -> Result<TaskRpcResponse> {
@@ -984,7 +1906,7 @@ impl ZapTcpClient {
     }
 }
 
-/// Native ZAP (`zap-v1` / `zap+unix://`) RPC client for runtime control and integration testing.
+/// Native ZAP1 (`zap-v1` / `zap+unix://`) RPC client for runtime control and integration testing.
 pub struct ZapUnixClient {
     stream: UnixStream,
     next_request_id: u32,
@@ -1031,88 +1953,197 @@ impl ZapUnixClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oci::{OciLinux, OciNamespace, OciProcess, OciRoot, OciSpec, CRI_CONTAINER_TYPE};
-    use crate::runtime::{RuntimeConfig, StdioSpec, TaskStatus};
-    use std::collections::BTreeMap;
+    use crate::runtime::RuntimeConfig;
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::collections::HashMap;
     use std::io::Cursor;
 
     fn write_sandbox_bundle(dir: &Path) {
         std::fs::create_dir_all(dir.join("rootfs")).unwrap();
-        let mut annotations = BTreeMap::new();
-        annotations.insert(CRI_CONTAINER_TYPE.into(), "sandbox".into());
-        let spec = OciSpec {
-            oci_version: "1.1.0".into(),
-            root: Some(OciRoot {
-                path: "rootfs".into(),
-                readonly: true,
-            }),
-            process: Some(OciProcess {
-                args: vec!["/pause".into()],
-                cwd: "/".into(),
-                no_new_privileges: true,
-                ..Default::default()
-            }),
-            linux: Some(OciLinux {
-                namespaces: vec![
-                    OciNamespace {
-                        ns_type: "pid".into(),
-                        path: None,
-                    },
-                    OciNamespace {
-                        ns_type: "ipc".into(),
-                        path: None,
-                    },
-                    OciNamespace {
-                        ns_type: "network".into(),
-                        path: Some("/var/run/netns/cni-rpc-test".into()),
-                    },
-                ],
-                ..Default::default()
-            }),
-            annotations,
-            ..Default::default()
-        };
-        std::fs::write(dir.join("config.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+        let config_json = r#"{
+  "ociVersion": "1.1.0",
+  "root": { "path": "rootfs", "readonly": true },
+  "process": { "args": ["/pause"], "cwd": "/", "noNewPrivileges": true },
+  "linux": {
+    "namespaces": [
+      { "type": "pid" },
+      { "type": "ipc" },
+      { "type": "network", "path": "/var/run/netns/cni-rpc-test" }
+    ]
+  },
+  "annotations": {
+    "io.kubernetes.cri.container-type": "sandbox"
+  }
+}"#;
+        std::fs::write(dir.join("config.json"), config_json).unwrap();
+    }
+
+    fn make_test_tls_material() -> (Arc<ServerConfig>, Arc<ClientConfig>, CertificateDer<'static>) {
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name = DistinguishedName::new();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Hanzo ZAP Test CA");
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut srv_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        srv_params.distinguished_name = DistinguishedName::new();
+        srv_params
+            .distinguished_name
+            .push(DnType::CommonName, "localhost");
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+        let srv_der = CertificateDer::from(srv_cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der()));
+
+        let provider = pq_tls_provider();
+        let srv_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![srv_der, ca_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der.clone()).unwrap();
+        let cli_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        (srv_cfg, cli_cfg, ca_der)
+    }
+
+    fn client_cfg_with_kx(
+        ca_der: CertificateDer<'static>,
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> Arc<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = kx_groups;
+        Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    fn tls12_client_hello() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0x00, 0x02, 0xc0, 0x2f]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        let ext = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x03];
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01);
+        let hs_len = body.len();
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.extend_from_slice(&[0x16, 0x03, 0x03]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
     }
 
     #[test]
-    fn zap_header_roundtrip_and_non_zap_frame_rejection() {
-        let hdr = ZapFrameHeader::new(ZAP_FLAG_REQUEST, ZapOpcode::Create, 42, 128).unwrap();
-        let raw = hdr.to_bytes();
-        assert_eq!(&raw[0..4], b"ZAP\x01");
+    fn zap1_header_roundtrip_crc_and_non_zap_rejection() {
+        let payload = b"deterministic-bin";
+        let mut hdr = ZapFrameHeader::new(ZAP_FLAG_REQUEST, ZapOpcode::Create, 42, payload.len() as u32)
+            .unwrap();
+        let raw = hdr.to_bytes(payload);
+        assert_eq!(&raw[0..4], b"ZAP1");
+        assert_eq!(raw[4], 1);
+        assert_eq!(raw[5], ZapOpcode::Create.as_u8());
+        hdr.crc32 = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
         assert_eq!(ZapFrameHeader::from_bytes(&raw).unwrap(), hdr);
+
+        // Legacy 16-byte ZAP\x01 frame must be rejected cleanly
+        let mut legacy_zap = [0u8; ZAP_HEADER_LEN];
+        legacy_zap[0..4].copy_from_slice(b"ZAP\x01");
+        assert!(ZapFrameHeader::from_bytes(&legacy_zap).is_err());
 
         // Legacy u32-length-prefixed JSON frame must be rejected cleanly
         let legacy_json = br#"{"method":"Connect","params":{"id":"x"}}"#;
         let mut legacy_wire = Vec::new();
         legacy_wire.extend_from_slice(&(legacy_json.len() as u32).to_be_bytes());
         legacy_wire.extend_from_slice(legacy_json);
-        let mut cur = Cursor::new(legacy_wire);
-        let err = read_zap_request_frame(&mut cur, ZAP_UNIX_TRANSPORT).unwrap_err();
+        let err = read_zap_request_frame(&mut Cursor::new(legacy_wire), ZAP_UNIX_TRANSPORT)
+            .unwrap_err();
         assert!(format!("{err:#}").contains("invalid ZAP frame magic"));
-
-        // Wrong magic bytes must be rejected
-        let mut bad_magic = raw;
-        bad_magic[0..4].copy_from_slice(b"HTTP");
-        assert!(ZapFrameHeader::from_bytes(&bad_magic).is_err());
 
         // Unknown opcode must be rejected
         let mut bad_op = raw;
-        bad_op[6..8].copy_from_slice(&999u16.to_be_bytes());
+        bad_op[5] = 250;
         assert!(ZapFrameHeader::from_bytes(&bad_op).is_err());
 
-        // Header/body opcode mismatch must be rejected
+        // Corrupted payload must fail CRC32 check
         let req = TaskRpcRequest::Connect { id: "pod-1".into() };
+        let mut good_wire = Vec::new();
+        write_zap_request_frame(&mut good_wire, ZAP_UNIX_TRANSPORT, 7, &req).unwrap();
+        let last = good_wire.len() - 1;
+        good_wire[last] ^= 0x01;
+        let err = read_zap_request_frame(&mut Cursor::new(good_wire), ZAP_UNIX_TRANSPORT)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("CRC32 mismatch"));
+
+        // Header/body opcode mismatch must be rejected
         let payload = encode_zap_payload(ZAP_UNIX_TRANSPORT, &req).unwrap();
         let mismatch_hdr =
             ZapFrameHeader::new(ZAP_FLAG_REQUEST, ZapOpcode::Pause, 7, payload.len() as u32)
                 .unwrap();
         let mut wire = Vec::new();
-        wire.extend_from_slice(&mismatch_hdr.to_bytes());
+        wire.extend_from_slice(&mismatch_hdr.to_bytes(&payload));
         wire.extend_from_slice(&payload);
-        let mut cur = Cursor::new(wire);
-        let err = read_zap_request_frame(&mut cur, ZAP_UNIX_TRANSPORT).unwrap_err();
+        let err = read_zap_request_frame(&mut Cursor::new(wire), ZAP_UNIX_TRANSPORT).unwrap_err();
         assert!(format!("{err:#}").contains("ZAP opcode mismatch"));
+    }
+
+    #[test]
+    fn zap_exec_payload_encoding_is_deterministic_binary() {
+        let mut env_a = HashMap::new();
+        env_a.insert("Z".into(), "last".into());
+        env_a.insert("A".into(), "first".into());
+        let mut env_b = HashMap::new();
+        env_b.insert("A".into(), "first".into());
+        env_b.insert("Z".into(), "last".into());
+
+        let mk = |env| {
+            TaskRpcRequest::Exec(ExecParams {
+                container_id: "c1".into(),
+                exec_id: "e1".into(),
+                args: vec!["/bin/echo".into(), "ok".into()],
+                env,
+                cwd: Some("/workspace".into()),
+                stdio: StdioSpec::default(),
+            })
+        };
+        let ba = encode_zap_payload(ZAP_UNIX_TRANSPORT, &mk(env_a)).unwrap();
+        let bb = encode_zap_payload(ZAP_UNIX_TRANSPORT, &mk(env_b)).unwrap();
+        assert_eq!(ba, bb);
+        assert!(
+            !ba.windows(b"\"method\"".len()).any(|w| w == b"\"method\""),
+            "ZAP1 wire payload must not contain JSON"
+        );
     }
 
     #[test]
@@ -1124,22 +2155,18 @@ mod tests {
         assert!(parse_zap_unix_address("unix:///tmp/hc/test.sock").is_err());
         assert_eq!(format_zap_vsock_address(42, 1024), "zap+vsock://42:1024");
 
-        // Round-trip a zap+vsock request/response frame
         let req = TaskRpcRequest::Stats { id: "pod-v".into() };
         let mut buf = Vec::new();
         let hdr = write_zap_request_frame(&mut buf, ZAP_VSOCK_TRANSPORT, 99, &req).unwrap();
         assert_eq!(hdr.flags, ZAP_FLAG_REQUEST | ZAP_FLAG_VSOCK);
         assert_eq!(hdr.opcode, ZapOpcode::Stats);
 
-        // Reading a zap+vsock frame on a zap+unix endpoint must fail
-        let mut wrong_transport = Cursor::new(buf.clone());
-        assert!(read_zap_request_frame(&mut wrong_transport, ZAP_UNIX_TRANSPORT).is_err());
+        assert!(read_zap_request_frame(&mut Cursor::new(buf.clone()), ZAP_UNIX_TRANSPORT).is_err());
 
-        // Reading on zap+vsock succeeds
-        let mut ok_cur = Cursor::new(buf);
-        let (decoded_hdr, decoded_req) = read_zap_request_frame(&mut ok_cur, ZAP_VSOCK_TRANSPORT)
-            .unwrap()
-            .unwrap();
+        let (decoded_hdr, decoded_req) =
+            read_zap_request_frame(&mut Cursor::new(buf), ZAP_VSOCK_TRANSPORT)
+                .unwrap()
+                .unwrap();
         assert_eq!(decoded_hdr.request_id, 99);
         assert_eq!(decoded_req.opcode(), ZapOpcode::Stats);
     }
@@ -1176,7 +2203,7 @@ mod tests {
             serve_zap_unix_listener(listener, server_svc).unwrap();
         });
 
-        // 0. Send a raw non-ZAP frame first: server must reject & close cleanly without crashing
+        // 0. Raw non-ZAP frame must be rejected cleanly without crashing server
         {
             let mut raw_stream = UnixStream::connect(&sock_path).unwrap();
             raw_stream
@@ -1194,65 +2221,68 @@ mod tests {
 
         let mut client = ZapUnixClient::connect_address(&zap_addr).unwrap();
 
-        // 1. Connect
-        let r = client
-            .call(&TaskRpcRequest::Connect {
-                id: "pod-rpc-1".into(),
-            })
-            .unwrap();
-        assert_eq!(r.code, RpcCode::Ok);
-
-        // 2. Create
-        let r = client
-            .call(&TaskRpcRequest::Create(CreateParams {
-                id: "pod-rpc-1".into(),
-                bundle: bundle_dir,
-                stdio: StdioSpec::default(),
-                restore_snapshot_dir: None,
-                restore_checkpoint_path: None,
-                sealing_key: None,
-            }))
-            .unwrap();
-        assert_eq!(r.code, RpcCode::Ok);
-
-        // 3. Start
-        let r = client
-            .call(&TaskRpcRequest::Start {
-                id: "pod-rpc-1".into(),
-                exec_id: String::new(),
-            })
-            .unwrap();
-        assert_eq!(r.code, RpcCode::Ok);
-
-        // 4. State
-        let r = client
+        assert_eq!(
+            client
+                .call(&TaskRpcRequest::Connect {
+                    id: "pod-rpc-1".into(),
+                })
+                .unwrap()
+                .code,
+            RpcCode::Ok
+        );
+        assert_eq!(
+            client
+                .call(&TaskRpcRequest::Create(CreateParams {
+                    id: "pod-rpc-1".into(),
+                    bundle: bundle_dir,
+                    stdio: StdioSpec::default(),
+                    restore_snapshot_dir: None,
+                    restore_checkpoint_path: None,
+                    sealing_key: None,
+                }))
+                .unwrap()
+                .code,
+            RpcCode::Ok
+        );
+        assert_eq!(
+            client
+                .call(&TaskRpcRequest::Start {
+                    id: "pod-rpc-1".into(),
+                    exec_id: String::new(),
+                })
+                .unwrap()
+                .code,
+            RpcCode::Ok
+        );
+        match client
             .call(&TaskRpcRequest::State {
                 id: "pod-rpc-1".into(),
                 exec_id: String::new(),
             })
-            .unwrap();
-        assert_eq!(r.code, RpcCode::Ok);
-        match r.result.unwrap() {
+            .unwrap()
+            .result
+            .unwrap()
+        {
             TaskRpcResult::State(st) => assert_eq!(st.status, TaskStatus::Running),
             other => panic!("unexpected result: {other:?}"),
         }
-
-        // 5. Exec + Start exec + ResizePty + CloseIO + Pids
-        let r = client
-            .call(&TaskRpcRequest::Exec(ExecParams {
-                container_id: "pod-rpc-1".into(),
-                exec_id: "e1".into(),
-                args: vec!["/bin/echo".into(), "ok".into()],
-                env: Default::default(),
-                cwd: None,
-                stdio: StdioSpec {
-                    terminal: true,
-                    ..Default::default()
-                },
-            }))
-            .unwrap();
-        assert_eq!(r.code, RpcCode::Ok);
-
+        assert_eq!(
+            client
+                .call(&TaskRpcRequest::Exec(ExecParams {
+                    container_id: "pod-rpc-1".into(),
+                    exec_id: "e1".into(),
+                    args: vec!["/bin/echo".into(), "ok".into()],
+                    env: Default::default(),
+                    cwd: None,
+                    stdio: StdioSpec {
+                        terminal: true,
+                        ..Default::default()
+                    },
+                }))
+                .unwrap()
+                .code,
+            RpcCode::Ok
+        );
         assert_eq!(
             client
                 .call(&TaskRpcRequest::Start {
@@ -1297,8 +2327,6 @@ mod tests {
             TaskRpcResult::Pids { processes } => assert_eq!(processes.len(), 2),
             other => panic!("unexpected: {other:?}"),
         }
-
-        // 6. Update + Stats
         assert_eq!(
             client
                 .call(&TaskRpcRequest::Update(UpdateResourcesParams {
@@ -1324,8 +2352,6 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-
-        // 7. Pause + Resume + Checkpoint + Restore
         assert_eq!(
             client
                 .call(&TaskRpcRequest::Pause {
@@ -1370,7 +2396,6 @@ mod tests {
             RpcCode::Ok
         );
 
-        // 8. Error response path (NotFound) carries ZAP_FLAG_ERROR
         let err_resp = client
             .call(&TaskRpcRequest::State {
                 id: "nonexistent-pod".into(),
@@ -1380,93 +2405,55 @@ mod tests {
         assert_eq!(err_resp.code, RpcCode::NotFound);
         assert!(err_resp.error.is_some());
 
-        // 9. Kill + Wait + Delete + Shutdown
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Kill {
-                    id: "pod-rpc-1".into(),
-                    exec_id: "e1".into(),
-                    signal: 9,
-                    all: false,
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Wait {
-                    id: "pod-rpc-1".into(),
-                    exec_id: "e1".into(),
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Delete {
-                    id: "pod-rpc-1".into(),
-                    exec_id: "e1".into(),
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Kill {
-                    id: "pod-rpc-1".into(),
-                    exec_id: String::new(),
-                    signal: 15,
-                    all: true,
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Wait {
-                    id: "pod-rpc-1".into(),
-                    exec_id: String::new(),
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Delete {
-                    id: "pod-rpc-1".into(),
-                    exec_id: String::new(),
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
-        assert_eq!(
-            client
-                .call(&TaskRpcRequest::Shutdown {
-                    id: "pod-rpc-1".into(),
-                    now: false,
-                })
-                .unwrap()
-                .code,
-            RpcCode::Ok
-        );
+        for req in [
+            TaskRpcRequest::Kill {
+                id: "pod-rpc-1".into(),
+                exec_id: "e1".into(),
+                signal: 9,
+                all: false,
+            },
+            TaskRpcRequest::Wait {
+                id: "pod-rpc-1".into(),
+                exec_id: "e1".into(),
+            },
+            TaskRpcRequest::Delete {
+                id: "pod-rpc-1".into(),
+                exec_id: "e1".into(),
+            },
+            TaskRpcRequest::Kill {
+                id: "pod-rpc-1".into(),
+                exec_id: String::new(),
+                signal: 15,
+                all: true,
+            },
+            TaskRpcRequest::Wait {
+                id: "pod-rpc-1".into(),
+                exec_id: String::new(),
+            },
+            TaskRpcRequest::Delete {
+                id: "pod-rpc-1".into(),
+                exec_id: String::new(),
+            },
+            TaskRpcRequest::Shutdown {
+                id: "pod-rpc-1".into(),
+                now: false,
+            },
+        ] {
+            assert_eq!(client.call(&req).unwrap().code, RpcCode::Ok);
+        }
 
         server_thread.join().unwrap();
     }
 
     #[test]
-    fn zap_tcp_capabilities_and_roundtrip_reject_non_zap() {
+    fn zap_tcp_enforces_pure_pq_mlkem1024_tls13_and_rejects_plaintext_hybrid_classical_tls12() {
         let cfg = RuntimeConfig {
             digest_cache_path: None,
             ..Default::default()
         };
         let rt = Arc::new(RuntimeManager::simulated(cfg));
         let svc = Arc::new(TaskService::new(rt));
+        let (srv_tls, cli_tls, ca_der) = make_test_tls_material();
         let listener = bind_tcp_socket("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let zap_addr = format_zap_tcp_address(&addr);
@@ -1474,10 +2461,67 @@ mod tests {
 
         let server_svc = Arc::clone(&svc);
         let server_thread = std::thread::spawn(move || {
-            serve_zap_tcp_listener(listener, server_svc).unwrap();
+            serve_zap_tcp_listener(listener, srv_tls, server_svc).unwrap();
         });
 
-        let mut client = ZapTcpClient::connect_address(&zap_addr).unwrap();
+        // 1. Plaintext ZAP1 TCP client must be rejected fail-closed.
+        {
+            let mut plain = TcpStream::connect(&addr).unwrap();
+            let _ = plain.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = write_zap_request_frame(
+                &mut plain,
+                ZAP_TCP_TRANSPORT,
+                1,
+                &TaskRpcRequest::Capabilities,
+            );
+            let mut buf = [0u8; 64];
+            let res = plain.read(&mut buf);
+            assert!(
+                matches!(res, Ok(0) | Err(_))
+                    || (res.is_ok() && !buf.starts_with(b"ZAP1")),
+                "server must never speak plaintext ZAP1 over TCP"
+            );
+        }
+
+        // 2. Hybrid X25519MLKEM768, classical X25519, and SECP256R1 clients must fail closed.
+        for kx in [
+            aws_lc_rs::kx_group::X25519MLKEM768,
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::SECP256R1,
+        ] {
+            let bad_cfg = client_cfg_with_kx(ca_der.clone(), vec![kx]);
+            assert!(
+                ZapTcpClient::connect_address(&zap_addr, "localhost", bad_cfg).is_err(),
+                "non-MLKEM1024 kx group {:?} must be rejected",
+                kx.name()
+            );
+        }
+
+        // 3. Raw TLS 1.2 ClientHello must fail closed.
+        {
+            let mut raw = TcpStream::connect(&addr).unwrap();
+            let _ = raw.set_read_timeout(Some(Duration::from_secs(2)));
+            raw.write_all(&tls12_client_hello()).unwrap();
+            let mut reply = [0u8; 64];
+            let n = raw.read(&mut reply).unwrap_or(0);
+            // Server sends a TLS fatal alert (0x15) or closes the socket — never ServerHello (0x16).
+            assert!(n == 0 || reply[0] == 0x15, "expected alert or close, got {reply:?}");
+        }
+
+        // 4. verify_pq_tls_session itself rejects misconfigured non-MLKEM1024 / TLS 1.2 sessions.
+        assert!(verify_pq_tls_session(
+            Some(ProtocolVersion::TLSv1_2),
+            Some(aws_lc_rs::kx_group::MLKEM1024)
+        )
+        .is_err());
+        assert!(verify_pq_tls_session(
+            Some(ProtocolVersion::TLSv1_3),
+            Some(aws_lc_rs::kx_group::X25519MLKEM768)
+        )
+        .is_err());
+
+        // 5. Pure-PQ MLKEM1024 TLS 1.3 client succeeds end-to-end.
+        let mut client = ZapTcpClient::connect_address(&zap_addr, "localhost", cli_tls).unwrap();
         let caps_resp = client.call(&TaskRpcRequest::Capabilities).unwrap();
         assert_eq!(caps_resp.code, RpcCode::Ok);
         match caps_resp.result.unwrap() {

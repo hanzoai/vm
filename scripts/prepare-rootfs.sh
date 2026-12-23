@@ -122,14 +122,20 @@ mount -t devtmpfs none /dev
 mount -t ext4 /dev/vda /newroot
 cp /bin/vm-guest /newroot/usr/bin/vm-guest
 chmod 755 /newroot/usr/bin/vm-guest
+INIT
+    if [ "$PROFILE" != k3s ]; then
+        cat >> "$IR/init" <<'INIT_NET'
 if ifconfig eth0 up 2>/dev/null; then
     ifconfig eth0 10.0.0.2 netmask 255.255.255.0 up
     route add default gw 10.0.0.1
     echo "nameserver 10.0.0.1" > /newroot/etc/resolv.conf
 fi
+INIT_NET
+    fi
+    cat >> "$IR/init" <<'INIT_TAIL'
 umount /proc
 exec switch_root /newroot /usr/bin/vm-guest
-INIT
+INIT_TAIL
     chmod 755 "$IR/init"
     (cd "$IR" && find . | cpio -o -H newc 2>/dev/null | gzip > "${DATA_DIR}/initramfs.cpio.gz")
     echo "    Initramfs created: $(du -h "${DATA_DIR}/initramfs.cpio.gz" | cut -f1)"
@@ -176,6 +182,21 @@ DPKG
     fi
 
     $SUDO install -m 755 "$GUEST_BINARY" "${ROOT}/usr/bin/vm-guest"
+    if [ "$PROFILE" = k3s ]; then
+        ZT_BINARY="${HANZO_ZT_BINARY:-}"
+        if [ -n "$ZT_BINARY" ]; then
+            [ -f "$ZT_BINARY" ] || { echo "ERROR: HANZO_ZT_BINARY not found: $ZT_BINARY" >&2; exit 1; }
+            $SUDO install -m 755 "$ZT_BINARY" "${ROOT}/usr/local/bin/zt"
+        fi
+        K3S_BINARY="${HANZO_K3S_BINARY:-}"
+        if [ -n "$K3S_BINARY" ]; then
+            [ -f "$K3S_BINARY" ] || { echo "ERROR: HANZO_K3S_BINARY not found: $K3S_BINARY" >&2; exit 1; }
+            $SUDO install -m 755 "$K3S_BINARY" "${ROOT}/usr/local/bin/k3s"
+            for link in kubectl crictl ctr; do
+                $SUDO ln -sf k3s "${ROOT}/usr/local/bin/${link}"
+            done
+        fi
+    fi
     $SUDO mkdir -p "${ROOT}/proc" "${ROOT}/sys" "${ROOT}/dev" "${ROOT}/tmp" "${ROOT}/run"
     echo "hanzo-vm" | $SUDO tee "${ROOT}/etc/hostname" > /dev/null
     printf '127.0.0.1\tlocalhost\n127.0.1.1\thanzo-vm\n::1\tlocalhost ip6-localhost ip6-loopback\n' | $SUDO tee "${ROOT}/etc/hosts" > /dev/null
