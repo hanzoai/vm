@@ -15,7 +15,9 @@ use vm::{Sandbox, VmState};
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-const SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// After the VM stops, how long the main thread has to return on its own.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 extern "C" fn handle_sigterm(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
@@ -125,6 +127,17 @@ impl ShutdownGuard {
                         let _ = sandbox.stop();
                         if let Some(ref tx) = stdio_wake {
                             let _ = tx.send(None);
+                        }
+                        // A guest command's output stream never ends once the
+                        // guest is gone, so `run` would wait forever. The guest
+                        // has synced and its vCPUs are stopped: leave.
+                        let deadline = std::time::Instant::now() + EXIT_GRACE;
+                        while !done_clone.load(Ordering::Acquire) {
+                            if std::time::Instant::now() >= deadline {
+                                eprintln!("hanzo-vm: SIGTERM: guest stopped, exiting");
+                                std::process::exit(143);
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
                         }
                         break;
                     }
