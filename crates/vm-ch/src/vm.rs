@@ -497,14 +497,10 @@ impl VirtualMachine {
                     .ok()
                     .filter(|v| matches!(v.as_str(), "never" | "auto" | "always"))
                     .unwrap_or_else(|| "auto".to_string());
+                let rlimit_nofile = effective_virtiofsd_rlimit_nofile();
+                let args = virtiofsd_args(&socket, host_path, &cache_mode, rlimit_nofile);
                 let child = Command::new(&fsd_bin)
-                    .arg(format!("--socket-path={}", socket.display()))
-                    .arg("--shared-dir")
-                    .arg(host_path)
-                    .arg("--cache")
-                    .arg(&cache_mode)
-                    .arg("--sandbox")
-                    .arg("none")
+                    .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::from(log))
@@ -872,6 +868,72 @@ impl Drop for VirtualMachine {
         }
         let _ = std::fs::remove_dir_all(&self.run_dir);
     }
+}
+
+/// Compute the `--rlimit-nofile` value to pass to `virtiofsd`.
+///
+/// `virtiofsd` defaults to `min(1_000_000, /proc/sys/fs/nr_open)`, which
+/// silently caps itself at 1M even when the host/service allows 4M+ FDs for
+/// database directories with millions of files. Clamping `hard_limit` by
+/// `nr_open` lets `virtiofsd` use the full host ceiling without hitting EPERM.
+fn compute_virtiofsd_rlimit_nofile(hard_limit: u64, nr_open: Option<u64>) -> Option<u64> {
+    let target = match nr_open {
+        Some(n) if n > 0 && hard_limit > 0 => hard_limit.min(n),
+        Some(n) if n > 0 => n,
+        _ => hard_limit,
+    };
+    if target > 0 {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn effective_virtiofsd_rlimit_nofile() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let hard = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        if lim.rlim_max == libc::RLIM_INFINITY {
+            u64::MAX
+        } else {
+            lim.rlim_max as u64
+        }
+    } else {
+        0
+    };
+    let nr_open = std::fs::read_to_string("/proc/sys/fs/nr_open")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    compute_virtiofsd_rlimit_nofile(hard, nr_open)
+}
+
+fn virtiofsd_args(
+    socket: &Path,
+    host_path: &str,
+    cache_mode: &str,
+    rlimit_nofile: Option<u64>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--socket-path={}", socket.display()),
+        "--shared-dir".to_string(),
+        host_path.to_string(),
+        "--cache".to_string(),
+        cache_mode.to_string(),
+        "--sandbox".to_string(),
+        "none".to_string(),
+        // Prefer kernel file handles (name_to_handle_at/open_by_handle_at) so
+        // cached guest inodes do not pin millions of host O_PATH FDs when
+        // CAP_DAC_READ_SEARCH is granted; falls back cleanly to O_PATH when
+        // running unprivileged.
+        "--inode-file-handles=prefer".to_string(),
+    ];
+    if let Some(n) = rlimit_nofile {
+        args.push("--rlimit-nofile".to_string());
+        args.push(n.to_string());
+    }
+    args
 }
 
 #[cfg(test)]
@@ -1242,5 +1304,45 @@ mod tests {
         assert_eq!(nets[0]["num_queues"], 2);
         assert_eq!(nets[0]["mac"], "02:aa:bb:cc:dd:ee");
         assert!(nets[0].get("vhost_user").is_none());
+    }
+
+    #[test]
+    fn virtiofsd_args_enables_file_handles_and_rlimit() {
+        let args = virtiofsd_args(
+            Path::new("/tmp/vm/fs-mount1.sock"),
+            "/home/z/local-prod",
+            "auto",
+            Some(4_194_304),
+        );
+        assert!(args.contains(&"--inode-file-handles=prefer".to_string()));
+        let idx = args
+            .iter()
+            .position(|a| a == "--rlimit-nofile")
+            .expect("--rlimit-nofile flag missing");
+        assert_eq!(args[idx + 1], "4194304");
+        assert!(args.contains(&"--sandbox".to_string()));
+        assert!(args.contains(&"none".to_string()));
+    }
+
+    #[test]
+    fn compute_virtiofsd_rlimit_clamps_to_nr_open_and_hard_limit() {
+        assert_eq!(
+            compute_virtiofsd_rlimit_nofile(4_194_304, Some(4_194_304)),
+            Some(4_194_304)
+        );
+        assert_eq!(
+            compute_virtiofsd_rlimit_nofile(u64::MAX, Some(4_194_304)),
+            Some(4_194_304)
+        );
+        assert_eq!(
+            compute_virtiofsd_rlimit_nofile(65_536, Some(4_194_304)),
+            Some(65_536)
+        );
+        assert_eq!(
+            compute_virtiofsd_rlimit_nofile(1_048_576, None),
+            Some(1_048_576)
+        );
+        assert_eq!(compute_virtiofsd_rlimit_nofile(0, None), None);
+        assert!(effective_virtiofsd_rlimit_nofile().is_some());
     }
 }

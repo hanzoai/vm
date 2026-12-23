@@ -309,6 +309,7 @@ mod guest {
             return Err(format!("failed to mount overlay at {}", guest_path));
         }
 
+        tune_virtiofs_dcache();
         eprintln!("vm-guest: mounted {} -> {} (overlay)", tag, guest_path);
         Ok(())
     }
@@ -320,8 +321,16 @@ mod guest {
                 tag, guest_path
             ));
         }
+        tune_virtiofs_dcache();
         eprintln!("vm-guest: mounted {} -> {} (direct rw)", tag, guest_path);
         Ok(())
+    }
+
+    /// Encourage the guest kernel to reclaim unused virtiofs dentries/inodes
+    /// promptly via FUSE_BATCH_FORGET so the host virtiofsd does not pin
+    /// millions of stale O_PATH FDs when running database workloads.
+    fn tune_virtiofs_dcache() {
+        let _ = std::fs::write("/proc/sys/vm/vfs_cache_pressure", "200");
     }
 
     // ifr_name is c_char: unsigned on aarch64 (cast is a no-op there),

@@ -19,7 +19,24 @@ use vm::{default_data_dir, VmState};
 use cli::{CheckpointCommands, Cli, Commands};
 use config::load_config;
 
+#[cfg(unix)]
+fn raise_nofile_to_max() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0
+        && lim.rlim_cur < lim.rlim_max
+    {
+        lim.rlim_cur = lim.rlim_max;
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    raise_nofile_to_max();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -311,4 +328,20 @@ fn run_console(prepared: &boot::PreparedVm) -> Result<i32> {
     }
 
     Ok(exit_code)
+}
+
+#[cfg(all(test, unix))]
+mod nofile_tests {
+    use super::raise_nofile_to_max;
+
+    #[test]
+    fn raise_nofile_sets_soft_to_hard() {
+        raise_nofile_to_max();
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        assert_eq!(lim.rlim_cur, lim.rlim_max);
+    }
 }

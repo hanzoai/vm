@@ -204,6 +204,13 @@ DPKG
         $SUDO mkdir -p "${ROOT}/etc/rancher/k3s" "${ROOT}/var/lib/rancher/k3s" \
             "${ROOT}/var/lib/kubelet" "${ROOT}/etc/cni/net.d" "${ROOT}/opt/cni/bin" \
             "${ROOT}/sys/fs/bpf" "${ROOT}/var/lib/hanzo-zt"
+        $SUDO mkdir -p "${ROOT}/etc/sysctl.d"
+        $SUDO tee "${ROOT}/etc/sysctl.d/99-hanzo-vm-nofile.conf" > /dev/null <<'SYSCTL'
+# Prevent virtiofs/database FD exhaustion in k3s microVMs
+fs.file-max = 4194304
+fs.nr_open = 4194304
+vm.vfs_cache_pressure = 200
+SYSCTL
         if [ -n "${K3S_BIN:-}" ]; then
             $SUDO install -m 755 "$K3S_BIN" "${ROOT}/usr/local/bin/k3s"
             for link in kubectl crictl ctr; do
