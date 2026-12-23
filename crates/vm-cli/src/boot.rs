@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::IsTerminal;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
@@ -706,13 +707,14 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
     let nbd_uri = nbd_handle.as_ref().map(|h| h.uri());
     trace_boot("proxy + storage ready");
 
-    let sandbox = build_sandbox(prepared, false, vm_fd, nbd_uri.as_deref())?;
+    let sandbox = Arc::new(build_sandbox(prepared, false, vm_fd, nbd_uri.as_deref())?);
     if prepared.verbose {
         eprintln!("hanzo-vm: VM created and validated successfully");
     }
     trace_boot("sandbox built + validated");
 
     sandbox.start()?;
+    let _sigterm = crate::signal::ShutdownGuard::install(sandbox.clone(), None);
     if prepared.verbose {
         eprintln!("hanzo-vm: VM started, waiting for guest...");
     }
@@ -758,18 +760,31 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
         }
     }
 
-    let exit_code = if std::io::stdin().is_terminal() {
-        sandbox.shell(command, &env)?
+    let exec_result = if std::io::stdin().is_terminal() {
+        sandbox.shell(command, &env)
     } else {
         sandbox.exec_with_env(
             command,
             &env,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
-        )?
+        )
     };
     trace_boot("command done");
 
+    drop(_sigterm);
+    if crate::signal::shutdown_requested() {
+        drop(proxy_handle);
+        let _ = sandbox.stop();
+        drop(_zt_guard);
+        trace_boot("vm stopped (SIGTERM)");
+        return Ok(RunResult {
+            exit_code: exec_result.unwrap_or(143),
+            nbd_handle,
+        });
+    }
+
+    let exit_code = exec_result?;
     if prepared.sync_before_stop {
         let sync = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
         drop(proxy_handle);

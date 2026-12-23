@@ -148,6 +148,53 @@ fn hold_snapshot_cid(config: &serde_json::Value) -> Result<Option<GuestCid>> {
     }
 }
 
+/// Target `RLIMIT_NOFILE` passed to `virtiofsd --rlimit-nofile`: bounded by
+/// this process's hard limit (and 1_048_576) so unprivileged `virtiofsd` raises
+/// its soft limit to the full allowed ceiling without hitting `EPERM`.
+fn virtiofsd_nofile_limit() -> u64 {
+    const TARGET_NOFILE: u64 = 1_048_576;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return 65_536;
+    }
+    if lim.rlim_max == libc::RLIM_INFINITY {
+        TARGET_NOFILE
+    } else if lim.rlim_cur > TARGET_NOFILE {
+        lim.rlim_cur
+    } else {
+        lim.rlim_max.min(TARGET_NOFILE)
+    }
+}
+
+/// Build the `virtiofsd` launch command for one shared directory.
+/// Defaults to `--sandbox none` so rootless hosts (e.g. `evo` or Ubuntu hosts
+/// with `apparmor_restrict_unprivileged_userns=1`) never fail on user-namespace
+/// setup; operators on privileged hosts can opt in via
+/// `HANZO_VM_VIRTIOFS_SANDBOX=namespace|chroot|none`.
+fn virtiofsd_command(
+    fsd_bin: &Path,
+    socket: &Path,
+    host_path: &str,
+    cache_mode: &str,
+    sandbox_mode: &str,
+    nofile_limit: u64,
+) -> Command {
+    let mut cmd = Command::new(fsd_bin);
+    cmd.arg(format!("--socket-path={}", socket.display()))
+        .arg("--shared-dir")
+        .arg(host_path)
+        .arg("--cache")
+        .arg(cache_mode)
+        .arg("--sandbox")
+        .arg(sandbox_mode)
+        .arg("--rlimit-nofile")
+        .arg(nofile_limit.to_string());
+    cmd
+}
+
 /// The command that starts the VMM with nothing to do: its configuration is
 /// sent afterwards over the API socket.
 fn launch_command(ch_bin: &Path, api_socket: &str) -> Command {
@@ -497,19 +544,24 @@ impl VirtualMachine {
                     .ok()
                     .filter(|v| matches!(v.as_str(), "never" | "auto" | "always"))
                     .unwrap_or_else(|| "auto".to_string());
-                let child = Command::new(&fsd_bin)
-                    .arg(format!("--socket-path={}", socket.display()))
-                    .arg("--shared-dir")
-                    .arg(host_path)
-                    .arg("--cache")
-                    .arg(&cache_mode)
-                    .arg("--sandbox")
-                    .arg("none")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::from(log))
-                    .spawn()
-                    .map_err(|e| VzError::new(format!("spawn virtiofsd: {}", e)))?;
+                let sandbox_mode = std::env::var("HANZO_VM_VIRTIOFS_SANDBOX")
+                    .ok()
+                    .filter(|v| matches!(v.as_str(), "none" | "namespace" | "chroot"))
+                    .unwrap_or_else(|| "none".to_string());
+                let nofile_limit = virtiofsd_nofile_limit();
+                let child = virtiofsd_command(
+                    &fsd_bin,
+                    &socket,
+                    host_path,
+                    &cache_mode,
+                    &sandbox_mode,
+                    nofile_limit,
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log))
+                .spawn()
+                .map_err(|e| VzError::new(format!("spawn virtiofsd: {}", e)))?;
                 self.virtiofsd.lock().unwrap().push(child);
                 fs_sockets.push((tag.clone(), socket));
             }
@@ -1001,6 +1053,34 @@ mod tests {
         let cmd = launch_command(Path::new("/bin/ch"), "/run/x/api.sock");
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["--api-socket", "path=/run/x/api.sock"]);
+    }
+
+    #[test]
+    fn virtiofsd_command_passes_rlimit_nofile_and_sandbox() {
+        let cmd = virtiofsd_command(
+            Path::new("/usr/libexec/virtiofsd"),
+            Path::new("/run/x/fs-data.sock"),
+            "/var/lib/data",
+            "auto",
+            "none",
+            500_000,
+        );
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--socket-path=/run/x/fs-data.sock",
+                "--shared-dir",
+                "/var/lib/data",
+                "--cache",
+                "auto",
+                "--sandbox",
+                "none",
+                "--rlimit-nofile",
+                "500000",
+            ]
+        );
+        assert!(virtiofsd_nofile_limit() >= 1024);
     }
 
     #[test]

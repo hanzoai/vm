@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -594,6 +595,7 @@ struct InodeEntry {
 
 struct InodeTable {
     root: PathBuf,
+    root_fd: OwnedFd,
     read_only: bool,
     by_id: HashMap<u64, InodeEntry>,
     by_hostid: HashMap<(u64, u64), u64>,
@@ -602,9 +604,24 @@ struct InodeTable {
 
 impl InodeTable {
     fn new(root: PathBuf, read_only: bool) -> std::io::Result<Self> {
+        let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "root path contains NUL")
+        })?;
+        let raw_root_fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if raw_root_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_root_fd` was just opened exclusively here.
+        let root_fd = unsafe { OwnedFd::from_raw_fd(raw_root_fd) };
         let meta = std::fs::metadata(&root)?;
         let mut table = InodeTable {
             root: root.clone(),
+            root_fd,
             read_only,
             by_id: HashMap::new(),
             by_hostid: HashMap::new(),
@@ -672,6 +689,98 @@ impl InodeTable {
     /// Ensure the resolved path stays within the shared root directory.
     fn contains(&self, path: &Path) -> bool {
         path.starts_with(&self.root)
+    }
+
+    /// Open `path` strictly beneath `self.root` without following symlinks and
+    /// always setting `O_CLOEXEC`. Uses Linux `openat2(RESOLVE_BENEATH |
+    /// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with an `O_NOFOLLOW |
+    /// O_CLOEXEC` + canonical-path-containment fallback when `openat2` returns
+    /// `ENOSYS`.
+    fn open_beneath(&self, path: &Path, flags: i32, mode: u32) -> Result<std::fs::File, i32> {
+        let rel = match path.strip_prefix(&self.root) {
+            Ok(r) => r,
+            Err(_) => return Err(libc::EACCES),
+        };
+        let rel_c = if rel.as_os_str().is_empty() {
+            CString::new(".").unwrap()
+        } else {
+            CString::new(rel.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?
+        };
+
+        let open_flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let is_create = (open_flags & libc::O_CREAT) != 0;
+        let open_mode = if is_create { mode & 0o7777 } else { 0 };
+
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+
+        let how = OpenHow {
+            flags: (open_flags as u32) as u64,
+            mode: open_mode as u64,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root_fd.as_raw_fd(),
+                rel_c.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `openat2` returned a newly opened, exclusively owned fd.
+            return Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) });
+        }
+        let err = errno();
+        if err != libc::ENOSYS {
+            return Err(err);
+        }
+
+        // Fallback when the host kernel/sandbox does not implement `openat2`:
+        // verify canonical containment and reject symlinks before & after open.
+        if is_create {
+            let parent = path.parent().ok_or(libc::EACCES)?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|e| io_errno(&e))?;
+            if !self.contains(&canon_parent) {
+                return Err(libc::EACCES);
+            }
+            if let Ok(m) = std::fs::symlink_metadata(path) {
+                if m.file_type().is_symlink() {
+                    return Err(libc::ELOOP);
+                }
+            }
+        } else {
+            if let Ok(m) = std::fs::symlink_metadata(path) {
+                if m.file_type().is_symlink() {
+                    return Err(libc::ELOOP);
+                }
+            }
+            let canon = std::fs::canonicalize(path).map_err(|e| io_errno(&e))?;
+            if !self.contains(&canon) {
+                return Err(libc::EACCES);
+            }
+        }
+
+        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+        let raw_fd = unsafe { libc::open(cpath.as_ptr(), open_flags, open_mode) };
+        if raw_fd < 0 {
+            return Err(errno());
+        }
+        // SAFETY: `raw_fd` was just opened exclusively here.
+        let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let canon = std::fs::canonicalize(path).map_err(|e| io_errno(&e))?;
+        if !self.contains(&canon) {
+            return Err(libc::EACCES);
+        }
+        Ok(file)
     }
 }
 
@@ -1134,22 +1243,21 @@ impl VirtioFsBackend {
             Some(p) => p,
             None => return (-libc::ENOENT, 0),
         };
+        let file = match inodes.open_beneath(&path, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+            Ok(f) => f,
+            Err(e) => return (-e, 0),
+        };
         drop(inodes);
-        match std::fs::File::open(&path) {
-            Ok(f) => {
-                let fh = self.fhs.lock().unwrap().insert(f);
-                let out = FuseOpenOut {
-                    fh,
-                    open_flags: 0,
-                    padding: 0,
-                };
-                if !writer.write_struct(&out) {
-                    return (-libc::EIO, 0);
-                }
-                (0, std::mem::size_of::<FuseOpenOut>() as u32)
-            }
-            Err(e) => (-io_errno(&e), 0),
+        let fh = self.fhs.lock().unwrap().insert(file);
+        let out = FuseOpenOut {
+            fh,
+            open_flags: 0,
+            padding: 0,
+        };
+        if !writer.write_struct(&out) {
+            return (-libc::EIO, 0);
         }
+        (0, std::mem::size_of::<FuseOpenOut>() as u32)
     }
 
     fn op_readdir(
@@ -1286,19 +1394,18 @@ impl VirtioFsBackend {
         if wants_write && inodes.read_only {
             return (-libc::EROFS, 0);
         }
+        // Strip O_CREAT/O_EXCL/O_TMPFILE — OPEN is only used for existing files.
+        // Check O_TMPFILE as a full mask since O_TMPFILE includes O_DIRECTORY.
+        let mut flags = (req.flags as i32) & !(libc::O_CREAT | libc::O_EXCL);
+        if (flags & libc::O_TMPFILE) == libc::O_TMPFILE {
+            flags &= !libc::O_TMPFILE;
+        }
+        let file = match inodes.open_beneath(&path, flags, 0) {
+            Ok(f) => f,
+            Err(e) => return (-e, 0),
+        };
         drop(inodes);
 
-        let cpath = match CString::new(path.as_os_str().as_bytes()) {
-            Ok(c) => c,
-            Err(_) => return (-libc::EINVAL, 0),
-        };
-        // Strip O_CREAT/O_EXCL — OPEN is only used for existing files.
-        let flags = (req.flags as i32) & !(libc::O_CREAT | libc::O_EXCL);
-        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
-        if fd < 0 {
-            return (-errno(), 0);
-        }
-        let file = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) };
         let fh = self.fhs.lock().unwrap().insert(file);
         let out = FuseOpenOut {
             fh,
@@ -1338,33 +1445,22 @@ impl VirtioFsBackend {
             return (-libc::EINVAL, 0);
         }
         let child = parent_path.join(name_os);
-        let cpath = match CString::new(child.as_os_str().as_bytes()) {
-            Ok(c) => c,
-            Err(_) => return (-libc::EINVAL, 0),
-        };
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                (req.flags as i32) | libc::O_CREAT,
-                req.mode & !req.umask,
-            )
-        };
-        if fd < 0 {
-            return (-errno(), 0);
+        let mut flags = req.flags as i32;
+        if (flags & libc::O_TMPFILE) == libc::O_TMPFILE {
+            flags &= !libc::O_TMPFILE;
         }
-        let meta = match std::fs::metadata(&child) {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe {
-                    libc::close(fd);
-                }
-                return (-io_errno(&e), 0);
-            }
+        flags |= libc::O_CREAT;
+        let file = match inodes.open_beneath(&child, flags, req.mode & !req.umask) {
+            Ok(f) => f,
+            Err(e) => return (-e, 0),
         };
-        let nodeid = inodes.intern(child.clone(), &meta);
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => return (-io_errno(&e), 0),
+        };
+        let nodeid = inodes.intern(child, &meta);
         drop(inodes);
 
-        let file = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) };
         let fh = self.fhs.lock().unwrap().insert(file);
 
         let entry = FuseEntryOut {
@@ -1488,9 +1584,16 @@ impl VirtioFsBackend {
             Some(f) => f,
             None => return (-libc::EBADF, 0),
         };
-        let raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(file);
+        let raw_fd = file.as_raw_fd();
         drop(fhs);
-        if unsafe { libc::fsync(raw_fd) } < 0 {
+        let rc = unsafe {
+            if req.fsync_flags & 1 != 0 {
+                libc::fdatasync(raw_fd)
+            } else {
+                libc::fsync(raw_fd)
+            }
+        };
+        if rc < 0 {
             return (-errno(), 0);
         }
         (0, 0)
@@ -1748,4 +1851,98 @@ fn errno() -> i32 {
 
 fn io_errno(e: &std::io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EIO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vm-linux-virtiofs-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    #[test]
+    fn open_beneath_allows_regular_files_dirs_and_create_with_cloexec() {
+        let root = temp_root("allow");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file_path = sub.join("hello.txt");
+        std::fs::write(&file_path, b"hi").unwrap();
+
+        let table = InodeTable::new(root.clone(), false).unwrap();
+
+        let f = table.open_beneath(&file_path, libc::O_RDONLY, 0).unwrap();
+        let fd_flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+
+        let d = table
+            .open_beneath(&root, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .unwrap();
+        let d_flags = unsafe { libc::fcntl(d.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(d_flags & libc::FD_CLOEXEC, 0);
+
+        let created = sub.join("created.txt");
+        let cf = table
+            .open_beneath(
+                &created,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                (libc::S_IFREG as u32) | 0o644,
+            )
+            .unwrap();
+        assert!(cf.metadata().unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_beneath_rejects_symlink_and_outside_escapes() {
+        let root = temp_root("escape-root");
+        let outside = temp_root("escape-outside");
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"host-secret").unwrap();
+
+        let leaf_link = root.join("leaf-link");
+        symlink(&secret, &leaf_link).unwrap();
+
+        let dir_link = root.join("dir-link");
+        symlink(&outside, &dir_link).unwrap();
+
+        let table = InodeTable::new(root.clone(), false).unwrap();
+
+        // Direct path outside root
+        assert_eq!(
+            table.open_beneath(&secret, libc::O_RDONLY, 0).unwrap_err(),
+            libc::EACCES
+        );
+        // Leaf symlink pointing outside root
+        assert!(table.open_beneath(&leaf_link, libc::O_RDONLY, 0).is_err());
+        // Intermediate symlink directory pointing outside root
+        assert!(table
+            .open_beneath(&dir_link.join("secret.txt"), libc::O_RDONLY, 0)
+            .is_err());
+        // Directory open on symlink pointing outside root
+        assert!(table
+            .open_beneath(&dir_link, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .is_err());
+        // Create through symlink directory pointing outside root
+        assert!(table
+            .open_beneath(
+                &dir_link.join("pwn.txt"),
+                libc::O_RDWR | libc::O_CREAT,
+                0o644
+            )
+            .is_err());
+        assert!(!outside.join("pwn.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

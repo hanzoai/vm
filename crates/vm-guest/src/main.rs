@@ -1597,9 +1597,23 @@ mod guest {
                     libc::close(slave);
                 }
 
-                // Close any other inherited fds
-                for fd in 3..1024 {
-                    libc::close(fd);
+                // Close any other inherited fds using Linux close_range(2)
+                // (async-signal-safe after fork), falling back to RLIMIT_NOFILE.
+                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+                    let mut lim = libc::rlimit {
+                        rlim_cur: 1024,
+                        rlim_max: 1024,
+                    };
+                    let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0
+                        && lim.rlim_cur != libc::RLIM_INFINITY
+                    {
+                        lim.rlim_cur.min(65_536) as i32
+                    } else {
+                        1024
+                    };
+                    for fd in 3..max_fd {
+                        libc::close(fd);
+                    }
                 }
 
                 // Change directory if requested
@@ -1927,8 +1941,50 @@ mod guest {
         }
     }
 
+    /// Raise PID 1 `RLIMIT_NOFILE` so guest workloads (k3s, containerd, databases)
+    /// inherit a high file-descriptor ceiling instead of the kernel's 1024 default.
+    fn raise_nofile_limit() {
+        const TARGET_NOFILE: libc::rlim_t = 1_048_576;
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+            return;
+        }
+        if lim.rlim_cur >= TARGET_NOFILE {
+            return;
+        }
+        let max_target = if lim.rlim_max == libc::RLIM_INFINITY {
+            TARGET_NOFILE
+        } else {
+            lim.rlim_max.max(TARGET_NOFILE)
+        };
+        let raised = libc::rlimit {
+            rlim_cur: TARGET_NOFILE,
+            rlim_max: max_target,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+            let fallback_cur = if lim.rlim_max == libc::RLIM_INFINITY {
+                65_536
+            } else {
+                lim.rlim_max.min(TARGET_NOFILE)
+            };
+            if lim.rlim_cur < fallback_cur {
+                let fallback = libc::rlimit {
+                    rlim_cur: fallback_cur,
+                    rlim_max: lim.rlim_max,
+                };
+                unsafe {
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &fallback);
+                }
+            }
+        }
+    }
+
     pub fn run() -> ! {
         ensure_stdio();
+        raise_nofile_limit();
         stage("starting as PID 1");
 
         // Set PATH early so all child processes inherit it
