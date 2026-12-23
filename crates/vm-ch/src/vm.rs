@@ -220,7 +220,10 @@ fn boot_config(
             .collect();
     }
     if let Some(ref tap) = c.network_tap {
-        let mut net = json!({ "tap": tap });
+        let mut net = json!({
+            "tap": tap,
+            "num_queues": 2,
+        });
         if let Some(mac) = c.network_mac {
             net["mac"] = json!(format!(
                 "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -1195,6 +1198,7 @@ mod tests {
         let nets = body["net"].as_array().expect("net array");
         assert_eq!(nets.len(), 1);
         assert_eq!(nets[0]["tap"], "tap-k3s0");
+        assert_eq!(nets[0]["num_queues"], 2);
         assert_eq!(nets[0]["mac"], "02:aa:bb:cc:dd:ee");
         assert!(nets[0].get("vhost_user").is_none());
     }
