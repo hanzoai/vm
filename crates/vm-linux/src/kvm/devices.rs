@@ -954,6 +954,8 @@ pub struct NetBackend {
     /// Wakes the rx thread out of poll() so reset() joins immediately
     /// instead of waiting out the poll timeout.
     shutdown_evt: EventFd,
+    /// The guest has put buffers in its receive queue.
+    refill_evt: EventFd,
 }
 
 impl NetBackend {
@@ -967,6 +969,7 @@ impl NetBackend {
             rx_running: Arc::new(AtomicBool::new(false)),
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
+            refill_evt: EventFd::new(libc::EFD_NONBLOCK).expect("eventfd"),
         }
     }
 
@@ -1021,6 +1024,7 @@ impl NetBackend {
             rx_running: Arc::new(AtomicBool::new(false)),
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
+            refill_evt: EventFd::new(libc::EFD_NONBLOCK).expect("eventfd"),
         })
     }
 }
@@ -1072,6 +1076,7 @@ impl VirtioBackend for NetBackend {
         let fd = self.fd;
         let is_tap = self.is_tap;
         let shutdown_fd = self.shutdown_evt.as_raw_fd();
+        let refill_fd = self.refill_evt.as_raw_fd();
         let mem = mem.clone();
         let vm_fd = vm_fd.clone();
 
@@ -1083,6 +1088,7 @@ impl VirtioBackend for NetBackend {
                         fd,
                         is_tap,
                         shutdown_fd,
+                        refill_fd,
                         mem,
                         rx_q,
                         vm_fd,
@@ -1104,6 +1110,7 @@ impl VirtioBackend for NetBackend {
         _irq: u32,
     ) -> bool {
         if queue_idx != 1 {
+            let _ = self.refill_evt.write(1);
             return false; // RX handled by thread
         }
         let q = match queues.get_mut(1) {
@@ -1136,6 +1143,7 @@ fn net_rx_loop(
     fd: RawFd,
     is_tap: bool,
     shutdown_fd: RawFd,
+    refill_fd: RawFd,
     mem: GuestMemoryMmap,
     rx_q: VirtioQueueState,
     vm_fd: Arc<VmFd>,
@@ -1150,32 +1158,39 @@ fn net_rx_loop(
     let mut buf = vec![0u8; 65535];
 
     while running.load(Ordering::Acquire) {
+        // Without a buffer to put a frame in, frames wait in the TAP's queue
+        // until the guest gives one back. Reading them here would lose them.
+        let room = last_avail != avail_idx(&mem, rx_q.avail_addr);
+        let watch = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let mut pfds = [
-            libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: shutdown_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            watch(if room { fd } else { -1 }),
+            watch(refill_fd),
+            watch(shutdown_fd),
         ];
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 100) };
         if ret <= 0 {
             continue;
         }
         if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             break;
         }
+        if pfds[1].revents & libc::POLLIN != 0 {
+            let mut count = 0u64;
+            unsafe { libc::read(refill_fd, (&raw mut count).cast(), 8) };
+        }
         if pfds[0].revents & libc::POLLIN == 0 {
-            continue; // shutdown eventfd woke us
+            continue;
         }
 
         let mut delivered = 0usize;
-        let mut overflowed = false;
-        while delivered < NET_RX_BATCH_MAX && running.load(Ordering::Acquire) {
+        while delivered < NET_RX_BATCH_MAX
+            && last_avail != avail_idx(&mem, rx_q.avail_addr)
+            && running.load(Ordering::Acquire)
+        {
             let n = if is_tap {
                 unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) }
             } else {
@@ -1192,15 +1207,11 @@ fn net_rx_loop(
                 break;
             }
             let frame = &buf[..n as usize];
-            if deliver_rx_frame(&mem, &rx_q, &mut last_avail, &mut used_idx, is_tap, frame) {
-                delivered += 1;
-            } else {
-                overflowed = true;
-                break;
-            }
+            deliver_rx_frame(&mem, &rx_q, &mut last_avail, &mut used_idx, is_tap, frame);
+            delivered += 1;
         }
 
-        if delivered > 0 || overflowed {
+        if delivered > 0 {
             irq_state.raise(&vm_fd, irq, 1);
         }
     }
@@ -1980,6 +1991,59 @@ mod tests {
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn frames_wait_for_a_guest_without_buffers() {
+        let Ok(kvm) = kvm_ioctls::Kvm::new() else {
+            eprintln!("skipped: no /dev/kvm");
+            return;
+        };
+        let vm_fd = Arc::new(kvm.create_vm().unwrap());
+        let mem = test_mem(64 * 1024);
+        let mut q = VirtioQueueState::new(4);
+        (q.size, q.ready) = (4, true);
+        (q.desc_addr, q.avail_addr, q.used_addr) = (0x1000, 0x2000, 0x3000);
+        for i in 0..4u16 {
+            let buf = 0x4000 + i as u64 * 0x800;
+            write_desc(&mem, q.desc_addr, i, buf, 0x800, VRING_DESC_F_WRITE, 0);
+            let ring = q.avail_addr + 4 + i as u64 * 2;
+            mem.write_obj(i, GuestAddress(ring)).unwrap();
+        }
+        let offer = |n: u16| {
+            fence(Ordering::Release);
+            mem.write_obj(n, GuestAddress(0x2000 + 2)).unwrap();
+        };
+        let used = || mem.read_obj::<u16>(GuestAddress(0x3000 + 2)).unwrap();
+        let until = |n: u16| {
+            let start = std::time::Instant::now();
+            while used() != n {
+                assert!(start.elapsed().as_secs() < 5, "{} of {n} frames", used());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        let (host, guest) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut net = NetBackend::new(guest.as_raw_fd(), [2, 0, 0, 0, 0, 1]);
+        offer(1);
+        let queues = &mut [q.clone(), VirtioQueueState::new(4)];
+        net.activate(queues, &mem, &vm_fd, 40, Arc::new(IrqState::new()));
+        for frame in [b"one..", b"two..", b"three"] {
+            host.send(frame).unwrap();
+        }
+        until(1);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(used(), 1);
+
+        offer(3);
+        assert!(!net.process_queue(0, queues, &mem, &vm_fd, 40));
+        until(3);
+        for (i, want) in [b"one..", b"two..", b"three"].iter().enumerate() {
+            let mut got = [0u8; 5];
+            let at = 0x4000 + i as u64 * 0x800 + VIRTIO_NET_HDR_SIZE as u64;
+            mem.read_slice(&mut got, GuestAddress(at)).unwrap();
+            assert_eq!(&got, *want);
         }
     }
 }
