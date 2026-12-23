@@ -206,6 +206,9 @@ DPKG
             "${ROOT}/sys/fs/bpf" "${ROOT}/var/lib/hanzo-zt"
         if [ -n "${K3S_BIN:-}" ]; then
             $SUDO install -m 755 "$K3S_BIN" "${ROOT}/usr/local/bin/k3s"
+            for link in kubectl crictl ctr; do
+                $SUDO ln -sf k3s "${ROOT}/usr/local/bin/${link}"
+            done
         fi
         if [ -n "${ZT_BIN:-}" ]; then
             $SUDO install -m 755 "$ZT_BIN" "${ROOT}/usr/local/bin/zt"
@@ -228,25 +231,11 @@ DPKG
     fi
 
     $SUDO install -m 755 "$GUEST_BINARY" "${ROOT}/usr/bin/vm-guest"
-    if [ "$PROFILE" = k3s ]; then
-        ZT_BINARY="${HANZO_ZT_BINARY:-}"
-        if [ -n "$ZT_BINARY" ]; then
-            [ -f "$ZT_BINARY" ] || { echo "ERROR: HANZO_ZT_BINARY not found: $ZT_BINARY" >&2; exit 1; }
-            $SUDO install -m 755 "$ZT_BINARY" "${ROOT}/usr/local/bin/zt"
-        fi
-        K3S_BINARY="${HANZO_K3S_BINARY:-}"
-        if [ -n "$K3S_BINARY" ]; then
-            [ -f "$K3S_BINARY" ] || { echo "ERROR: HANZO_K3S_BINARY not found: $K3S_BINARY" >&2; exit 1; }
-            $SUDO install -m 755 "$K3S_BINARY" "${ROOT}/usr/local/bin/k3s"
-            for link in kubectl crictl ctr; do
-                $SUDO ln -sf k3s "${ROOT}/usr/local/bin/${link}"
-            done
-        fi
-    fi
     $SUDO mkdir -p "${ROOT}/proc" "${ROOT}/sys" "${ROOT}/dev" "${ROOT}/tmp" "${ROOT}/run"
     echo "hanzo-vm" | $SUDO tee "${ROOT}/etc/hostname" > /dev/null
     printf '127.0.0.1\tlocalhost\n127.0.1.1\thanzo-vm\n::1\tlocalhost ip6-localhost ip6-loopback\n' | $SUDO tee "${ROOT}/etc/hosts" > /dev/null
     echo "nameserver 8.8.8.8" | $SUDO tee "${ROOT}/etc/resolv.conf" > /dev/null
+    $SUDO install -m 644 /dev/null "${ROOT}/etc/machine-id"
 
     truncate -s "${ROOTFS_SIZE_MB}M" "${DATA_DIR}/rootfs.ext4"
     $SUDO mke2fs -q -F -t ext4 -E lazy_itable_init=0 -d "$ROOT" "${DATA_DIR}/rootfs.ext4"

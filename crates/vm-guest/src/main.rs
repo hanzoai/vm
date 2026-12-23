@@ -1884,6 +1884,49 @@ mod guest {
         }
     }
 
+    fn is_valid_machine_id(raw: &str) -> bool {
+        let id = raw.trim();
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && id.bytes().any(|b| b != b'0')
+    }
+
+    fn format_machine_id(bytes: &[u8; 16]) -> String {
+        use std::fmt::Write as _;
+        let mut id = String::with_capacity(33);
+        for b in bytes {
+            let _ = write!(&mut id, "{b:02x}");
+        }
+        id.push('\n');
+        id
+    }
+
+    fn ensure_machine_id_at(path: &std::path::Path) -> std::io::Result<bool> {
+        match std::fs::read_to_string(path) {
+            Ok(existing) if is_valid_machine_id(&existing) => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut bytes = [0u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        if bytes.iter().all(|&b| b == 0) {
+            bytes[0] = 1;
+        }
+        std::fs::write(path, format_machine_id(&bytes))?;
+        Ok(true)
+    }
+
+    fn ensure_machine_id() {
+        match ensure_machine_id_at(std::path::Path::new("/etc/machine-id")) {
+            Ok(true) => stage("machine-id initialized"),
+            Ok(false) => {}
+            Err(e) => stage(&format!("warning: could not initialize /etc/machine-id: {e}")),
+        }
+    }
+
     pub fn run() -> ! {
         ensure_stdio();
         stage("starting as PID 1");
@@ -1925,6 +1968,8 @@ mod guest {
             )
             .ok();
         }
+
+        ensure_machine_id();
 
         setup_networking();
         stage("networking ready");
@@ -2011,6 +2056,34 @@ mod guest {
                 parse_guest_net_cmdline("root=/dev/vda hanzo.net=tap quiet"),
                 GuestNetMode::Tap
             );
+        }
+
+        #[test]
+        fn machine_id_initializes_missing_or_empty_and_preserves_valid() {
+            let path = std::env::temp_dir().join(format!(
+                "vm-guest-machine-id-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+
+            assert!(ensure_machine_id_at(&path).unwrap());
+            let first = std::fs::read_to_string(&path).unwrap();
+            assert!(is_valid_machine_id(&first));
+            assert_eq!(first.len(), 33);
+            assert!(first.ends_with('\n'));
+
+            assert!(!ensure_machine_id_at(&path).unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+            std::fs::write(&path, "").unwrap();
+            assert!(ensure_machine_id_at(&path).unwrap());
+            assert!(is_valid_machine_id(&std::fs::read_to_string(&path).unwrap()));
+
+            std::fs::write(&path, "00000000000000000000000000000000\n").unwrap();
+            assert!(ensure_machine_id_at(&path).unwrap());
+            assert!(is_valid_machine_id(&std::fs::read_to_string(&path).unwrap()));
+
+            let _ = std::fs::remove_file(&path);
         }
 
         #[test]
