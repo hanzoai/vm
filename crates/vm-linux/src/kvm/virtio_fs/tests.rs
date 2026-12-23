@@ -655,3 +655,115 @@ fn a_directory_of_many_files_needs_few_descriptors() {
     // Other tests run in this process, so allow for theirs.
     assert!(count(Path::new("/proc/self/fd")) < 500);
 }
+
+#[test]
+fn a_name_that_is_a_path_is_refused() {
+    let g = Guest::new();
+    let file = g.create(ROOT, "orig", "payload").unwrap();
+    let body = [cstr("a/b"), cstr("orig")].concat();
+    assert_eq!(g.call(FUSE_SYMLINK, ROOT, &body).map(drop), Err(libc::EINVAL));
+    assert_eq!(g.link(file, ROOT, "../escape"), Err(libc::EINVAL));
+    assert_eq!(g.call(FUSE_READLINK, ROOT, &[]).map(drop), Err(libc::EINVAL));
+}
+
+#[test]
+fn space_is_reserved_ahead_of_writes() {
+    let g = Guest::new();
+    let (_, fh) = g.create_open(ROOT, "wal.bin", libc::O_RDWR).unwrap();
+    let req = |fh| FuseFallocateIn {
+        fh,
+        offset: 0,
+        length: 4096,
+        mode: 0,
+        padding: 0,
+    };
+    g.call(FUSE_FALLOCATE, ROOT, &bytes(&req(fh))).unwrap();
+    assert_eq!(std::fs::metadata(g.dir.join("wal.bin")).unwrap().len(), 4096);
+    assert_eq!(
+        g.call(FUSE_FALLOCATE, ROOT, &bytes(&req(999_999))).map(drop),
+        Err(libc::EBADF)
+    );
+    g.release(fh);
+
+    let ro = Guest::with(true);
+    assert_eq!(
+        ro.call(FUSE_FALLOCATE, ROOT, &bytes(&req(fh))).map(drop),
+        Err(libc::EROFS)
+    );
+}
+
+#[test]
+fn a_link_is_changed_and_never_what_it_names() {
+    let g = Guest::new();
+    let body = [cstr("dangling"), cstr("nowhere")].concat();
+    let sym = g.entry(FUSE_SYMLINK, ROOT, &body).unwrap().nodeid;
+    let chmod = FuseSetattrIn {
+        valid: FATTR_MODE,
+        mode: 0o700,
+        ..Default::default()
+    };
+    assert_eq!(
+        g.call(FUSE_SETATTR, sym, &bytes(&chmod)).map(drop),
+        Err(libc::EOPNOTSUPP)
+    );
+    let touch = FuseSetattrIn {
+        valid: FATTR_ATIME_NOW | FATTR_MTIME_NOW,
+        ..Default::default()
+    };
+    g.call(FUSE_SETATTR, sym, &bytes(&touch)).unwrap();
+    assert!(!g.dir.join("nowhere").exists());
+}
+
+#[test]
+fn a_renamed_file_truncates_under_its_new_name() {
+    // A KV store's AOF rewrite and an LSM's memtable recycle: rename, then truncate
+    // by inode (no handle) and by handle; both must hit the renamed file.
+    let g = Guest::new();
+    let (id, fh) = g.create_open(ROOT, "00004.mem.tmp", libc::O_RDWR).unwrap();
+    g.write(fh, "0123456789").unwrap();
+    g.rename((ROOT, "00004.mem.tmp"), (ROOT, "00004.mem"), 0).unwrap();
+    for (valid, size) in [(FATTR_SIZE, 6u64), (FATTR_SIZE | FATTR_FH, 3)] {
+        let req = FuseSetattrIn {
+            valid,
+            fh,
+            size,
+            ..Default::default()
+        };
+        g.call(FUSE_SETATTR, id, &bytes(&req)).unwrap();
+        assert_eq!(g.host("00004.mem").len() as u64, size);
+    }
+    assert_eq!(g.lookup(ROOT, "00004.mem.tmp"), Err(libc::ENOENT));
+    assert_eq!(g.read_fh(fh), "012");
+    g.release(fh);
+}
+
+#[test]
+fn a_renamed_file_and_its_directory_fsync() {
+    // Postgres and Badger: write, rename into place, fsync the file, then the directory.
+    let g = Guest::new();
+    let dir = g.mkdir(ROOT, "pg_wal").unwrap();
+    let (id, fh) = g.create_open(dir, "xlogtemp.1", libc::O_RDWR).unwrap();
+    g.write(fh, "segment").unwrap();
+    g.rename((dir, "xlogtemp.1"), (dir, "000000010000000000000001"), 0)
+        .unwrap();
+    for datasync in [0, FUSE_FSYNC_FDATASYNC] {
+        let req = FuseFsyncIn {
+            fh,
+            fsync_flags: datasync,
+            padding: 0,
+        };
+        g.call(FUSE_FSYNC, id, &bytes(&req)).unwrap();
+    }
+    let dfh = g
+        .call(FUSE_OPENDIR, dir, &bytes(&FuseOpenIn { flags: 0, unused: 0 }))
+        .map(|b| parse::<FuseOpenOut>(&b).fh)
+        .unwrap();
+    let req = FuseFsyncIn {
+        fh: dfh,
+        fsync_flags: 0,
+        padding: 0,
+    };
+    g.call(FUSE_FSYNCDIR, dir, &bytes(&req)).unwrap();
+    assert_eq!(g.host("pg_wal/000000010000000000000001"), "segment");
+    g.release(fh);
+}

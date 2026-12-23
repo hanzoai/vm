@@ -275,6 +275,10 @@ impl VirtioFsBackend {
 
     pub(super) fn op_readlink(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
         let node = self.inodes.lock().unwrap().node(nodeid)?;
+        // readlink(2) of anything but a link is EINVAL; readlinkat(fd, "") says ENOENT.
+        if !node.metadata()?.file_type().is_symlink() {
+            return Err(os(libc::EINVAL));
+        }
         let mut target = [0u8; libc::PATH_MAX as usize];
         let n = unsafe {
             libc::readlinkat(

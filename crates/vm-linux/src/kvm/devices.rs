@@ -335,19 +335,33 @@ impl IrqState {
     }
 
     pub fn raise(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
+        self.raise_with(mask, |level| {
+            let _ = vm_fd.set_irq_line(irq, level);
+        });
+    }
+
+    pub fn ack(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
+        self.ack_with(mask, |level| {
+            let _ = vm_fd.set_irq_line(irq, level);
+        });
+    }
+
+    /// Set `mask` and drive the line, under the lock `ack_with` takes, so the
+    /// line is never low while a status bit is set.
+    fn raise_with(&self, mask: u32, line: impl FnOnce(bool)) {
         let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
         let prev = *bits;
         *bits |= mask;
         if prev == 0 {
-            let _ = vm_fd.set_irq_line(irq, true);
+            line(true);
         }
     }
 
-    pub fn ack(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
+    fn ack_with(&self, mask: u32, line: impl FnOnce(bool)) {
         let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
         *bits &= !mask;
         if *bits == 0 {
-            let _ = vm_fd.set_irq_line(irq, false);
+            line(false);
         }
     }
 
@@ -1156,6 +1170,7 @@ fn net_rx_loop(
         .read_obj::<u16>(GuestAddress(rx_q.used_addr + 2))
         .unwrap_or(0);
     let mut buf = vec![0u8; 65535];
+    let mut err_logged = false;
 
     while running.load(Ordering::Acquire) {
         // Without a buffer to put a frame in, frames wait in the TAP's queue
@@ -1175,15 +1190,27 @@ fn net_rx_loop(
         if ret <= 0 {
             continue;
         }
-        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            break;
-        }
         if pfds[1].revents & libc::POLLIN != 0 {
             let mut count = 0u64;
             unsafe { libc::read(refill_fd, (&raw mut count).cast(), 8) };
         }
-        if pfds[0].revents & libc::POLLIN == 0 {
-            continue;
+        match rx_poll_action(pfds[0].revents) {
+            RxPoll::Read => err_logged = false,
+            RxPoll::Idle => continue,
+            RxPoll::Backoff => {
+                // A TAP reports POLLERR/POLLHUP while its carrier is down. The
+                // link comes back, so wait rather than leave the guest deaf.
+                if !err_logged {
+                    eprintln!("virtio-net: rx fd {fd} revents {:#x}; retrying", pfds[0].revents);
+                    err_logged = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            RxPoll::Closed => {
+                eprintln!("virtio-net: rx fd {fd} closed (POLLNVAL); rx stopped");
+                break;
+            }
         }
 
         let mut delivered = 0usize;
@@ -1214,6 +1241,26 @@ fn net_rx_loop(
         if delivered > 0 {
             irq_state.raise(&vm_fd, irq, 1);
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RxPoll {
+    Read,
+    Idle,
+    Backoff,
+    Closed,
+}
+
+fn rx_poll_action(revents: libc::c_short) -> RxPoll {
+    if revents & libc::POLLNVAL != 0 {
+        RxPoll::Closed
+    } else if revents & libc::POLLIN != 0 {
+        RxPoll::Read
+    } else if revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+        RxPoll::Backoff
+    } else {
+        RxPoll::Idle
     }
 }
 
@@ -2045,5 +2092,80 @@ mod tests {
             mem.read_slice(&mut got, GuestAddress(at)).unwrap();
             assert_eq!(&got, *want);
         }
+    }
+
+    #[test]
+    fn irq_line_is_never_low_while_a_bit_is_set() {
+        // A device thread raises while the vCPU acks. The line must track
+        // `bits != 0` after every step, or the guest waits for an IRQ that
+        // never comes.
+        use std::sync::atomic::AtomicBool;
+        let state = Arc::new(IrqState::new());
+        let line = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let raiser = {
+            let (state, line, stop) = (state.clone(), line.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for _ in 0..200_000 {
+                    state.raise_with(1, |l| line.store(l, Ordering::SeqCst));
+                }
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        while !stop.load(Ordering::SeqCst) {
+            state.ack_with(1, |l| line.store(l, Ordering::SeqCst));
+            let bits = state.bits.lock().unwrap();
+            assert_eq!(*bits != 0, line.load(Ordering::SeqCst), "line out of step with status");
+        }
+        raiser.join().unwrap();
+        let bits = *state.bits.lock().unwrap();
+        assert_eq!(bits != 0, line.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn used_ring_entries_are_visible_before_used_idx() {
+        // One thread publishes used entries as the device does; another polls
+        // used->idx as the guest does and must find every entry it is told of.
+        // The reader hands slots back so the writer never laps it.
+        use std::sync::atomic::AtomicU32;
+        let mem = test_mem(0x10000);
+        let used = 0x2000u64;
+        let qsize = 256u16;
+        let n: u32 = 200_000;
+        let consumed = Arc::new(AtomicU32::new(0));
+        let writer = {
+            let (mem, consumed) = (mem.clone(), consumed.clone());
+            std::thread::spawn(move || {
+                for i in 0..n {
+                    while i.wrapping_sub(consumed.load(Ordering::Acquire)) >= qsize as u32 {
+                        std::hint::spin_loop();
+                    }
+                    write_used(&mem, used, qsize, i as u16, i, i ^ 0x5a5a);
+                }
+            })
+        };
+        let mut seen = 0u32;
+        while seen < n {
+            let idx = avail_idx(&mem, used); // idx at +2, then an acquire fence
+            while (seen as u16) != idx {
+                let off = 4 + (seen as u16 % qsize) as u64 * 8;
+                let id: u32 = mem.read_obj(GuestAddress(used + off)).unwrap();
+                let len: u32 = mem.read_obj(GuestAddress(used + off + 4)).unwrap();
+                assert_eq!((id, len), (seen, seen ^ 0x5a5a), "stale used entry at {seen}");
+                seen += 1;
+                consumed.store(seen, Ordering::Release);
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn rx_poll_backs_off_on_error_and_stops_only_when_closed() {
+        assert_eq!(rx_poll_action(libc::POLLIN), RxPoll::Read);
+        assert_eq!(rx_poll_action(libc::POLLIN | libc::POLLERR), RxPoll::Read);
+        assert_eq!(rx_poll_action(libc::POLLERR), RxPoll::Backoff);
+        assert_eq!(rx_poll_action(libc::POLLHUP), RxPoll::Backoff);
+        assert_eq!(rx_poll_action(libc::POLLNVAL), RxPoll::Closed);
+        assert_eq!(rx_poll_action(0), RxPoll::Idle);
     }
 }
