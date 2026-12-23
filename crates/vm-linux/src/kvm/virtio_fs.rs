@@ -6,9 +6,9 @@
 //! the same hand-rolled style as the other devices in this module.
 //!
 //! Coverage is the minimum the Linux virtio-fs client actually drives during
-//! ordinary file I/O: INIT, LOOKUP, FORGET, GETATTR/SETATTR, OPEN/READ/WRITE,
-//! OPENDIR/READDIR(PLUS), CREATE, UNLINK/MKDIR/RMDIR/RENAME, STATFS,
-//! xattr ops (ENOSYS). Anything else returns ENOSYS; the kernel falls back
+//! ordinary file I/O: INIT, LOOKUP, FORGET, GETATTR/SETATTR, READLINK/SYMLINK/LINK,
+//! OPEN/READ/WRITE, FALLOCATE, OPENDIR/READDIR(PLUS), CREATE, UNLINK/MKDIR/RMDIR/RENAME,
+//! STATFS, xattr ops (ENOSYS). Anything else returns ENOSYS; the kernel falls back
 //! gracefully.
 //!
 //! FUSE wire structs and a few helpers are defined for the whole protocol
@@ -217,6 +217,7 @@ const FATTR_GID: u32 = 1 << 2;
 const FATTR_SIZE: u32 = 1 << 3;
 const FATTR_ATIME: u32 = 1 << 4;
 const FATTR_MTIME: u32 = 1 << 5;
+const FATTR_FH: u32 = 1 << 6;
 const FATTR_ATIME_NOW: u32 = 1 << 7;
 const FATTR_MTIME_NOW: u32 = 1 << 8;
 
@@ -365,6 +366,22 @@ struct FuseFlushIn {
     unused: u32,
     padding: u32,
     lock_owner: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FuseLinkIn {
+    oldnodeid: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FuseFallocateIn {
+    fh: u64,
+    offset: u64,
+    length: u64,
+    mode: u32,
+    padding: u32,
 }
 
 // ===========================================================================
@@ -988,9 +1005,11 @@ impl VirtioFsBackend {
             }
             FUSE_GETXATTR | FUSE_LISTXATTR => (-libc::ENOSYS, 0),
             FUSE_SETXATTR | FUSE_REMOVEXATTR => (-libc::ENOSYS, 0),
-            FUSE_SYMLINK | FUSE_LINK | FUSE_MKNOD | FUSE_READLINK => (-libc::ENOSYS, 0),
-            FUSE_FALLOCATE => (-libc::ENOSYS, 0),
-            FUSE_LSEEK => (-libc::ENOSYS, 0),
+            FUSE_READLINK => self.op_readlink(hdr.nodeid, &mut writer),
+            FUSE_SYMLINK => self.op_symlink(hdr.nodeid, &mut reader, &mut writer),
+            FUSE_LINK => self.op_link(hdr.nodeid, &mut reader, &mut writer),
+            FUSE_FALLOCATE => self.op_fallocate(&mut reader),
+            FUSE_MKNOD | FUSE_LSEEK => (-libc::ENOSYS, 0),
             _ => (-libc::ENOSYS, 0),
         };
 
@@ -1150,16 +1169,16 @@ impl VirtioFsBackend {
         };
         drop(inodes);
 
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => return (-io_errno(&e), 0),
+        };
+
         let cpath = match CString::new(path.as_os_str().as_bytes()) {
             Ok(c) => c,
             Err(_) => return (-libc::EINVAL, 0),
         };
 
-        if req.valid & FATTR_MODE != 0 {
-            if unsafe { libc::chmod(cpath.as_ptr(), req.mode as libc::mode_t) } < 0 {
-                return (-errno(), 0);
-            }
-        }
         if req.valid & (FATTR_UID | FATTR_GID) != 0 {
             let uid = if req.valid & FATTR_UID != 0 {
                 req.uid
@@ -1171,12 +1190,51 @@ impl VirtioFsBackend {
             } else {
                 u32::MAX
             };
-            if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } < 0 {
-                return (-errno(), 0);
+            let uid_unchanged = uid == u32::MAX || uid == meta.uid();
+            let gid_unchanged = gid == u32::MAX || gid == meta.gid();
+            if !(uid_unchanged && gid_unchanged) {
+                if unsafe { libc::lchown(cpath.as_ptr(), uid, gid) } < 0 {
+                    return (-errno(), 0);
+                }
+            }
+        }
+        if req.valid & FATTR_MODE != 0 {
+            if meta.file_type().is_symlink() {
+                return (-libc::EOPNOTSUPP, 0);
+            }
+            if (req.mode & 0o7777) != (meta.mode() & 0o7777) {
+                if unsafe { libc::chmod(cpath.as_ptr(), (req.mode & 0o7777) as libc::mode_t) } < 0 {
+                    let err = errno();
+                    let euid = unsafe { libc::geteuid() };
+                    if !is_benign_rootless_chmod_eperm(err, euid, meta.uid()) {
+                        return (-err, 0);
+                    }
+                }
             }
         }
         if req.valid & FATTR_SIZE != 0 {
-            if unsafe { libc::truncate(cpath.as_ptr(), req.size as libc::off_t) } < 0 {
+            let rc = if req.valid & FATTR_FH != 0 {
+                let fhs = self.fhs.lock().unwrap();
+                let file = match fhs.get(req.fh) {
+                    Some(f) => f,
+                    None => return (-libc::EBADF, 0),
+                };
+                let raw_fd = file.as_raw_fd();
+                drop(fhs);
+                unsafe { libc::ftruncate(raw_fd, req.size as libc::off_t) }
+            } else {
+                if meta.file_type().is_symlink() {
+                    return (-libc::EINVAL, 0);
+                }
+                let inodes = self.inodes.lock().unwrap();
+                let file = match inodes.open_beneath(&path, libc::O_WRONLY | libc::O_NONBLOCK, 0) {
+                    Ok(f) => f,
+                    Err(e) => return (-e, 0),
+                };
+                drop(inodes);
+                unsafe { libc::ftruncate(file.as_raw_fd(), req.size as libc::off_t) }
+            };
+            if rc < 0 {
                 return (-errno(), 0);
             }
         }
@@ -1210,7 +1268,15 @@ impl VirtioFsBackend {
                 omit
             };
             let times = [atime, mtime];
-            if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) } < 0 {
+            if unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    cpath.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } < 0
+            {
                 return (-errno(), 0);
             }
         }
@@ -1230,6 +1296,188 @@ impl VirtioFsBackend {
             return (-libc::EIO, 0);
         }
         (0, std::mem::size_of::<FuseAttrOut>() as u32)
+    }
+
+    fn op_readlink(&self, nodeid: u64, writer: &mut ResponseWriter) -> (i32, u32) {
+        let inodes = self.inodes.lock().unwrap();
+        let path = match inodes.path_of(nodeid) {
+            Some(p) => p,
+            None => return (-libc::ENOENT, 0),
+        };
+        if !inodes.contains(&path) {
+            return (-libc::EACCES, 0);
+        }
+        drop(inodes);
+        let target = match std::fs::read_link(&path) {
+            Ok(t) => t,
+            Err(e) => return (-io_errno(&e), 0),
+        };
+        // FUSE_READLINK returns raw target bytes without a trailing NUL byte.
+        let bytes = target.as_os_str().as_bytes();
+        if !writer.write_bytes(bytes) {
+            return (-libc::EIO, 0);
+        }
+        (0, bytes.len() as u32)
+    }
+
+    fn op_symlink(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> (i32, u32) {
+        let name = match reader.read_cstr() {
+            Some(n) => n,
+            None => return (-libc::EIO, 0),
+        };
+        let target = match reader.read_cstr() {
+            Some(t) => t,
+            None => return (-libc::EIO, 0),
+        };
+        let mut inodes = self.inodes.lock().unwrap();
+        if inodes.read_only {
+            return (-libc::EROFS, 0);
+        }
+        let parent_path = match inodes.path_of(parent) {
+            Some(p) => p,
+            None => return (-libc::ENOENT, 0),
+        };
+        let name_os = OsStr::from_bytes(name.as_bytes());
+        if !is_plain_name(name_os) {
+            return (-libc::EINVAL, 0);
+        }
+        let child = parent_path.join(name_os);
+        if !inodes.contains(&child) {
+            return (-libc::EACCES, 0);
+        }
+        let child_c = match CString::new(child.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => return (-libc::EINVAL, 0),
+        };
+        if unsafe { libc::symlink(target.as_ptr(), child_c.as_ptr()) } < 0 {
+            return (-errno(), 0);
+        }
+        let meta = match std::fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(e) => return (-io_errno(&e), 0),
+        };
+        let nodeid = inodes.intern(child, &meta);
+        let out = FuseEntryOut {
+            nodeid,
+            generation: 0,
+            entry_valid: 1,
+            attr_valid: 1,
+            entry_valid_nsec: 0,
+            attr_valid_nsec: 0,
+            attr: attr_from_meta(nodeid, &meta),
+        };
+        if !writer.write_struct(&out) {
+            return (-libc::EIO, 0);
+        }
+        (0, std::mem::size_of::<FuseEntryOut>() as u32)
+    }
+
+    fn op_link(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> (i32, u32) {
+        let req: FuseLinkIn = match reader.read_struct() {
+            Some(v) => v,
+            None => return (-libc::EIO, 0),
+        };
+        let name = match reader.read_cstr() {
+            Some(n) => n,
+            None => return (-libc::EIO, 0),
+        };
+        let mut inodes = self.inodes.lock().unwrap();
+        if inodes.read_only {
+            return (-libc::EROFS, 0);
+        }
+        let old_path = match inodes.path_of(req.oldnodeid) {
+            Some(p) => p,
+            None => return (-libc::ENOENT, 0),
+        };
+        let parent_path = match inodes.path_of(parent) {
+            Some(p) => p,
+            None => return (-libc::ENOENT, 0),
+        };
+        let name_os = OsStr::from_bytes(name.as_bytes());
+        if !is_plain_name(name_os) {
+            return (-libc::EINVAL, 0);
+        }
+        let new_path = parent_path.join(name_os);
+        if !inodes.contains(&old_path) || !inodes.contains(&new_path) {
+            return (-libc::EACCES, 0);
+        }
+        let old_c = match CString::new(old_path.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => return (-libc::EINVAL, 0),
+        };
+        let new_c = match CString::new(new_path.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => return (-libc::EINVAL, 0),
+        };
+        if unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                old_c.as_ptr(),
+                libc::AT_FDCWD,
+                new_c.as_ptr(),
+                0,
+            )
+        } < 0
+        {
+            return (-errno(), 0);
+        }
+        let meta = match std::fs::symlink_metadata(&new_path) {
+            Ok(m) => m,
+            Err(e) => return (-io_errno(&e), 0),
+        };
+        let nodeid = inodes.intern(new_path, &meta);
+        let out = FuseEntryOut {
+            nodeid,
+            generation: 0,
+            entry_valid: 1,
+            attr_valid: 1,
+            entry_valid_nsec: 0,
+            attr_valid_nsec: 0,
+            attr: attr_from_meta(nodeid, &meta),
+        };
+        if !writer.write_struct(&out) {
+            return (-libc::EIO, 0);
+        }
+        (0, std::mem::size_of::<FuseEntryOut>() as u32)
+    }
+
+    fn op_fallocate(&self, reader: &mut RequestReader) -> (i32, u32) {
+        let req: FuseFallocateIn = match reader.read_struct() {
+            Some(v) => v,
+            None => return (-libc::EIO, 0),
+        };
+        if self.inodes.lock().unwrap().read_only {
+            return (-libc::EROFS, 0);
+        }
+        let fhs = self.fhs.lock().unwrap();
+        let file = match fhs.get(req.fh) {
+            Some(f) => f,
+            None => return (-libc::EBADF, 0),
+        };
+        let raw_fd = file.as_raw_fd();
+        drop(fhs);
+        let rc = unsafe {
+            libc::fallocate(
+                raw_fd,
+                req.mode as libc::c_int,
+                req.offset as libc::off_t,
+                req.length as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            return (-errno(), 0);
+        }
+        (0, 0)
     }
 
     fn op_opendir(
@@ -1843,6 +2091,10 @@ fn is_plain_name(name: &OsStr) -> bool {
     !bytes.contains(&b'/') && !bytes.contains(&0)
 }
 
+fn is_benign_rootless_chmod_eperm(err: i32, euid: u32, file_uid: u32) -> bool {
+    err == libc::EPERM && euid != 0 && file_uid != euid
+}
+
 fn errno() -> i32 {
     std::io::Error::last_os_error()
         .raw_os_error()
@@ -1944,5 +2196,304 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    fn as_bytes<T: Copy>(val: &T) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(val as *const T as *const u8, std::mem::size_of::<T>())
+        }
+    }
+
+    fn read_struct_from<T: Copy + Default>(bytes: &[u8]) -> T {
+        assert!(bytes.len() >= std::mem::size_of::<T>());
+        let mut val = T::default();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                &mut val as *mut T as *mut u8,
+                std::mem::size_of::<T>(),
+            );
+        }
+        val
+    }
+
+    fn dispatch_fuse(
+        backend: &VirtioFsBackend,
+        opcode: u32,
+        nodeid: u64,
+        payload: &[u8],
+    ) -> (FuseOutHeader, Vec<u8>) {
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let hdr_len = std::mem::size_of::<FuseInHeader>();
+        let req_len = hdr_len + payload.len();
+        let hdr = FuseInHeader {
+            len: req_len as u32,
+            opcode,
+            unique: 42,
+            nodeid,
+            ..Default::default()
+        };
+        mem.write_slice(as_bytes(&hdr), GuestAddress(0)).unwrap();
+        if !payload.is_empty() {
+            mem.write_slice(payload, GuestAddress(hdr_len as u64))
+                .unwrap();
+        }
+        let resp_addr: u64 = 0x4000;
+        let resp_cap: u32 = 0x4000;
+        let spans = [
+            DescSpan {
+                addr: 0,
+                len: req_len as u32,
+                writable: false,
+            },
+            DescSpan {
+                addr: resp_addr,
+                len: resp_cap,
+                writable: true,
+            },
+        ];
+        let written = backend.handle_request(&mem, &spans);
+        let out_hdr_len = std::mem::size_of::<FuseOutHeader>();
+        assert!(written as usize >= out_hdr_len);
+        let mut raw = vec![0u8; written as usize];
+        mem.read_slice(&mut raw, GuestAddress(resp_addr)).unwrap();
+        let out_hdr: FuseOutHeader = read_struct_from(&raw[..out_hdr_len]);
+        assert_eq!(out_hdr.unique, 42);
+        assert_eq!(out_hdr.len, written);
+        (out_hdr, raw[out_hdr_len..].to_vec())
+    }
+
+    #[test]
+    fn fuse_symlink_and_readlink_roundtrip() {
+        let root = temp_root("symlink");
+        std::fs::create_dir(root.join("vol-dgx")).unwrap();
+        let backend = VirtioFsBackend::new("data", root.to_str().unwrap(), false).unwrap();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"vol\0vol-dgx\0");
+        let (hdr, body) = dispatch_fuse(&backend, FUSE_SYMLINK, FUSE_ROOT_ID, &payload);
+        assert_eq!(hdr.error, 0);
+        let entry: FuseEntryOut = read_struct_from(&body);
+        assert_eq!(entry.attr.mode & libc::S_IFMT as u32, libc::S_IFLNK as u32);
+
+        // FUSE_READLINK must return raw target bytes with no trailing NUL.
+        let (rl_hdr, rl_body) = dispatch_fuse(&backend, FUSE_READLINK, entry.nodeid, &[]);
+        assert_eq!(rl_hdr.error, 0);
+        assert_eq!(rl_body, b"vol-dgx");
+
+        // READLINK on a non-symlink returns -EINVAL.
+        let (dir_hdr, _) = dispatch_fuse(&backend, FUSE_READLINK, FUSE_ROOT_ID, &[]);
+        assert_eq!(dir_hdr.error, -libc::EINVAL);
+
+        // Non-plain name is rejected.
+        let (bad_hdr, _) = dispatch_fuse(&backend, FUSE_SYMLINK, FUSE_ROOT_ID, b"a/b\0vol-dgx\0");
+        assert_eq!(bad_hdr.error, -libc::EINVAL);
+
+        // Read-only mount rejects SYMLINK.
+        let ro_backend = VirtioFsBackend::new("data", root.to_str().unwrap(), true).unwrap();
+        let (ro_hdr, _) = dispatch_fuse(&ro_backend, FUSE_SYMLINK, FUSE_ROOT_ID, b"vol2\0vol-dgx\0");
+        assert_eq!(ro_hdr.error, -libc::EROFS);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_link_creates_hardlink_and_checks_guards() {
+        let root = temp_root("link");
+        let orig = root.join("orig.txt");
+        std::fs::write(&orig, b"payload").unwrap();
+        let backend = VirtioFsBackend::new("data", root.to_str().unwrap(), false).unwrap();
+
+        let (lk_hdr, lk_body) = dispatch_fuse(&backend, FUSE_LOOKUP, FUSE_ROOT_ID, b"orig.txt\0");
+        assert_eq!(lk_hdr.error, 0);
+        let orig_entry: FuseEntryOut = read_struct_from(&lk_body);
+
+        let link_in = FuseLinkIn {
+            oldnodeid: orig_entry.nodeid,
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(as_bytes(&link_in));
+        payload.extend_from_slice(b"hard.txt\0");
+        let (hdr, body) = dispatch_fuse(&backend, FUSE_LINK, FUSE_ROOT_ID, &payload);
+        assert_eq!(hdr.error, 0);
+        let hard_entry: FuseEntryOut = read_struct_from(&body);
+        assert_eq!(hard_entry.nodeid, orig_entry.nodeid);
+        assert_eq!(hard_entry.attr.nlink, 2);
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("hard.txt")).unwrap().ino(),
+            std::fs::symlink_metadata(&orig).unwrap().ino()
+        );
+
+        // Non-plain new name is rejected.
+        let mut bad_payload = Vec::new();
+        bad_payload.extend_from_slice(as_bytes(&link_in));
+        bad_payload.extend_from_slice(b"../escape\0");
+        let (bad_hdr, _) = dispatch_fuse(&backend, FUSE_LINK, FUSE_ROOT_ID, &bad_payload);
+        assert_eq!(bad_hdr.error, -libc::EINVAL);
+
+        // Read-only mount rejects LINK.
+        let ro_backend = VirtioFsBackend::new("data", root.to_str().unwrap(), true).unwrap();
+        let (ro_hdr, _) = dispatch_fuse(&ro_backend, FUSE_LINK, FUSE_ROOT_ID, &payload);
+        assert_eq!(ro_hdr.error, -libc::EROFS);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_fallocate_allocates_file_and_checks_guards() {
+        let root = temp_root("fallocate");
+        let backend = VirtioFsBackend::new("data", root.to_str().unwrap(), false).unwrap();
+
+        let create_in = FuseCreateIn {
+            flags: (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) as u32,
+            mode: 0o644,
+            umask: 0,
+            padding: 0,
+        };
+        let mut create_payload = Vec::new();
+        create_payload.extend_from_slice(as_bytes(&create_in));
+        create_payload.extend_from_slice(b"wal.bin\0");
+        let (cr_hdr, cr_body) = dispatch_fuse(&backend, FUSE_CREATE, FUSE_ROOT_ID, &create_payload);
+        assert_eq!(cr_hdr.error, 0);
+        let open_out: FuseOpenOut =
+            read_struct_from(&cr_body[std::mem::size_of::<FuseEntryOut>()..]);
+
+        let fa_in = FuseFallocateIn {
+            fh: open_out.fh,
+            offset: 0,
+            length: 4096,
+            mode: 0,
+            padding: 0,
+        };
+        let (fa_hdr, _) = dispatch_fuse(&backend, FUSE_FALLOCATE, FUSE_ROOT_ID, as_bytes(&fa_in));
+        assert_eq!(fa_hdr.error, 0);
+        assert_eq!(std::fs::metadata(root.join("wal.bin")).unwrap().len(), 4096);
+
+        // Invalid fh returns -EBADF.
+        let bad_fa = FuseFallocateIn {
+            fh: 999_999,
+            offset: 0,
+            length: 4096,
+            mode: 0,
+            padding: 0,
+        };
+        let (ebadf_hdr, _) =
+            dispatch_fuse(&backend, FUSE_FALLOCATE, FUSE_ROOT_ID, as_bytes(&bad_fa));
+        assert_eq!(ebadf_hdr.error, -libc::EBADF);
+
+        // Read-only mount rejects FALLOCATE.
+        let ro_backend = VirtioFsBackend::new("data", root.to_str().unwrap(), true).unwrap();
+        let (ro_hdr, _) =
+            dispatch_fuse(&ro_backend, FUSE_FALLOCATE, FUSE_ROOT_ID, as_bytes(&fa_in));
+        assert_eq!(ro_hdr.error, -libc::EROFS);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_setattr_noop_uid_gid_mode_ftruncate_and_rootless_predicate() {
+        let root = temp_root("setattr");
+        let file = root.join("data.bin");
+        std::fs::write(&file, vec![b'x'; 100]).unwrap();
+        unsafe {
+            let cpath = CString::new(file.as_os_str().as_bytes()).unwrap();
+            assert_eq!(libc::chmod(cpath.as_ptr(), 0o640), 0);
+        }
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+
+        let backend = VirtioFsBackend::new("data", root.to_str().unwrap(), false).unwrap();
+        let (lk_hdr, lk_body) = dispatch_fuse(&backend, FUSE_LOOKUP, FUSE_ROOT_ID, b"data.bin\0");
+        assert_eq!(lk_hdr.error, 0);
+        let entry: FuseEntryOut = read_struct_from(&lk_body);
+
+        // Matching uid/gid + matching mode is a pure no-op and succeeds.
+        let noop_req = FuseSetattrIn {
+            valid: FATTR_UID | FATTR_GID | FATTR_MODE,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: 0o640,
+            ..Default::default()
+        };
+        let (hdr, body) = dispatch_fuse(&backend, FUSE_SETATTR, entry.nodeid, as_bytes(&noop_req));
+        assert_eq!(hdr.error, 0);
+        let attr_out: FuseAttrOut = read_struct_from(&body);
+        assert_eq!(attr_out.attr.mode & 0o7777, 0o640);
+
+        // Changing mode on our own file updates mode on disk.
+        let chmod_req = FuseSetattrIn {
+            valid: FATTR_MODE,
+            mode: 0o600,
+            ..Default::default()
+        };
+        let (hdr, body) =
+            dispatch_fuse(&backend, FUSE_SETATTR, entry.nodeid, as_bytes(&chmod_req));
+        assert_eq!(hdr.error, 0);
+        let attr_out: FuseAttrOut = read_struct_from(&body);
+        assert_eq!(attr_out.attr.mode & 0o7777, 0o600);
+        assert_eq!(std::fs::symlink_metadata(&file).unwrap().mode() & 0o7777, 0o600);
+
+        // Truncate via FATTR_FH uses ftruncate.
+        let open_in = FuseOpenIn {
+            flags: libc::O_RDWR as u32,
+            unused: 0,
+        };
+        let (op_hdr, op_body) =
+            dispatch_fuse(&backend, FUSE_OPEN, entry.nodeid, as_bytes(&open_in));
+        assert_eq!(op_hdr.error, 0);
+        let open_out: FuseOpenOut = read_struct_from(&op_body);
+
+        let ftrunc_req = FuseSetattrIn {
+            valid: FATTR_SIZE | FATTR_FH,
+            fh: open_out.fh,
+            size: 32,
+            ..Default::default()
+        };
+        let (hdr, body) =
+            dispatch_fuse(&backend, FUSE_SETATTR, entry.nodeid, as_bytes(&ftrunc_req));
+        assert_eq!(hdr.error, 0);
+        let attr_out: FuseAttrOut = read_struct_from(&body);
+        assert_eq!(attr_out.attr.size, 32);
+
+        // Truncate without FATTR_FH uses open_beneath + ftruncate.
+        let trunc_req = FuseSetattrIn {
+            valid: FATTR_SIZE,
+            size: 16,
+            ..Default::default()
+        };
+        let (hdr, body) =
+            dispatch_fuse(&backend, FUSE_SETATTR, entry.nodeid, as_bytes(&trunc_req));
+        assert_eq!(hdr.error, 0);
+        let attr_out: FuseAttrOut = read_struct_from(&body);
+        assert_eq!(attr_out.attr.size, 16);
+
+        // Symlink SETATTR: chmod returns EOPNOTSUPP (does not follow), utimensat uses AT_SYMLINK_NOFOLLOW.
+        let dangling = root.join("dangling");
+        symlink("nonexistent-target", &dangling).unwrap();
+        let (sl_hdr, sl_body) = dispatch_fuse(&backend, FUSE_LOOKUP, FUSE_ROOT_ID, b"dangling\0");
+        assert_eq!(sl_hdr.error, 0);
+        let sl_entry: FuseEntryOut = read_struct_from(&sl_body);
+
+        let sl_chmod = FuseSetattrIn {
+            valid: FATTR_MODE,
+            mode: 0o700,
+            ..Default::default()
+        };
+        let (hdr, _) = dispatch_fuse(&backend, FUSE_SETATTR, sl_entry.nodeid, as_bytes(&sl_chmod));
+        assert_eq!(hdr.error, -libc::EOPNOTSUPP);
+
+        let sl_utime = FuseSetattrIn {
+            valid: FATTR_ATIME_NOW | FATTR_MTIME_NOW,
+            ..Default::default()
+        };
+        let (hdr, _) = dispatch_fuse(&backend, FUSE_SETATTR, sl_entry.nodeid, as_bytes(&sl_utime));
+        assert_eq!(hdr.error, 0);
+
+        // Rootless host-ACL chmod EPERM predicate truth table.
+        assert!(is_benign_rootless_chmod_eperm(libc::EPERM, 1000, 65532));
+        assert!(!is_benign_rootless_chmod_eperm(libc::EPERM, 0, 65532));
+        assert!(!is_benign_rootless_chmod_eperm(libc::EPERM, 1000, 1000));
+        assert!(!is_benign_rootless_chmod_eperm(libc::EACCES, 1000, 65532));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
