@@ -1,0 +1,688 @@
+//! Real Linux namespace + chroot container backend (`LinuxProcessHypervisor`) for `hanzo-container`.
+//!
+//! Used automatically on Linux hosts where `/dev/kvm` is unavailable (for example, when K3s
+//! `--hanzo-vm` runs inside an outer hardware-isolated `hanzo-vm` KVM microVM node).
+//!
+//! Zero `unsafe` code: isolates every workload container and `ExecSync` process inside its
+//! unpacked OCI bundle `rootfs` and its Pod Sandbox CNI network namespace using Linux
+//! `nsenter` + `unshare --mount --pid --uts --ipc --fork --propagation private` +
+//! `unshare --root=<rootfs> --wd=<cwd>`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, ensure, Context, Result};
+
+use crate::oci::{ProcessPlan, SharedMount, VmAssets, VmPlan};
+use crate::runtime::{
+    GuestProcessHandle, MicroVmInstance, SandboxHypervisor, SandboxState, StdioSpec,
+};
+
+type SharedExitState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
+
+const HOST_SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+const CONTAINER_BOOTSTRAP_SH: &str = r#"
+set -eu
+CTR_PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ROOTFS="$1"
+CWD="$2"
+HOSTNAME_VAL="$3"
+NMOUNTS="$4"
+shift 4
+
+mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
+mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
+
+for dev in null zero random urandom full tty; do
+  if [ -e "/dev/$dev" ]; then
+    [ -e "$ROOTFS/dev/$dev" ] || : > "$ROOTFS/dev/$dev"
+    mount --bind "/dev/$dev" "$ROOTFS/dev/$dev" 2>/dev/null || true
+  fi
+done
+ln -sf /proc/self/fd "$ROOTFS/dev/fd" 2>/dev/null || true
+ln -sf /proc/self/fd/0 "$ROOTFS/dev/stdin" 2>/dev/null || true
+ln -sf /proc/self/fd/1 "$ROOTFS/dev/stdout" 2>/dev/null || true
+ln -sf /proc/self/fd/2 "$ROOTFS/dev/stderr" 2>/dev/null || true
+
+if [ -f /etc/resolv.conf ] && [ ! -s "$ROOTFS/etc/resolv.conf" ]; then
+  cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
+fi
+
+if [ -n "$HOSTNAME_VAL" ]; then
+  hostname "$HOSTNAME_VAL" 2>/dev/null || true
+fi
+
+i=0
+while [ "$i" -lt "$NMOUNTS" ]; do
+  SRC="$1"
+  DST="$2"
+  RO="$3"
+  shift 3
+  TARGET="${ROOTFS}${DST}"
+  if [ -d "$SRC" ]; then
+    mkdir -p "$TARGET"
+    mount --bind "$SRC" "$TARGET"
+  elif [ -e "$SRC" ]; then
+    mkdir -p "$(dirname "$TARGET")"
+    [ -e "$TARGET" ] || : > "$TARGET"
+    mount --bind "$SRC" "$TARGET"
+  fi
+  if [ "$RO" = "1" ] && [ -e "$TARGET" ]; then
+    mount -o remount,bind,ro "$TARGET" 2>/dev/null || true
+  fi
+  i=$((i + 1))
+done
+
+if [ -z "$CWD" ]; then
+  CWD="/"
+fi
+if [ "$CWD" != "/" ] && [ ! -d "${ROOTFS}${CWD}" ]; then
+  mkdir -p "${ROOTFS}${CWD}" 2>/dev/null || CWD="/"
+fi
+
+UNSHARE_BIN="$(command -v unshare)"
+export PATH="$CTR_PATH"
+exec "$UNSHARE_BIN" --root="$ROOTFS" --wd="$CWD" -- "$@"
+"#;
+
+fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+/// Format current UTC time as RFC3339Nano (e.g. `2026-12-23T10:50:01.123456789Z`)
+/// as required by Kubernetes CRI container log format.
+pub(crate) fn format_rfc3339_nano_utc(dur: Duration) -> String {
+    let secs = dur.as_secs() as i64;
+    let nanos = dur.subsec_nanos();
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{nanos:09}Z")
+}
+
+fn current_rfc3339_nano() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format_rfc3339_nano_utc(dur)
+}
+
+fn find_host_binary(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let p = Path::new(dir).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn open_output_file(path: &str, append: bool) -> Option<File> {
+    if path.is_empty() {
+        return None;
+    }
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(p)
+        .ok()
+}
+
+fn pipe_to_cri_log<R: Read>(reader: R, stream_name: &'static str, file: Arc<Mutex<File>>) {
+    let mut br = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if buf.ends_with(b"\n") {
+                    buf.pop();
+                }
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf);
+                let ts = current_rfc3339_nano();
+                let formatted = format!("{ts} {stream_name} F {line}\n");
+                if let Ok(mut f) = file.lock() {
+                    let _ = f.write_all(formatted.as_bytes());
+                    let _ = f.flush();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn pipe_raw<R: Read>(mut reader: R, mut file: Option<File>) {
+    if let Some(ref mut f) = file {
+        let _ = io::copy(&mut reader, f);
+        let _ = f.flush();
+    } else {
+        let _ = io::copy(&mut reader, &mut io::sink());
+    }
+}
+
+fn proc_direct_children(parent_pid: u32) -> Vec<u32> {
+    // Fast path when CONFIG_PROC_CHILDREN is enabled.
+    let children_path = format!("/proc/{parent_pid}/task/{parent_pid}/children");
+    if let Ok(raw) = fs::read_to_string(&children_path) {
+        let mut kids = Vec::new();
+        for tok in raw.split_whitespace() {
+            if let Ok(pid) = tok.parse::<u32>() {
+                kids.push(pid);
+            }
+        }
+        return kids;
+    }
+    // Universal fallback: scan `/proc/<pid>/stat` (4th field is PPID after `)`).
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut kids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == parent_pid {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // Format: `<pid> (<comm>) <state> <ppid> ...` — split on last `)` because comm may contain spaces/parens.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        if let Some(ppid) = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            if ppid == parent_pid {
+                kids.push(pid);
+            }
+        }
+    }
+    kids
+}
+
+fn collect_descendant_pids(root_pid: u32, depth: usize, out: &mut Vec<u32>) {
+    if depth == 0 {
+        return;
+    }
+    for child_pid in proc_direct_children(root_pid) {
+        collect_descendant_pids(child_pid, depth - 1, out);
+        out.push(child_pid);
+    }
+}
+
+fn send_posix_signal(pid: u32, signal: u32) {
+    let Some(kill_bin) = find_host_binary("kill") else {
+        return;
+    };
+    let mut targets = Vec::new();
+    collect_descendant_pids(pid, 4, &mut targets);
+    targets.push(pid);
+    for target in targets {
+        let _ = Command::new(&kill_bin)
+            .arg(format!("-{signal}"))
+            .arg(target.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Real Linux namespace + chroot container backend (zero `unsafe`, zero `containerd`).
+#[derive(Debug, Default)]
+pub struct LinuxProcessHypervisor {
+    next_pid: AtomicU32,
+}
+
+impl LinuxProcessHypervisor {
+    pub fn new() -> Self {
+        Self {
+            next_pid: AtomicU32::new(2000),
+        }
+    }
+}
+
+struct LinuxSandboxInstance {
+    state: Mutex<SandboxState>,
+    netns_path: Option<PathBuf>,
+    hostname: Option<String>,
+    next_pid: Arc<AtomicU32>,
+}
+
+/// Lightweight pause handle representing the Pod Sandbox itself when running inside a KVM guest.
+struct SandboxPauseHandle {
+    pid: u32,
+    exit_state: SharedExitState,
+}
+
+impl GuestProcessHandle for SandboxPauseHandle {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn send_signal(&self, signal: u32) -> Result<()> {
+        if matches!(signal, 2 | 9 | 15) {
+            let (lock, cvar) = &*self.exit_state;
+            let mut st = lock.lock().unwrap();
+            if st.is_none() {
+                *st = Some((128 + signal, now_unix_ns()));
+                cvar.notify_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn resize_pty(&self, _rows: u16, _cols: u16) -> Result<()> {
+        Ok(())
+    }
+
+    fn close_stdin(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn try_exit_status(&self) -> Option<(u32, u64)> {
+        *self.exit_state.0.lock().unwrap()
+    }
+
+    fn wait_exit(&self) -> Option<(u32, u64)> {
+        let (lock, cvar) = &*self.exit_state;
+        let guard = lock.lock().unwrap();
+        if let Some(st) = *guard {
+            return Some(st);
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(60), |st| st.is_none())
+            .unwrap();
+        *guard
+    }
+}
+
+struct LinuxProcessHandle {
+    pid: u32,
+    exit_state: SharedExitState,
+}
+
+impl GuestProcessHandle for LinuxProcessHandle {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn send_signal(&self, signal: u32) -> Result<()> {
+        send_posix_signal(self.pid, signal);
+        Ok(())
+    }
+
+    fn resize_pty(&self, _rows: u16, _cols: u16) -> Result<()> {
+        Ok(())
+    }
+
+    fn close_stdin(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn try_exit_status(&self) -> Option<(u32, u64)> {
+        *self.exit_state.0.lock().unwrap()
+    }
+
+    fn wait_exit(&self) -> Option<(u32, u64)> {
+        let (lock, cvar) = &*self.exit_state;
+        let guard = lock.lock().unwrap();
+        if let Some(st) = *guard {
+            return Some(st);
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(60), |st| st.is_none())
+            .unwrap();
+        *guard
+    }
+}
+
+impl MicroVmInstance for LinuxSandboxInstance {
+    fn start(&self) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        ensure!(
+            matches!(*st, SandboxState::Created | SandboxState::Checkpointed),
+            "cannot start sandbox from state {:?}",
+            *st
+        );
+        *st = SandboxState::Running;
+        Ok(())
+    }
+
+    fn wait_ready(&self) -> Result<()> {
+        let st = *self.state.lock().unwrap();
+        ensure!(
+            st == SandboxState::Running,
+            "sandbox is not running (state={:?})",
+            st
+        );
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        ensure!(
+            *st == SandboxState::Running,
+            "cannot pause sandbox from state {:?}",
+            *st
+        );
+        *st = SandboxState::Paused;
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        ensure!(
+            *st == SandboxState::Paused,
+            "cannot resume sandbox from state {:?}",
+            *st
+        );
+        *st = SandboxState::Running;
+        Ok(())
+    }
+
+    fn snapshot(&self, _dir: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn stop(&self) -> Result<()> {
+        *self.state.lock().unwrap() = SandboxState::Stopped;
+        Ok(())
+    }
+
+    fn spawn_process(
+        &self,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
+        let st = *self.state.lock().unwrap();
+        ensure!(
+            st == SandboxState::Running,
+            "cannot spawn process when sandbox is in state {:?}",
+            st
+        );
+
+        // Sandbox pause process has no unpacked OCI workload rootfs.
+        let Some(ref rootfs) = process.rootfs else {
+            let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::new(SandboxPauseHandle {
+                pid,
+                exit_state: Arc::new((Mutex::new(None), Condvar::new())),
+            }));
+        };
+
+        ensure!(
+            !process.args.is_empty(),
+            "container process args must not be empty"
+        );
+        ensure!(
+            rootfs.is_dir(),
+            "container rootfs directory does not exist: {}",
+            rootfs.display()
+        );
+
+        let unshare_bin = find_host_binary("unshare")
+            .ok_or_else(|| anyhow::anyhow!("unshare binary not found in {HOST_SAFE_PATH}"))?;
+        let sh_bin = find_host_binary("sh")
+            .ok_or_else(|| anyhow::anyhow!("sh binary not found in {HOST_SAFE_PATH}"))?;
+
+        let use_netns = self.netns_path.as_ref().filter(|p| p.exists());
+        let mut cmd = if let Some(netns) = use_netns {
+            let nsenter_bin = find_host_binary("nsenter")
+                .ok_or_else(|| anyhow::anyhow!("nsenter binary not found in {HOST_SAFE_PATH}"))?;
+            let mut c = Command::new(nsenter_bin);
+            c.arg(format!("--net={}", netns.display()))
+                .arg("--")
+                .arg(&unshare_bin);
+            c
+        } else {
+            Command::new(&unshare_bin)
+        };
+
+        cmd.args([
+            "--mount",
+            "--pid",
+            "--uts",
+            "--ipc",
+            "--fork",
+            "--propagation",
+            "private",
+        ])
+        .arg(&sh_bin)
+        .args(["-eu", "-c", CONTAINER_BOOTSTRAP_SH, "--"])
+        .arg(rootfs)
+        .arg(if process.cwd.is_empty() {
+            "/"
+        } else {
+            process.cwd.as_str()
+        })
+        .arg(self.hostname.as_deref().unwrap_or(""))
+        .arg(process.mounts.len().to_string());
+
+        for m in &process.mounts {
+            append_mount_args(&mut cmd, m);
+        }
+        cmd.args(&process.args);
+
+        // Isolate container environment: clear host env and pass only container env.
+        cmd.env_clear();
+        let mut has_path = false;
+        for (k, v) in &process.env {
+            if k == "PATH" {
+                has_path = true;
+            }
+            cmd.env(k, v);
+        }
+        if !has_path {
+            cmd.env("PATH", HOST_SAFE_PATH);
+        }
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "spawning Linux namespace container {:?} in rootfs {}",
+                process.args,
+                rootfs.display()
+            )
+        })?;
+        let pid = child.id();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+
+        let exit_state: SharedExitState = Arc::new((Mutex::new(None), Condvar::new()));
+        let exit_state_bg = Arc::clone(&exit_state);
+
+        let cri_log_file = if stdio.cri_log_format && !stdio.stdout.is_empty() {
+            open_output_file(&stdio.stdout, true).map(|f| Arc::new(Mutex::new(f)))
+        } else {
+            None
+        };
+
+        let stdout_handle = if let Some(out) = child_stdout {
+            if let Some(ref log_file) = cri_log_file {
+                let lf = Arc::clone(log_file);
+                Some(
+                    std::thread::Builder::new()
+                        .name(format!("hc-out-{pid}"))
+                        .spawn(move || pipe_to_cri_log(out, "stdout", lf))?,
+                )
+            } else {
+                let out_file = open_output_file(&stdio.stdout, false);
+                Some(
+                    std::thread::Builder::new()
+                        .name(format!("hc-out-{pid}"))
+                        .spawn(move || pipe_raw(out, out_file))?,
+                )
+            }
+        } else {
+            None
+        };
+
+        let stderr_handle = if let Some(err) = child_stderr {
+            if let Some(ref log_file) = cri_log_file {
+                let lf = Arc::clone(log_file);
+                Some(
+                    std::thread::Builder::new()
+                        .name(format!("hc-err-{pid}"))
+                        .spawn(move || pipe_to_cri_log(err, "stderr", lf))?,
+                )
+            } else {
+                let err_file = open_output_file(&stdio.stderr, false);
+                Some(
+                    std::thread::Builder::new()
+                        .name(format!("hc-err-{pid}"))
+                        .spawn(move || pipe_raw(err, err_file))?,
+                )
+            }
+        } else {
+            None
+        };
+
+        std::thread::Builder::new()
+            .name(format!("hc-reap-{pid}"))
+            .spawn(move || {
+                // Drain stdio completely before signaling exit so callers (ExecSync / logs)
+                // always observe full output immediately after wait() returns.
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                let code = match child.wait() {
+                    Ok(status) => status.code().map(|c| c as u32).unwrap_or_else(|| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt;
+                            status.signal().map(|s| 128 + s as u32).unwrap_or(1)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            1
+                        }
+                    }),
+                    Err(_) => 1,
+                };
+                let (lock, cvar) = &*exit_state_bg;
+                let mut st = lock.lock().unwrap();
+                if st.is_none() {
+                    *st = Some((code, now_unix_ns()));
+                    cvar.notify_all();
+                }
+            })?;
+
+        Ok(Arc::new(LinuxProcessHandle { pid, exit_state }))
+    }
+}
+
+fn append_mount_args(cmd: &mut Command, m: &SharedMount) {
+    cmd.arg(&m.host_path)
+        .arg(&m.guest_path)
+        .arg(if m.read_only { "1" } else { "0" });
+}
+
+impl SandboxHypervisor for LinuxProcessHypervisor {
+    fn create_vm(
+        &self,
+        plan: &VmPlan,
+        _assets: &VmAssets,
+        restore_snapshot_dir: Option<&Path>,
+    ) -> Result<Arc<dyn MicroVmInstance>> {
+        if let Some(dir) = restore_snapshot_dir {
+            bail!(
+                "memory snapshot restore ({}) requires KVM hardware virtualization",
+                dir.display()
+            );
+        }
+        let netns_path = plan.network.as_ref().and_then(|n| n.netns_path.clone());
+        let base = self.next_pid.fetch_add(100, Ordering::Relaxed);
+        Ok(Arc::new(LinuxSandboxInstance {
+            state: Mutex::new(SandboxState::Created),
+            netns_path,
+            hostname: plan.hostname.clone(),
+            next_pid: Arc::new(AtomicU32::new(base + 1)),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_rfc3339_nano_utc_accurately() {
+        assert_eq!(
+            format_rfc3339_nano_utc(Duration::new(0, 0)),
+            "1970-01-01T00:00:00.000000000Z"
+        );
+        assert_eq!(
+            format_rfc3339_nano_utc(Duration::new(1_700_000_000, 123_456_789)),
+            "2023-11-14T22:13:20.123456789Z"
+        );
+    }
+
+    #[test]
+    fn writes_cri_formatted_log_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("app/0.log");
+        let file = open_output_file(log_path.to_str().unwrap(), true).unwrap();
+        let shared = Arc::new(Mutex::new(file));
+        pipe_to_cri_log(&b"hello world\nsecond line"[..], "stdout", Arc::clone(&shared));
+        pipe_to_cri_log(&b"warn msg\n"[..], "stderr", shared);
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with(" stdout F hello world"), "{}", lines[0]);
+        assert!(lines[1].ends_with(" stdout F second line"), "{}", lines[1]);
+        assert!(lines[2].ends_with(" stderr F warn msg"), "{}", lines[2]);
+    }
+}

@@ -14,6 +14,7 @@
 
 pub mod capabilities;
 pub mod cri;
+pub mod linux_process;
 pub mod netns;
 pub mod oci;
 pub mod protocol;
@@ -50,6 +51,7 @@ pub use protocol::{
     ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE, ZAP_FLAG_TCP, ZAP_FLAG_VSOCK, ZAP_HEADER_LEN, ZAP_MAGIC,
     ZAP_TCP_TRANSPORT, ZAP_UNIX_TRANSPORT, ZAP_VERSION, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
 };
+pub use linux_process::LinuxProcessHypervisor;
 pub use runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,
     MicroVmInstance, NativeVmHypervisor, ProcessInfo, RestoreParams, RuntimeConfig, RuntimeManager,

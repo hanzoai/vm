@@ -35,7 +35,7 @@ use crate::cri::bundle::{
     write_oci_bundle,
 };
 use crate::protocol::{TaskRpcResult, RUNTIME_TYPE, ZAP_UNIX_TRANSPORT, ZAP_WIRE_PROTOCOL};
-use crate::runtime::{CreateParams, ExecParams, RuntimeManager, StdioSpec, TaskStatus};
+use crate::runtime::{CreateParams, ExecParams, RuntimeManager, StdioSpec, TaskState, TaskStatus};
 
 fn now_unix_ns() -> i64 {
     SystemTime::now()
@@ -52,6 +52,7 @@ struct CriSandboxRecord {
     labels: BTreeMap<String, String>,
     annotations: BTreeMap<String, String>,
     runtime_handler: String,
+    log_directory: String,
     network: CriPodSandboxNetworkStatus,
     cni_attachment: Option<CniAttachment>,
     bundle_dir: PathBuf,
@@ -256,6 +257,7 @@ impl CriService {
             labels: config.labels,
             annotations: config.annotations,
             runtime_handler: handler,
+            log_directory: config.log_directory,
             network,
             cni_attachment,
             bundle_dir,
@@ -439,16 +441,41 @@ impl CriService {
         &self,
         pod_sandbox_id: String,
         config: CriContainerConfig,
-        _sandbox_config: Option<CriPodSandboxConfig>,
+        sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<TaskRpcResult> {
         ensure!(!pod_sandbox_id.is_empty(), "pod_sandbox_id must not be empty");
-        {
+        let (sb_uid, sb_log_dir) = {
             let st = self.state.lock().unwrap();
-            ensure!(
-                st.sandboxes.contains_key(&pod_sandbox_id),
-                "parent sandbox '{pod_sandbox_id}' not found"
-            );
-        }
+            let sb = st
+                .sandboxes
+                .get(&pod_sandbox_id)
+                .ok_or_else(|| anyhow::anyhow!("parent sandbox '{pod_sandbox_id}' not found"))?;
+            (sb.metadata.uid.clone(), sb.log_directory.clone())
+        };
+        let effective_uid = sandbox_config
+            .as_ref()
+            .map(|sc| sc.metadata.uid.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sb_uid.as_str());
+        let effective_log_dir = sandbox_config
+            .as_ref()
+            .map(|sc| sc.log_directory.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sb_log_dir.as_str());
+
+        let full_log_path = if config.log_path.is_empty() {
+            String::new()
+        } else if std::path::Path::new(&config.log_path).is_absolute()
+            || effective_log_dir.is_empty()
+        {
+            config.log_path.clone()
+        } else {
+            std::path::Path::new(effective_log_dir)
+                .join(&config.log_path)
+                .display()
+                .to_string()
+        };
+
         let image_ref = self.images.resolve_ref(&config.image.image);
         let image_cfg = self
             .images
@@ -466,7 +493,13 @@ impl CriService {
         };
         let container_id = self.next_id("ctr", &format!("{pod_sandbox_id}/{cname}"));
         let bundle_dir = self.cri_dir.join("bundles").join(&container_id);
-        let spec = build_container_oci_spec(&pod_sandbox_id, &cname, &config, image_cfg.as_ref());
+        let spec = build_container_oci_spec(
+            &pod_sandbox_id,
+            (!effective_uid.is_empty()).then_some(effective_uid),
+            &cname,
+            &config,
+            image_cfg.as_ref(),
+        );
         write_oci_bundle(&bundle_dir, &spec)?;
 
         if let Some(src_rootfs) = image_rootfs {
@@ -480,10 +513,11 @@ impl CriService {
             id: container_id.clone(),
             bundle: bundle_dir.clone(),
             stdio: StdioSpec {
-                stdout: config.log_path.clone(),
-                stderr: config.log_path.clone(),
+                stdout: full_log_path.clone(),
+                stderr: full_log_path.clone(),
                 stdin: String::new(),
                 terminal: config.tty,
+                cri_log_format: !full_log_path.is_empty(),
             },
             restore_snapshot_dir: None,
             restore_checkpoint_path: None,
@@ -509,7 +543,7 @@ impl CriService {
             labels: config.labels,
             annotations: config.annotations,
             mounts: config.mounts,
-            log_path: config.log_path,
+            log_path: full_log_path,
             bundle_dir,
         };
         self.state
@@ -550,8 +584,28 @@ impl CriService {
                 "container '{container_id}' not found"
             );
         }
-        let sig = if timeout > 0 { 15 } else { 9 };
-        let _ = self.runtime.kill(container_id, "", sig, true);
+        if timeout > 0 {
+            let _ = self.runtime.kill(container_id, "", 15, true);
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs((timeout as u64).min(30));
+            while std::time::Instant::now() < deadline {
+                if matches!(
+                    self.runtime.state(container_id, ""),
+                    Ok(ref ts) if ts.status == TaskStatus::Stopped
+                ) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !matches!(
+                self.runtime.state(container_id, ""),
+                Ok(ref ts) if ts.status == TaskStatus::Stopped
+            ) {
+                let _ = self.runtime.kill(container_id, "", 9, true);
+            }
+        } else {
+            let _ = self.runtime.kill(container_id, "", 9, true);
+        }
         let live = self.runtime.state(container_id, "").ok();
         let mut st = self.state.lock().unwrap();
         if let Some(c) = st.containers.get_mut(container_id) {
@@ -587,7 +641,21 @@ impl CriService {
         &self,
         filter: Option<CriContainerFilter>,
     ) -> Result<TaskRpcResult> {
-        let st = self.state.lock().unwrap();
+        let ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.containers.keys().cloned().collect()
+        };
+        let live_states: Vec<(String, TaskState)> = ids
+            .into_iter()
+            .filter_map(|id| self.runtime.state(&id, "").ok().map(|ts| (id, ts)))
+            .collect();
+
+        let mut st = self.state.lock().unwrap();
+        for (id, ts) in live_states {
+            if let Some(c) = st.containers.get_mut(&id) {
+                sync_container_live_state(c, &ts);
+            }
+        }
         let containers = st
             .containers
             .values()
@@ -638,14 +706,7 @@ impl CriService {
             .get_mut(container_id)
             .ok_or_else(|| anyhow::anyhow!("container '{container_id}' not found"))?;
         if let Some(ref ts) = live {
-            c.state = match ts.status {
-                TaskStatus::Created => CriContainerState::ContainerCreated,
-                TaskStatus::Running | TaskStatus::Paused | TaskStatus::Pausing => {
-                    CriContainerState::ContainerRunning
-                }
-                TaskStatus::Stopped => CriContainerState::ContainerExited,
-                TaskStatus::Unknown => CriContainerState::ContainerUnknown,
-            };
+            sync_container_live_state(c, ts);
         }
         let status = CriContainerStatus {
             id: c.id.clone(),
@@ -685,12 +746,16 @@ impl CriService {
     ) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         ensure!(!cmd.is_empty(), "exec command must not be empty");
+        let live = self.runtime.state(container_id, "").ok();
         {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
             let c = st
                 .containers
-                .get(container_id)
+                .get_mut(container_id)
                 .ok_or_else(|| anyhow::anyhow!("container '{container_id}' not found"))?;
+            if let Some(ref ts) = live {
+                sync_container_live_state(c, ts);
+            }
             ensure!(
                 c.state == CriContainerState::ContainerRunning,
                 "cannot exec in container '{container_id}' in state {:?}",
@@ -715,6 +780,7 @@ impl CriService {
                 stdout: stdout_path.display().to_string(),
                 stderr: stderr_path.display().to_string(),
                 terminal: false,
+                cri_log_format: false,
             },
         })?;
         self.runtime.start(container_id, &exec_id)?;
@@ -771,5 +837,33 @@ impl CriService {
 
     pub fn image_fs_info(&self) -> Result<TaskRpcResult> {
         Ok(TaskRpcResult::CriImageFsInfo(self.images.fs_info()?))
+    }
+}
+
+fn sync_container_live_state(c: &mut CriContainerRecord, ts: &TaskState) {
+    c.state = match ts.status {
+        TaskStatus::Created => CriContainerState::ContainerCreated,
+        TaskStatus::Running | TaskStatus::Paused | TaskStatus::Pausing => {
+            CriContainerState::ContainerRunning
+        }
+        TaskStatus::Stopped => CriContainerState::ContainerExited,
+        TaskStatus::Unknown => CriContainerState::ContainerUnknown,
+    };
+    if ts.status == TaskStatus::Stopped {
+        c.exit_code = ts.exit_status as i32;
+        if c.finished_at == 0 {
+            c.finished_at = if ts.exited_at_unix_ns > 0 {
+                ts.exited_at_unix_ns as i64
+            } else {
+                now_unix_ns()
+            };
+        }
+        if c.reason.is_empty() {
+            c.reason = if c.exit_code == 0 {
+                "Completed".into()
+            } else {
+                "Error".into()
+            };
+        }
     }
 }
