@@ -726,8 +726,10 @@ name = "hanzo-container"
 version = "2.2.2"
 dependencies = [
  "anyhow",
+ "base64",
  "blake3",
  "clap",
+ "flate2",
  "libc",
  "rcgen",
  "rustls",
@@ -735,9 +737,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "vm-core",
  "vm-measure",
  "vm-proto",

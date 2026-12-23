@@ -1,0 +1,292 @@
+//! OCI layer decompression, tar extraction with `.wh.` / `.wh..wh..opq` whiteouts,
+//! ZipSlip protection, and container rootfs materialization.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{bail, ensure, Context, Result};
+use flate2::read::GzDecoder;
+
+enum LayerCompression {
+    Gzip,
+    Zstd,
+    None,
+}
+
+fn detect_layer_compression(blob_path: &Path, media_type: &str) -> Result<LayerCompression> {
+    let mut magic = [0u8; 4];
+    let mut f = File::open(blob_path)?;
+    let n = f.read(&mut magic)?;
+    if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        return Ok(LayerCompression::Gzip);
+    }
+    if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Ok(LayerCompression::Zstd);
+    }
+    if media_type.contains("gzip") {
+        return Ok(LayerCompression::Gzip);
+    }
+    if media_type.contains("zstd") {
+        return Ok(LayerCompression::Zstd);
+    }
+    Ok(LayerCompression::None)
+}
+
+/// Decompress and unpack a single OCI layer blob into `rootfs`, applying OCI whiteouts.
+pub fn unpack_oci_layer(blob_path: &Path, media_type: &str, rootfs: &Path) -> Result<()> {
+    match detect_layer_compression(blob_path, media_type)? {
+        LayerCompression::Gzip => {
+            let file = File::open(blob_path)?;
+            unpack_tar_reader(GzDecoder::new(file), rootfs)
+        }
+        LayerCompression::None => {
+            let file = File::open(blob_path)?;
+            unpack_tar_reader(file, rootfs)
+        }
+        LayerCompression::Zstd => {
+            let mut child = Command::new("zstd")
+                .args(["-d", "-c"])
+                .arg(blob_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("zstd binary required to decompress +zstd OCI layer")?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("failed to capture zstd stdout"))?;
+            let res = unpack_tar_reader(stdout, rootfs);
+            let status = child.wait()?;
+            res?;
+            ensure!(status.success(), "zstd decompression failed with {status}");
+            Ok(())
+        }
+    }
+}
+
+fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    let mut created_in_layer: HashSet<PathBuf> = HashSet::new();
+
+    for entry_res in archive.entries().context("reading OCI tar layer entries")? {
+        let mut entry = entry_res.context("reading OCI tar entry")?;
+        let raw_path = entry.path().context("reading tar entry path")?.into_owned();
+        let Some(rel_path) = sanitize_tar_rel_path(&raw_path)? else {
+            continue;
+        };
+
+        let file_name = rel_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let parent_rel = rel_path.parent().unwrap_or(Path::new(""));
+
+        // OCI opaque directory whiteout: remove prior-layer entries in `parent_rel`.
+        if file_name == ".wh..wh..opq" {
+            let target_dir = rootfs.join(parent_rel);
+            if target_dir.is_dir() {
+                for child in fs::read_dir(&target_dir)? {
+                    let child = child?;
+                    let child_rel = parent_rel.join(child.file_name());
+                    if !created_in_layer.contains(&child_rel) {
+                        remove_path_any(&child.path())?;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // OCI single-entry whiteout: `.wh.<name>` deletes `<parent>/<name>`.
+        if let Some(target_name) = file_name.strip_prefix(".wh.") {
+            if !target_name.is_empty() && !target_name.contains('/') {
+                let target_path = rootfs.join(parent_rel).join(target_name);
+                if target_path.symlink_metadata().is_ok() {
+                    remove_path_any(&target_path)?;
+                }
+            }
+            continue;
+        }
+
+        let mut cur = rel_path.as_path();
+        while !cur.as_os_str().is_empty() {
+            created_in_layer.insert(cur.to_path_buf());
+            cur = cur.parent().unwrap_or(Path::new(""));
+        }
+
+        let dest = rootfs.join(&rel_path);
+        let entry_type = entry.header().entry_type();
+        let mode = entry.header().mode().ok();
+
+        match entry_type {
+            tar::EntryType::Directory => {
+                if let Ok(meta) = dest.symlink_metadata() {
+                    if !meta.is_dir() {
+                        remove_path_any(&dest)?;
+                    }
+                }
+                fs::create_dir_all(&dest)?;
+                #[cfg(unix)]
+                if let Some(m) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(
+                        &dest,
+                        fs::Permissions::from_mode((m & 0o7777) | 0o700),
+                    );
+                }
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if dest.symlink_metadata().is_ok() {
+                    remove_path_any(&dest)?;
+                }
+                let mut f = File::create(&dest)
+                    .with_context(|| format!("creating unpacked file {}", dest.display()))?;
+                io::copy(&mut entry, &mut f)?;
+                #[cfg(unix)]
+                if let Some(m) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(m & 0o7777));
+                }
+            }
+            tar::EntryType::Symlink => {
+                if let Some(link_target) = entry.link_name()? {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if dest.symlink_metadata().is_ok() {
+                        remove_path_any(&dest)?;
+                    }
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(link_target.as_ref(), &dest)?;
+                }
+            }
+            tar::EntryType::Link => {
+                if let Some(link_target) = entry.link_name()? {
+                    if let Some(target_rel) = sanitize_tar_rel_path(link_target.as_ref())? {
+                        let target_abs = rootfs.join(target_rel);
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        if dest.symlink_metadata().is_ok() {
+                            remove_path_any(&dest)?;
+                        }
+                        if target_abs.exists() && fs::hard_link(&target_abs, &dest).is_err() {
+                            let _ = fs::copy(&target_abs, &dest);
+                        }
+                    }
+                }
+            }
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                tracing::debug!(
+                    path = %rel_path.display(),
+                    "skipping special device/fifo entry in unprivileged rootfs unpack"
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Recursively populate `dest` from an unpacked image `src` rootfs directory.
+/// Preserves regular files, subdirectories, symlinks, and Unix mode bits.
+pub fn copy_rootfs_dir(src: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)
+        .with_context(|| format!("creating container rootfs {}", dest.display()))?;
+    if !src.exists() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dest)
+}
+
+fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dest.join(entry.file_name());
+        if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                if dst_path.symlink_metadata().is_ok() {
+                    let _ = remove_path_any(&dst_path);
+                }
+                std::os::unix::fs::symlink(&target, &dst_path)?;
+            }
+        } else if file_type.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&src_path) {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        } else if file_type.is_file() {
+            if dst_path.symlink_metadata().is_ok() {
+                let _ = remove_path_any(&dst_path);
+            }
+            fs::copy(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&src_path) {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_tar_rel_path(raw: &Path) -> Result<Option<PathBuf>> {
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "OCI tar layer entry contains forbidden '..' traversal: '{}'",
+                    raw.display()
+                );
+            }
+            Component::Normal(seg) => clean.push(seg),
+            Component::Prefix(_) => {
+                bail!("unsupported path prefix in tar entry: '{}'", raw.display());
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(clean))
+    }
+}
+
+fn remove_path_any(path: &Path) -> Result<()> {
+    let Ok(meta) = path.symlink_metadata() else {
+        return Ok(());
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_parent_traversal_in_tar_paths() {
+        assert!(sanitize_tar_rel_path(Path::new("../etc/passwd")).is_err());
+        assert!(sanitize_tar_rel_path(Path::new("a/../../escape")).is_err());
+        assert_eq!(
+            sanitize_tar_rel_path(Path::new("/usr/bin/sh")).unwrap(),
+            Some(PathBuf::from("usr/bin/sh"))
+        );
+    }
+}

@@ -1941,6 +1941,7 @@ fn encode_cri_linux_pod_sandbox_config(v: &CriLinuxPodSandboxConfig, w: &mut Bin
     w.str(&v.cgroup_parent);
     w.str(&v.net_namespace);
     write_opt(w, &v.resources, encode_cri_linux_resources);
+    w.u8(u8::from(v.host_network));
 }
 
 fn decode_cri_linux_pod_sandbox_config(
@@ -1950,6 +1951,7 @@ fn decode_cri_linux_pod_sandbox_config(
         cgroup_parent: r.str()?,
         net_namespace: r.str()?,
         resources: read_opt(r, decode_cri_linux_resources)?,
+        host_network: r.u8()? != 0,
     })
 }
 
