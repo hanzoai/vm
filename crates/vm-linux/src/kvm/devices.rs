@@ -778,7 +778,7 @@ const TAP_DESIRED_OFFLOADS: libc::c_ulong = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6
 /// Maximum virtio-net TSO/GSO buffer size: 12-byte `virtio_net_hdr_v1` plus
 /// 64 KiB GSO payload and L2/VLAN header headroom so 64 KiB TSO frames never
 /// truncate on RX or reallocate on TX.
-const NET_MAX_FRAME_SIZE: usize = 65536 + VIRTIO_NET_HDR_SIZE + 64;
+const NET_MAX_FRAME_SIZE: usize = 65536 + VIRTIO_NET_HDR_SIZE + 128;
 const NET_QUEUE_MAX_SIZE: u16 = 1024;
 const NET_RX_BATCH_MAX: usize = 64;
 const NET_TX_BATCH_MAX: usize = 64;
@@ -981,23 +981,32 @@ fn drain_tx_queue(
         scratch.clear();
         let mut cur = head;
         let mut steps = 0u16;
+        let mut oversized = false;
         loop {
             if steps >= q.size {
                 break;
             }
             steps += 1;
             let desc = read_desc(mem, q.desc_addr, cur);
-            let start = scratch.len();
             let dlen = desc.len as usize;
-            scratch.resize(start + dlen, 0);
-            let _ = mem.read_slice(&mut scratch[start..start + dlen], GuestAddress(desc.addr));
+            let Some(end) = scratch.len().checked_add(dlen) else {
+                oversized = true;
+                break;
+            };
+            if end > NET_MAX_FRAME_SIZE {
+                oversized = true;
+                break;
+            }
+            let start = scratch.len();
+            scratch.resize(end, 0);
+            let _ = mem.read_slice(&mut scratch[start..end], GuestAddress(desc.addr));
             if desc.flags & VRING_DESC_F_NEXT == 0 {
                 break;
             }
             cur = desc.next;
         }
 
-        if scratch.len() > VIRTIO_NET_HDR_SIZE {
+        if !oversized && scratch.len() > VIRTIO_NET_HDR_SIZE {
             let _ = send_tx_frame(fd, is_tap, scratch);
         }
 
@@ -1052,6 +1061,8 @@ impl VhostNetState {
             let unbind = VhostVringFile { index, fd: -1 };
             unsafe {
                 libc::ioctl(vhost_fd, VHOST_NET_SET_BACKEND, &unbind);
+                libc::ioctl(vhost_fd, VHOST_SET_VRING_KICK, &unbind);
+                libc::ioctl(vhost_fd, VHOST_SET_VRING_CALL, &unbind);
             }
         }
     }
@@ -2830,6 +2841,53 @@ mod tests {
         assert_eq!(tx_q.last_avail_idx, total);
         assert!(!drain_tx_queue(fds[0], false, &mut tx_q, &mem, &mut scratch));
 
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn drain_tx_queue_caps_oversized_descriptors() {
+        let mem = test_mem(0x4000);
+        let mut tx_q = VirtioQueueState::new(8);
+        (tx_q.size, tx_q.ready) = (8, true);
+        (tx_q.desc_addr, tx_q.avail_addr, tx_q.used_addr) = (0x1000, 0x2000, 0x3000);
+        write_desc(&mem, tx_q.desc_addr, 0, 0x3800, u32::MAX, 0, 0);
+        write_desc(
+            &mem,
+            tx_q.desc_addr,
+            1,
+            0x3800,
+            (NET_MAX_FRAME_SIZE + 1) as u32,
+            0,
+            0,
+        );
+        mem.write_obj(0u16, GuestAddress(tx_q.avail_addr + 4))
+            .unwrap();
+        mem.write_obj(1u16, GuestAddress(tx_q.avail_addr + 6))
+            .unwrap();
+        mem.write_obj(2u16, GuestAddress(tx_q.avail_addr + 2))
+            .unwrap();
+
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let mut scratch = Vec::with_capacity(2048);
+        assert!(drain_tx_queue(fds[0], false, &mut tx_q, &mem, &mut scratch));
+        assert_eq!(tx_q.last_avail_idx, 2);
+        let mut rx = [0u8; 64];
+        let n = unsafe { libc::recv(fds[1], rx.as_mut_ptr().cast(), rx.len(), 0) };
+        assert_eq!(n, -1);
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
