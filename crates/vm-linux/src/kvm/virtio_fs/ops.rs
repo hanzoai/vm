@@ -1,0 +1,653 @@
+//! One handler per FUSE operation. Each returns the length of the reply's body.
+
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata};
+use std::io::{Error, Result};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+
+use super::inodes::{at, check, handle_path, os, own, reopen, InodeTable};
+use super::wire::*;
+use super::{RequestReader, ResponseWriter, VirtioFsBackend};
+
+/// Open flags that belong to the guest's own open call. Replies go through a buffer that
+/// is not aligned, so `O_DIRECT` cannot be passed on.
+const GUEST_ONLY: i32 =
+    libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_DIRECT;
+
+fn take<T: Copy + Default>(reader: &mut RequestReader) -> Result<T> {
+    reader.read_struct().ok_or_else(|| os(libc::EIO))
+}
+
+/// A name for an entry of a directory: one component, and not `.` or `..`.
+fn take_name(reader: &mut RequestReader) -> Result<CString> {
+    let name = reader.read_cstr().ok_or_else(|| os(libc::EIO))?;
+    match name.to_bytes() {
+        b"" | b"." | b".." => Err(os(libc::EINVAL)),
+        bytes if bytes.contains(&b'/') => Err(os(libc::EINVAL)),
+        _ => Ok(name),
+    }
+}
+
+fn give<T: Copy>(writer: &mut ResponseWriter, value: &T) -> Result<u32> {
+    if !writer.write_struct(value) {
+        return Err(os(libc::EIO));
+    }
+    Ok(std::mem::size_of::<T>() as u32)
+}
+
+fn give_bytes(writer: &mut ResponseWriter, bytes: &[u8]) -> Result<u32> {
+    if !writer.write_bytes(bytes) {
+        return Err(os(libc::EIO));
+    }
+    Ok(bytes.len() as u32)
+}
+
+fn attr(meta: &Metadata) -> FuseAttr {
+    FuseAttr {
+        ino: meta.ino(),
+        size: meta.size(),
+        blocks: meta.blocks(),
+        atime: meta.atime() as u64,
+        mtime: meta.mtime() as u64,
+        ctime: meta.ctime() as u64,
+        atimensec: meta.atime_nsec() as u32,
+        mtimensec: meta.mtime_nsec() as u32,
+        ctimensec: meta.ctime_nsec() as u32,
+        mode: meta.mode(),
+        nlink: meta.nlink() as u32,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        rdev: meta.rdev() as u32,
+        blksize: meta.blksize() as u32,
+        padding: 0,
+    }
+}
+
+fn entry(nodeid: u64, meta: &Metadata) -> FuseEntryOut {
+    FuseEntryOut {
+        nodeid,
+        generation: 0,
+        entry_valid: 1,
+        attr_valid: 1,
+        entry_valid_nsec: 0,
+        attr_valid_nsec: 0,
+        attr: attr(meta),
+    }
+}
+
+fn attr_out(meta: &Metadata) -> FuseAttrOut {
+    FuseAttrOut {
+        attr_valid: 1,
+        attr_valid_nsec: 0,
+        dummy: 0,
+        attr: attr(meta),
+    }
+}
+
+fn open_out(fh: u64) -> FuseOpenOut {
+    FuseOpenOut {
+        fh,
+        open_flags: 0,
+        padding: 0,
+    }
+}
+
+/// Look `name` up in the open directory `dir` (nodeid `parent`) and reply with its entry.
+fn give_entry(
+    inodes: &mut InodeTable,
+    parent: u64,
+    dir: &File,
+    name: &CStr,
+    writer: &mut ResponseWriter,
+) -> Result<u32> {
+    let meta = at(dir, name)?.metadata()?;
+    let id = inodes.intern(parent, name, &meta);
+    give(writer, &entry(id, &meta)).inspect_err(|_| inodes.forget(id, 1))
+}
+
+/// Open the regular file behind an `O_PATH` handle. The guest opens pipes, sockets and
+/// devices by itself; opening one here could block the whole VM.
+fn open_regular(node: &File, flags: u32) -> Result<File> {
+    let kind = node.metadata()?.file_type();
+    if !kind.is_file() {
+        return Err(os(if kind.is_symlink() {
+            libc::ELOOP
+        } else {
+            libc::EINVAL
+        }));
+    }
+    reopen(node, flags as i32 & !GUEST_ONLY)
+}
+
+fn time(valid: u32, now: u32, set: u32, sec: u64, nsec: u32) -> libc::timespec {
+    let (tv_sec, tv_nsec) = if valid & now != 0 {
+        (0, libc::UTIME_NOW)
+    } else if valid & set != 0 {
+        (sec as i64, nsec as i64)
+    } else {
+        (0, libc::UTIME_OMIT)
+    };
+    libc::timespec { tv_sec, tv_nsec }
+}
+
+impl VirtioFsBackend {
+    pub(super) fn op_init(
+        &self,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let init: FuseInitIn = take(reader)?;
+        // Only advertise what we support.
+        let allowed = FUSE_ASYNC_READ
+            | FUSE_BIG_WRITES
+            | FUSE_DONT_MASK
+            | FUSE_DO_READDIRPLUS
+            | FUSE_READDIRPLUS_AUTO
+            | FUSE_ASYNC_DIO;
+        give(
+            writer,
+            &FuseInitOut {
+                major: FUSE_KERNEL_VERSION,
+                minor: FUSE_KERNEL_MINOR_VERSION.min(init.minor),
+                max_readahead: init.max_readahead,
+                flags: init.flags & allowed,
+                max_background: 16,
+                congestion_threshold: 12,
+                max_write: MAX_WRITE,
+                time_gran: 1,
+                max_pages: (MAX_WRITE / 4096) as u16,
+                padding: 0,
+                unused: [0; 8],
+            },
+        )
+    }
+
+    pub(super) fn op_forget(&self, nodeid: u64, reader: &mut RequestReader) {
+        if let Some(f) = reader.read_struct::<FuseForgetIn>() {
+            self.inodes.lock().unwrap().forget(nodeid, f.nlookup);
+        }
+    }
+
+    pub(super) fn op_batch_forget(&self, reader: &mut RequestReader) {
+        let Some(hdr) = reader.read_struct::<FuseBatchForgetIn>() else {
+            return;
+        };
+        let mut inodes = self.inodes.lock().unwrap();
+        for _ in 0..hdr.count {
+            let Some(one) = reader.read_struct::<FuseForgetOne>() else {
+                return;
+            };
+            inodes.forget(one.nodeid, one.nlookup);
+        }
+    }
+
+    pub(super) fn op_lookup(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let name = take_name(reader)?;
+        let mut inodes = self.inodes.lock().unwrap();
+        let dir = inodes.node(parent)?;
+        give_entry(&mut inodes, parent, &dir, &name, writer)
+    }
+
+    pub(super) fn op_getattr(
+        &self,
+        nodeid: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseGetattrIn = take(reader)?;
+        if req.getattr_flags & FUSE_GETATTR_FH != 0 {
+            if let Some(file) = self.fhs.lock().unwrap().get(req.fh) {
+                return give(writer, &attr_out(&file.metadata()?));
+            }
+        }
+        let node = self.inodes.lock().unwrap().node(nodeid)?;
+        give(writer, &attr_out(&node.metadata()?))
+    }
+
+    pub(super) fn op_setattr(
+        &self,
+        nodeid: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseSetattrIn = take(reader)?;
+        let has = |bits: u32| req.valid & bits != 0;
+        let inodes = self.inodes.lock().unwrap();
+        inodes.writable()?;
+        let node = inodes.node(nodeid)?;
+        let path = handle_path(&node);
+
+        if has(FATTR_MODE) {
+            check(unsafe { libc::chmod(path.as_ptr(), req.mode as libc::mode_t) })?;
+        }
+        if has(FATTR_UID | FATTR_GID) {
+            let uid = if has(FATTR_UID) { req.uid } else { u32::MAX };
+            let gid = if has(FATTR_GID) { req.gid } else { u32::MAX };
+            check(unsafe {
+                libc::fchownat(
+                    node.as_raw_fd(),
+                    c"".as_ptr(),
+                    uid,
+                    gid,
+                    libc::AT_EMPTY_PATH,
+                )
+            })?;
+        }
+        if has(FATTR_SIZE) {
+            let size = req.size as libc::off_t;
+            let fhs = self.fhs.lock().unwrap();
+            check(match fhs.get(req.fh).filter(|_| has(FATTR_FH)) {
+                Some(file) => unsafe { libc::ftruncate(file.as_raw_fd(), size) },
+                None => unsafe { libc::truncate(path.as_ptr(), size) },
+            })?;
+        }
+        if has(FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW) {
+            let times = [
+                time(
+                    req.valid,
+                    FATTR_ATIME_NOW,
+                    FATTR_ATIME,
+                    req.atime,
+                    req.atimensec,
+                ),
+                time(
+                    req.valid,
+                    FATTR_MTIME_NOW,
+                    FATTR_MTIME,
+                    req.mtime,
+                    req.mtimensec,
+                ),
+            ];
+            check(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) })?;
+        }
+        give(writer, &attr_out(&node.metadata()?))
+    }
+
+    pub(super) fn op_readlink(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
+        let node = self.inodes.lock().unwrap().node(nodeid)?;
+        let mut target = [0u8; libc::PATH_MAX as usize];
+        let n = unsafe {
+            libc::readlinkat(
+                node.as_raw_fd(),
+                c"".as_ptr(),
+                target.as_mut_ptr().cast(),
+                target.len(),
+            )
+        };
+        if n < 0 {
+            return Err(Error::last_os_error());
+        }
+        give_bytes(writer, &target[..n as usize])
+    }
+
+    pub(super) fn op_symlink(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let name = take_name(reader)?;
+        let target = reader.read_cstr().ok_or_else(|| os(libc::EIO))?;
+        self.make(parent, &name, writer, |dir| unsafe {
+            libc::symlinkat(target.as_ptr(), dir, name.as_ptr())
+        })
+    }
+
+    pub(super) fn op_link(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseLinkIn = take(reader)?;
+        let name = take_name(reader)?;
+        let node = self.inodes.lock().unwrap().node(req.oldnodeid)?;
+        let from = handle_path(&node);
+        self.make(parent, &name, writer, |dir| unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                dir,
+                name.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        })
+    }
+
+    /// Pipes, sockets and plain files. A device node would give the guest the host's device.
+    pub(super) fn op_mknod(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseMknodIn = take(reader)?;
+        let name = take_name(reader)?;
+        match req.mode as libc::mode_t & libc::S_IFMT {
+            0 | libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK => {}
+            _ => return Err(os(libc::EPERM)),
+        }
+        let mode = (req.mode & !req.umask) as libc::mode_t;
+        self.make(parent, &name, writer, |dir| unsafe {
+            libc::mknodat(dir, name.as_ptr(), mode, 0)
+        })
+    }
+
+    pub(super) fn op_mkdir(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseMkdirIn = take(reader)?;
+        let name = take_name(reader)?;
+        let mode = (req.mode & !req.umask) as libc::mode_t;
+        self.make(parent, &name, writer, |dir| unsafe {
+            libc::mkdirat(dir, name.as_ptr(), mode)
+        })
+    }
+
+    /// Run `call` on the parent directory's descriptor to create `name`, then reply with
+    /// the new entry.
+    fn make(
+        &self,
+        parent: u64,
+        name: &CStr,
+        writer: &mut ResponseWriter,
+        call: impl FnOnce(libc::c_int) -> libc::c_int,
+    ) -> Result<u32> {
+        let mut inodes = self.inodes.lock().unwrap();
+        inodes.writable()?;
+        let dir = inodes.node(parent)?;
+        check(call(dir.as_raw_fd()))?;
+        give_entry(&mut inodes, parent, &dir, name, writer)
+    }
+
+    pub(super) fn op_unlink(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        flags: i32,
+    ) -> Result<u32> {
+        let name = take_name(reader)?;
+        self.inodes.lock().unwrap().unlink(parent, &name, flags)?;
+        Ok(0)
+    }
+
+    pub(super) fn op_rename(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        with_flags: bool,
+    ) -> Result<u32> {
+        let req = if with_flags {
+            take::<FuseRename2In>(reader)?
+        } else {
+            FuseRename2In {
+                newdir: take::<FuseRenameIn>(reader)?.newdir,
+                ..Default::default()
+            }
+        };
+        let old = take_name(reader)?;
+        let new = take_name(reader)?;
+        self.inodes
+            .lock()
+            .unwrap()
+            .rename((parent, &old), (req.newdir, &new), req.flags)?;
+        Ok(0)
+    }
+
+    pub(super) fn op_opendir(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
+        let node = self.inodes.lock().unwrap().node(nodeid)?;
+        let dir = reopen(&node, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let fh = self.fhs.lock().unwrap().insert(dir);
+        give(writer, &open_out(fh))
+    }
+
+    /// One buffer of entries. An offset is the host filesystem's own position after an
+    /// entry, so a listing costs one pass and stays correct while files come and go.
+    pub(super) fn op_readdir(
+        &self,
+        nodeid: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+        plus: bool,
+    ) -> Result<u32> {
+        // linux_dirent64: ino u64, off i64, reclen u16, type u8, then the name.
+        const NAME: usize = 19;
+
+        let req: FuseReadIn = take(reader)?;
+        let fhs = self.fhs.lock().unwrap();
+        let dir = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        if unsafe { libc::lseek(dir.as_raw_fd(), req.offset as libc::off_t, libc::SEEK_SET) } < 0 {
+            return Err(Error::last_os_error());
+        }
+        let room = req.size.min(MAX_WRITE) as usize;
+        // An entry takes about four times as much in a READDIRPLUS reply as from the host.
+        let ask = if plus { room / 4 } else { room }.max(1024);
+        let mut buf = vec![0u64; ask / 8];
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir.as_raw_fd(),
+                buf.as_mut_ptr(),
+                buf.len() * 8,
+            )
+        };
+        if n < 0 {
+            return Err(Error::last_os_error());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
+
+        let mut inodes = self.inodes.lock().unwrap();
+        let mut written = 0;
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let rec = &bytes[pos..];
+            let word = |i: usize| u64::from_ne_bytes(rec[i..i + 8].try_into().unwrap());
+            let (ino, off) = (word(0), word(8));
+            let len = u16::from_ne_bytes([rec[16], rec[17]]) as usize;
+            let name = CStr::from_bytes_until_nul(&rec[NAME..len]).map_err(|_| os(libc::EIO))?;
+            pos += len;
+
+            let namelen = name.to_bytes().len();
+            let head = if plus {
+                std::mem::size_of::<FuseEntryOut>()
+            } else {
+                0
+            };
+            let size = head + std::mem::size_of::<FuseDirent>() + namelen.next_multiple_of(8);
+            if written + size > room {
+                break;
+            }
+            if plus {
+                // Nodeid 0 means "listed, look it up yourself": for `.` and `..`, and for a
+                // file that has just gone.
+                let found = match name.to_bytes() {
+                    b"." | b".." => None,
+                    _ => at(dir, name).and_then(|f| f.metadata()).ok(),
+                };
+                let out = found.map_or_else(FuseEntryOut::default, |meta| {
+                    entry(inodes.intern(nodeid, name, &meta), &meta)
+                });
+                give(writer, &out)?;
+            }
+            give(
+                writer,
+                &FuseDirent {
+                    ino,
+                    off,
+                    namelen: namelen as u32,
+                    kind: rec[18] as u32,
+                },
+            )?;
+            give_bytes(writer, name.to_bytes())?;
+            give_bytes(writer, &[0; 8][..namelen.next_multiple_of(8) - namelen])?;
+            written += size;
+        }
+        Ok(written as u32)
+    }
+
+    pub(super) fn op_open(
+        &self,
+        nodeid: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseOpenIn = take(reader)?;
+        let changes = libc::O_WRONLY | libc::O_RDWR | libc::O_APPEND | libc::O_TRUNC;
+        let inodes = self.inodes.lock().unwrap();
+        if req.flags as i32 & changes != 0 {
+            inodes.writable()?;
+        }
+        let file = open_regular(&inodes.node(nodeid)?, req.flags)?;
+        let fh = self.fhs.lock().unwrap().insert(file);
+        give(writer, &open_out(fh))
+    }
+
+    pub(super) fn op_create(
+        &self,
+        parent: u64,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseCreateIn = take(reader)?;
+        let name = take_name(reader)?;
+        let mut inodes = self.inodes.lock().unwrap();
+        inodes.writable()?;
+        let dir = inodes.node(parent)?;
+        let made = own(unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                (req.flags as i32 & !GUEST_ONLY) | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                (req.mode & !req.umask) as libc::mode_t,
+            )
+        });
+        let file = match made {
+            Err(e)
+                if e.raw_os_error() == Some(libc::EEXIST)
+                    && req.flags as i32 & libc::O_EXCL == 0 =>
+            {
+                open_regular(&at(&dir, &name)?, req.flags)?
+            }
+            made => made?,
+        };
+        let meta = file.metadata()?;
+        let id = inodes.intern(parent, &name, &meta);
+        let fh = self.fhs.lock().unwrap().insert(file);
+        Ok(give(writer, &entry(id, &meta))? + give(writer, &open_out(fh))?)
+    }
+
+    pub(super) fn op_read(
+        &self,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseReadIn = take(reader)?;
+        let fhs = self.fhs.lock().unwrap();
+        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let mut buf = vec![0u8; req.size.min(writer.capacity()) as usize];
+        let n = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                req.offset as libc::off_t,
+            )
+        };
+        if n < 0 {
+            return Err(Error::last_os_error());
+        }
+        give_bytes(writer, &buf[..n as usize])
+    }
+
+    pub(super) fn op_write(
+        &self,
+        reader: &mut RequestReader,
+        writer: &mut ResponseWriter,
+    ) -> Result<u32> {
+        let req: FuseWriteIn = take(reader)?;
+        self.inodes.lock().unwrap().writable()?;
+        let data = reader
+            .read_vec(req.size as usize)
+            .ok_or_else(|| os(libc::EIO))?;
+        let fhs = self.fhs.lock().unwrap();
+        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let n = unsafe {
+            libc::pwrite(
+                file.as_raw_fd(),
+                data.as_ptr().cast(),
+                data.len(),
+                req.offset as libc::off_t,
+            )
+        };
+        if n < 0 {
+            return Err(Error::last_os_error());
+        }
+        give(
+            writer,
+            &FuseWriteOut {
+                size: n as u32,
+                padding: 0,
+            },
+        )
+    }
+
+    pub(super) fn op_release(&self, reader: &mut RequestReader) -> Result<u32> {
+        let req: FuseReleaseIn = take(reader)?;
+        self.fhs.lock().unwrap().remove(req.fh);
+        Ok(0)
+    }
+
+    pub(super) fn op_fsync(&self, reader: &mut RequestReader) -> Result<u32> {
+        let req: FuseFsyncIn = take(reader)?;
+        let fhs = self.fhs.lock().unwrap();
+        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        file.sync_all()?;
+        Ok(0)
+    }
+
+    pub(super) fn op_fallocate(&self, reader: &mut RequestReader) -> Result<u32> {
+        let req: FuseFallocateIn = take(reader)?;
+        self.inodes.lock().unwrap().writable()?;
+        let fhs = self.fhs.lock().unwrap();
+        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        check(unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                req.mode as libc::c_int,
+                req.offset as libc::off_t,
+                req.length as libc::off_t,
+            )
+        })?;
+        Ok(0)
+    }
+
+    pub(super) fn op_statfs(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
+        let node = self.inodes.lock().unwrap().node(nodeid)?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstatvfs(node.as_raw_fd(), &mut stat) })?;
+        give(
+            writer,
+            &FuseStatfsOut {
+                blocks: stat.f_blocks as u64,
+                bfree: stat.f_bfree as u64,
+                bavail: stat.f_bavail as u64,
+                files: stat.f_files as u64,
+                ffree: stat.f_ffree as u64,
+                bsize: stat.f_bsize as u32,
+                namelen: stat.f_namemax as u32,
+                frsize: stat.f_frsize as u32,
+                padding: 0,
+                spare: [0; 6],
+            },
+        )
+    }
+}
