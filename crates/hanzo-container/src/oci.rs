@@ -57,6 +57,8 @@ const FORBIDDEN_HOST_PREFIXES: &[&str] = &[
     "/var/lib/rancher",
     "/opt/kata",
     "/etc/kata-containers",
+    "/etc/libvirt",
+    "/var/lib/libvirt",
     "/etc/containerd",
     "/etc/systemd",
     "/var/spool/cron",
@@ -74,6 +76,9 @@ const FORBIDDEN_SOCKET_NAMES: &[&str] = &[
     "cri-dockerd.sock",
     "podman.sock",
     "kubelet.sock",
+    "libvirt-sock",
+    "libvirt-sock-ro",
+    "libvirt-admin-sock",
 ];
 
 /// Privileged Linux capabilities rejected by strict HIP-1146 policy (§R4.1).
@@ -1372,6 +1377,9 @@ mod tests {
             "/etc/kubernetes/admin.conf",
             "/var/lib/kubelet/pods/abc/volumes",
             "/opt/kata/bin/kata-runtime",
+            "/etc/libvirt/libvirtd.conf",
+            "/var/lib/libvirt/images/disk.img",
+            "/custom/dir/libvirt-sock",
             "/etc/cron.d/backdoor",
             "/etc/ssh/authorized_keys",
             "/dev/kvm",

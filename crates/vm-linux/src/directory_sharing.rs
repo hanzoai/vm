@@ -1,6 +1,6 @@
 /// Stores host directory path and read-only flag for virtiofs sharing.
-/// On Linux/KVM, virtiofs requires an external `virtiofsd` process;
-/// this type only holds config and is consumed by VirtualMachine.
+/// On Linux arm64 KVM (`vm-linux`), virtio-fs is served in-process by
+/// `kvm::virtio_fs`; this type holds config and is consumed by VirtualMachine.
 pub struct SharedDirectory {
     pub(crate) path: String,
     pub(crate) read_only: bool,

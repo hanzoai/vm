@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           cargo test --locked --workspace --exclude vm-linux --exclude vm-darwin
           cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
-          python3 -m unittest scripts/test_benchmark_boot.py scripts/test_image_profiles.py scripts/test_benchmark_hanzo_container_vs_kvm.py scripts/test_qualify_hanzo_container_r9.py
+          python3 -m unittest scripts/test_benchmark_boot.py scripts/test_image_profiles.py scripts/test_benchmark_hanzo_container_vs_kvm.py scripts/test_qualify_hanzo_container_r9.py scripts/test_no_qemu_libvirt.py
 
   cli-darwin:
     needs: gate
