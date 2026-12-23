@@ -622,6 +622,7 @@ mod tests {
         let config = Arc::new(ProxyConfig {
             network: crate::config::NetworkConfig {
                 allow: vec!["127.0.0.1".into()],
+                ..Default::default()
             },
             ..Default::default()
         });

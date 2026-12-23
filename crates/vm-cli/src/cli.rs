@@ -80,9 +80,14 @@ pub(crate) struct VmArgs {
     pub secret: Vec<String>,
 
     /// Restrict network to specific hosts or IPv4 addresses (repeatable); only
-    /// an entry naming a private or loopback address opens one
+    /// an entry naming a private or loopback address opens one unless --public-only is set
     #[arg(long = "allow-host", value_name = "PATTERN")]
     pub allow_host: Vec<String>,
+
+    /// Refuse loopback, private, link-local (metadata), CGNAT, reserved, and host
+    /// IPs even when matched by an exact --allow-host name or IP literal
+    #[arg(long = "public-only")]
+    pub public_only: bool,
 
     /// Expose a host port to the guest via host.vm.internal (HOST:GUEST or PORT)
     #[arg(long = "expose-host", value_name = "HOST:GUEST", hide = true)]

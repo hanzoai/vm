@@ -844,6 +844,9 @@ fn build_network_plan(
     for d in &vm.allow_host {
         proxy.network.allow.push(d.clone());
     }
+    if vm.public_only {
+        proxy.network.public_only = true;
+    }
 
     // Merge --expose-host flags
     for s in &vm.expose_host {

@@ -56,9 +56,14 @@ pub(crate) fn host_addrs() -> Option<Vec<Ipv4Addr>> {
 }
 
 /// Whether DNS may pin `ip` as an answer for `domain`: public addresses
-/// always, anything else only for a domain the operator named exactly.
+/// always, anything else only for a domain the operator named exactly
+/// (never when `public_only` is set).
 pub(crate) fn may_pin(config: &ProxyConfig, domain: &str, ip: Ipv4Addr, own: &[Ipv4Addr]) -> bool {
-    (is_public(ip) && !own.contains(&ip)) || config.network.names_exactly(domain)
+    let public = is_public(ip) && !own.contains(&ip);
+    if config.network.public_only {
+        return public;
+    }
+    public || config.network.names_exactly(domain)
 }
 
 /// Whether the proxy may open a connection to `ip`.
@@ -68,6 +73,10 @@ pub(crate) fn may_dial(
     ip: Ipv4Addr,
     own: &[Ipv4Addr],
 ) -> bool {
+    let public = is_public(ip) && !own.contains(&ip);
+    if config.network.public_only && !public {
+        return false;
+    }
     if config.network.names_address(ip) {
         return true;
     }
@@ -80,7 +89,7 @@ pub(crate) fn may_dial(
             .get(&ip)
             .is_some();
     }
-    is_public(ip) && !own.contains(&ip)
+    public
 }
 
 #[cfg(test)]
@@ -107,6 +116,7 @@ mod tests {
         ProxyConfig {
             network: NetworkConfig {
                 allow: allow.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -220,6 +230,19 @@ mod tests {
             ip("203.0.113.7"),
             &HOST
         ));
+    }
+
+    #[test]
+    fn public_only_refuses_private_metadata_and_host_even_when_named_exactly() {
+        let mut cfg = config(&["rebind.example.com", "127.0.0.1", "10.0.0.19"]);
+        cfg.network.public_only = true;
+        let seen = pinned(&["93.184.216.34", "127.0.0.1", "169.254.169.254", "10.0.0.19", "203.0.113.7"]);
+        assert!(may_pin(&cfg, "rebind.example.com", ip("93.184.216.34"), &HOST));
+        assert!(may_dial(&cfg, &seen, ip("93.184.216.34"), &HOST));
+        for bad in ["127.0.0.1", "10.0.0.19", "169.254.169.254", "100.64.0.1", "203.0.113.7"] {
+            assert!(!may_pin(&cfg, "rebind.example.com", ip(bad), &HOST), "pin {bad}");
+            assert!(!may_dial(&cfg, &seen, ip(bad), &HOST), "dial {bad}");
+        }
     }
 
     #[test]

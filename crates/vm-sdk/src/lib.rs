@@ -953,6 +953,7 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
             zero_trust: config.zero_trust,
             network: NetworkConfig {
                 allow: config.allowed_hosts,
+                ..Default::default()
             },
             ..Default::default()
         };

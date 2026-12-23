@@ -243,6 +243,9 @@ pub struct NetworkConfig {
     /// Supports wildcards: "*.openai.com", "registry.npmjs.org". An entry
     /// opens every port of the addresses it covers.
     pub allow: Vec<String>,
+    /// When true, even an exact hostname or IP literal in `allow` cannot open
+    /// loopback, private, link-local (metadata), CGNAT, reserved, or host IPs.
+    pub public_only: bool,
 }
 
 impl NetworkConfig {
@@ -378,6 +381,7 @@ mod tests {
 
         let with_entries = NetworkConfig {
             allow: vec!["api.example.com".into()],
+            ..Default::default()
         };
         assert!(with_entries.has_allowlist());
     }

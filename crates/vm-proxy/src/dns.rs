@@ -467,6 +467,7 @@ mod tests {
         let config = ProxyConfig {
             network: NetworkConfig {
                 allow: vec!["*.example.com".into(), "intranet.example.com".into()],
+                ..Default::default()
             },
             ..Default::default()
         };
