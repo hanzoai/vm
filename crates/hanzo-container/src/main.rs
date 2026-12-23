@@ -19,7 +19,8 @@ use serde::Serialize;
 
 use hanzo_container::{
     bind_tcp_socket, bind_unix_socket, current_capabilities, derive_socket_path,
-    format_zap_tcp_address, format_zap_unix_address, serve_zap_tcp_listener,
+    format_zap_tcp_address, format_zap_unix_address, parse_zap_unix_address,
+    serve_zap_tcp_listener,
     serve_zap_unix_listener, CheckpointParams, CreateParams, ExitOutcome, OciSpec, RestoreParams,
     RuntimeConfig, RuntimeManager, SecurityPolicy, StdioSpec, TaskRpcRequest, TaskService,
     VmAssets, VmPlan, ZapUnixClient, ZAP_UNIX_TRANSPORT, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
@@ -295,7 +296,14 @@ fn cmd_serve(
     listen_addr: Option<String>,
 ) -> Result<()> {
     let sock_path: Option<PathBuf> = match socket_override {
-        Some(p) => Some(p),
+        Some(p) => {
+            let s = p.to_string_lossy();
+            if s.starts_with("zap+unix://") {
+                Some(parse_zap_unix_address(&s)?)
+            } else {
+                Some(p)
+            }
+        }
         None if listen_addr.is_some() && cli.id.is_empty() => None,
         None => {
             let id = if cli.id.is_empty() {
@@ -327,7 +335,7 @@ fn cmd_serve(
     } else {
         Arc::new(RuntimeManager::native(cfg))
     };
-    let service = Arc::new(TaskService::new(rt));
+    let service = Arc::new(TaskService::with_state_dir(rt, cli.state_dir.clone()));
 
     match (sock_path, listen_addr) {
         (Some(sock), Some(addr)) => {

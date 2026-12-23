@@ -31,13 +31,16 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::capabilities::{current_capabilities, RuntimeCapabilities};
+use crate::cri::*;
 use crate::runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,
     ProcessInfo, RestoreParams, RuntimeManager, TaskState, UpdateResourcesParams,
@@ -114,6 +117,25 @@ pub enum ZapOpcode {
     Shutdown = 17,
     Restore = 18,
     Capabilities = 19,
+    CriVersion = 32,
+    CriStatus = 33,
+    CriRunPodSandbox = 34,
+    CriStopPodSandbox = 35,
+    CriRemovePodSandbox = 36,
+    CriPodSandboxStatus = 37,
+    CriListPodSandbox = 38,
+    CriCreateContainer = 39,
+    CriStartContainer = 40,
+    CriStopContainer = 41,
+    CriRemoveContainer = 42,
+    CriListContainers = 43,
+    CriContainerStatus = 44,
+    CriExecSync = 45,
+    CriListImages = 46,
+    CriImageStatus = 47,
+    CriPullImage = 48,
+    CriRemoveImage = 49,
+    CriImageFsInfo = 50,
 }
 
 impl ZapOpcode {
@@ -146,6 +168,25 @@ impl TryFrom<u16> for ZapOpcode {
             17 => Ok(Self::Shutdown),
             18 => Ok(Self::Restore),
             19 => Ok(Self::Capabilities),
+            32 => Ok(Self::CriVersion),
+            33 => Ok(Self::CriStatus),
+            34 => Ok(Self::CriRunPodSandbox),
+            35 => Ok(Self::CriStopPodSandbox),
+            36 => Ok(Self::CriRemovePodSandbox),
+            37 => Ok(Self::CriPodSandboxStatus),
+            38 => Ok(Self::CriListPodSandbox),
+            39 => Ok(Self::CriCreateContainer),
+            40 => Ok(Self::CriStartContainer),
+            41 => Ok(Self::CriStopContainer),
+            42 => Ok(Self::CriRemoveContainer),
+            43 => Ok(Self::CriListContainers),
+            44 => Ok(Self::CriContainerStatus),
+            45 => Ok(Self::CriExecSync),
+            46 => Ok(Self::CriListImages),
+            47 => Ok(Self::CriImageStatus),
+            48 => Ok(Self::CriPullImage),
+            49 => Ok(Self::CriRemoveImage),
+            50 => Ok(Self::CriImageFsInfo),
             other => bail!("unknown ZAP Task RPC opcode {other}"),
         }
     }
@@ -394,6 +435,86 @@ pub enum TaskRpcRequest {
     },
     /// Query host hypervisor and HIP-1146 capability matrix over ZAP.
     Capabilities,
+    CriVersion {
+        #[serde(default)]
+        version: String,
+    },
+    CriStatus {
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriRunPodSandbox {
+        config: CriPodSandboxConfig,
+        #[serde(default)]
+        runtime_handler: String,
+    },
+    CriStopPodSandbox {
+        pod_sandbox_id: String,
+    },
+    CriRemovePodSandbox {
+        pod_sandbox_id: String,
+    },
+    CriPodSandboxStatus {
+        pod_sandbox_id: String,
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriListPodSandbox {
+        #[serde(default)]
+        filter: Option<CriPodSandboxFilter>,
+    },
+    CriCreateContainer {
+        pod_sandbox_id: String,
+        config: CriContainerConfig,
+        #[serde(default)]
+        sandbox_config: Option<CriPodSandboxConfig>,
+    },
+    CriStartContainer {
+        container_id: String,
+    },
+    CriStopContainer {
+        container_id: String,
+        #[serde(default)]
+        timeout: i64,
+    },
+    CriRemoveContainer {
+        container_id: String,
+    },
+    CriListContainers {
+        #[serde(default)]
+        filter: Option<CriContainerFilter>,
+    },
+    CriContainerStatus {
+        container_id: String,
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriExecSync {
+        container_id: String,
+        cmd: Vec<String>,
+        #[serde(default)]
+        timeout: i64,
+    },
+    CriListImages {
+        #[serde(default)]
+        filter: Option<CriImageFilter>,
+    },
+    CriImageStatus {
+        image: CriImageSpec,
+        #[serde(default)]
+        verbose: bool,
+    },
+    CriPullImage {
+        image: CriImageSpec,
+        #[serde(default)]
+        auth: Option<CriAuthConfig>,
+        #[serde(default)]
+        sandbox_config: Option<CriPodSandboxConfig>,
+    },
+    CriRemoveImage {
+        image: CriImageSpec,
+    },
+    CriImageFsInfo,
 }
 
 impl TaskRpcRequest {
@@ -419,6 +540,25 @@ impl TaskRpcRequest {
             Self::Connect { .. } => ZapOpcode::Connect,
             Self::Shutdown { .. } => ZapOpcode::Shutdown,
             Self::Capabilities => ZapOpcode::Capabilities,
+            Self::CriVersion { .. } => ZapOpcode::CriVersion,
+            Self::CriStatus { .. } => ZapOpcode::CriStatus,
+            Self::CriRunPodSandbox { .. } => ZapOpcode::CriRunPodSandbox,
+            Self::CriStopPodSandbox { .. } => ZapOpcode::CriStopPodSandbox,
+            Self::CriRemovePodSandbox { .. } => ZapOpcode::CriRemovePodSandbox,
+            Self::CriPodSandboxStatus { .. } => ZapOpcode::CriPodSandboxStatus,
+            Self::CriListPodSandbox { .. } => ZapOpcode::CriListPodSandbox,
+            Self::CriCreateContainer { .. } => ZapOpcode::CriCreateContainer,
+            Self::CriStartContainer { .. } => ZapOpcode::CriStartContainer,
+            Self::CriStopContainer { .. } => ZapOpcode::CriStopContainer,
+            Self::CriRemoveContainer { .. } => ZapOpcode::CriRemoveContainer,
+            Self::CriListContainers { .. } => ZapOpcode::CriListContainers,
+            Self::CriContainerStatus { .. } => ZapOpcode::CriContainerStatus,
+            Self::CriExecSync { .. } => ZapOpcode::CriExecSync,
+            Self::CriListImages { .. } => ZapOpcode::CriListImages,
+            Self::CriImageStatus { .. } => ZapOpcode::CriImageStatus,
+            Self::CriPullImage { .. } => ZapOpcode::CriPullImage,
+            Self::CriRemoveImage { .. } => ZapOpcode::CriRemoveImage,
+            Self::CriImageFsInfo => ZapOpcode::CriImageFsInfo,
         }
     }
 }
@@ -449,6 +589,19 @@ pub enum TaskRpcResult {
         version: u32,
     },
     Capabilities(RuntimeCapabilities),
+    CriVersion(CriVersionResult),
+    CriStatus(CriStatusResult),
+    CriRunPodSandbox(CriRunPodSandboxResult),
+    CriPodSandboxStatus(CriPodSandboxStatusResult),
+    CriListPodSandbox(CriListPodSandboxResult),
+    CriCreateContainer(CriCreateContainerResult),
+    CriListContainers(CriListContainersResult),
+    CriContainerStatus(CriContainerStatusResult),
+    CriExecSync(CriExecSyncResult),
+    CriListImages(CriListImagesResult),
+    CriImageStatus(CriImageStatusResult),
+    CriPullImage(CriPullImageResult),
+    CriImageFsInfo(CriImageFsInfoResult),
 }
 
 /// ZAP RPC reply envelope.
@@ -479,18 +632,35 @@ impl TaskRpcResponse {
     }
 }
 
-/// Runtime v2 Task service dispatcher backed by [`RuntimeManager`].
+static DEFAULT_CRI_STATE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Native ZAP Task + CRI service dispatcher backed by [`RuntimeManager`] and [`CriService`].
 pub struct TaskService {
     runtime: Arc<RuntimeManager>,
+    cri: CriService,
 }
 
 impl TaskService {
     pub fn new(runtime: Arc<RuntimeManager>) -> Self {
-        Self { runtime }
+        let seq = DEFAULT_CRI_STATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::env::temp_dir().join(format!(
+            "hanzo-container-state-{}-{seq}",
+            std::process::id()
+        ));
+        Self::with_state_dir(runtime, state_dir)
+    }
+
+    pub fn with_state_dir(runtime: Arc<RuntimeManager>, state_dir: PathBuf) -> Self {
+        let cri = CriService::new(Arc::clone(&runtime), state_dir);
+        Self { runtime, cri }
     }
 
     pub fn runtime(&self) -> &Arc<RuntimeManager> {
         &self.runtime
+    }
+
+    pub fn cri(&self) -> &CriService {
+        &self.cri
     }
 
     /// Dispatch a single [`TaskRpcRequest`] against the underlying [`RuntimeManager`].
@@ -591,6 +761,61 @@ impl TaskService {
                 Ok(TaskRpcResult::Empty)
             }
             TaskRpcRequest::Capabilities => Ok(TaskRpcResult::Capabilities(current_capabilities())),
+            TaskRpcRequest::CriVersion { version } => self.cri.version(&version),
+            TaskRpcRequest::CriStatus { verbose } => self.cri.status(verbose),
+            TaskRpcRequest::CriRunPodSandbox {
+                config,
+                runtime_handler,
+            } => self.cri.run_pod_sandbox(config, runtime_handler),
+            TaskRpcRequest::CriStopPodSandbox { pod_sandbox_id } => {
+                self.cri.stop_pod_sandbox(&pod_sandbox_id)
+            }
+            TaskRpcRequest::CriRemovePodSandbox { pod_sandbox_id } => {
+                self.cri.remove_pod_sandbox(&pod_sandbox_id)
+            }
+            TaskRpcRequest::CriPodSandboxStatus {
+                pod_sandbox_id,
+                verbose,
+            } => self.cri.pod_sandbox_status(&pod_sandbox_id, verbose),
+            TaskRpcRequest::CriListPodSandbox { filter } => self.cri.list_pod_sandbox(filter),
+            TaskRpcRequest::CriCreateContainer {
+                pod_sandbox_id,
+                config,
+                sandbox_config,
+            } => self
+                .cri
+                .create_container(pod_sandbox_id, config, sandbox_config),
+            TaskRpcRequest::CriStartContainer { container_id } => {
+                self.cri.start_container(&container_id)
+            }
+            TaskRpcRequest::CriStopContainer {
+                container_id,
+                timeout,
+            } => self.cri.stop_container(&container_id, timeout),
+            TaskRpcRequest::CriRemoveContainer { container_id } => {
+                self.cri.remove_container(&container_id)
+            }
+            TaskRpcRequest::CriListContainers { filter } => self.cri.list_containers(filter),
+            TaskRpcRequest::CriContainerStatus {
+                container_id,
+                verbose,
+            } => self.cri.container_status(&container_id, verbose),
+            TaskRpcRequest::CriExecSync {
+                container_id,
+                cmd,
+                timeout,
+            } => self.cri.exec_sync(&container_id, cmd, timeout),
+            TaskRpcRequest::CriListImages { filter } => self.cri.list_images(filter),
+            TaskRpcRequest::CriImageStatus { image, verbose } => {
+                self.cri.image_status(image, verbose)
+            }
+            TaskRpcRequest::CriPullImage {
+                image,
+                auth,
+                sandbox_config,
+            } => self.cri.pull_image(image, auth, sandbox_config),
+            TaskRpcRequest::CriRemoveImage { image } => self.cri.remove_image(image),
+            TaskRpcRequest::CriImageFsInfo => self.cri.image_fs_info(),
         }
     }
 }
@@ -866,17 +1091,28 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve native ZAP (`zap-v1`) Task RPC requests on a single bidirectional stream.
+/// Serve native ZAP (`zap-v1`) Task & CRI RPC requests on a single bidirectional stream.
 fn serve_zap_stream<S: Read + Write>(
     stream: &mut S,
     transport: &str,
     service: &TaskService,
 ) -> bool {
     loop {
+        if service.runtime().is_shutdown() {
+            return true;
+        }
         let (header, req) = match read_zap_request_frame(stream, transport) {
             Ok(Some(frame)) => frame,
             Ok(None) => return false,
             Err(e) => {
+                if let Some(io_err) = e.downcast_ref::<io::Error>() {
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
+                        continue;
+                    }
+                }
                 tracing::warn!("rejected invalid/non-ZAP frame on {transport} stream: {e:#}");
                 return false;
             }
@@ -894,48 +1130,68 @@ fn serve_zap_stream<S: Read + Write>(
     }
 }
 
-/// Serve native ZAP (`zap-v1` / `zap+unix://`) Task RPC requests on `listener` until `Shutdown` succeeds.
+/// Serve native ZAP (`zap-v1` / `zap+unix://`) Task & CRI RPC requests concurrently until `Shutdown`.
 ///
 /// Connections sending non-ZAP frames are cleanly rejected and closed without crashing the server.
 pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
+    let _ = listener.set_nonblocking(true);
+    let mut workers = Vec::new();
+    while !service.runtime().is_shutdown() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let svc = Arc::clone(&service);
+                workers.push(std::thread::spawn(move || {
+                    serve_zap_stream(&mut stream, ZAP_UNIX_TRANSPORT, &svc);
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => {
                 tracing::warn!("ZAP accept error: {e}");
-                continue;
+                std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        if serve_zap_stream(&mut stream, ZAP_UNIX_TRANSPORT, &service)
-            || service.runtime().is_shutdown()
-        {
-            return Ok(());
         }
+    }
+    for w in workers {
+        let _ = w.join();
     }
     Ok(())
 }
 
-/// Bind a TCP socket listener for native ZAP (`zap+tcp://`) Task RPC requests.
+/// Bind a TCP socket listener for native ZAP (`zap+tcp://`) Task & CRI RPC requests.
 pub fn bind_tcp_socket(addr: &str) -> Result<TcpListener> {
     TcpListener::bind(addr).with_context(|| format!("binding ZAP TCP socket {addr}"))
 }
 
-/// Serve native ZAP (`zap-v1` / `zap+tcp://`) Task RPC requests on `listener` until `Shutdown` succeeds.
+/// Serve native ZAP (`zap-v1` / `zap+tcp://`) Task & CRI RPC requests concurrently until `Shutdown`.
 pub fn serve_zap_tcp_listener(listener: TcpListener, service: Arc<TaskService>) -> Result<()> {
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
+    let _ = listener.set_nonblocking(true);
+    let mut workers = Vec::new();
+    while !service.runtime().is_shutdown() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let svc = Arc::clone(&service);
+                workers.push(std::thread::spawn(move || {
+                    serve_zap_stream(&mut stream, ZAP_TCP_TRANSPORT, &svc);
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => {
                 tracing::warn!("ZAP TCP accept error: {e}");
-                continue;
+                std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        let _ = stream.set_nodelay(true);
-        if serve_zap_stream(&mut stream, ZAP_TCP_TRANSPORT, &service)
-            || service.runtime().is_shutdown()
-        {
-            return Ok(());
         }
+    }
+    for w in workers {
+        let _ = w.join();
     }
     Ok(())
 }
