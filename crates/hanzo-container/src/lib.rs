@@ -4,7 +4,8 @@
 //! Built directly on `hanzoai/vm` (`vm-core`, `vm-proto`, `vm-measure`,
 //! `vm-store`), providing:
 //! - OCI bundle (`config.json` / `spec.json`) parsing & HIP-1146 policy enforcement
-//! - CNI network namespace & TAP interface wiring validation
+//! - Real OCI Distribution v2 image pull, SHA-256 verification, and whiteout layer unpack
+//! - Real CNI plugin networking (`ADD`/`DEL`) & TAP interface wiring validation
 //! - CRI Pod Sandbox & multi-container lifecycle management over `zap+vsock://`
 //! - Native `vm-store` AES-256-GCM sealed checkpoints & local memory snapshot restore
 //! - Complete 18-method Task RPC contract over native ZAP binary framing (`zap-v1` / `zap+unix://`)
@@ -13,6 +14,7 @@
 
 pub mod capabilities;
 pub mod cri;
+pub mod linux_process;
 pub mod netns;
 pub mod oci;
 pub mod protocol;
@@ -20,16 +22,17 @@ pub mod runtime;
 
 pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
 pub use cri::{
-    CriAuthConfig, CriContainer, CriContainerConfig, CriContainerFilter, CriContainerMetadata,
-    CriContainerState, CriContainerStatus, CriContainerStatusResult, CriCreateContainerResult,
-    CriExecSyncResult, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
-    CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
+    CniAttachment, CniConfig, CniManager, CriAuthConfig, CriContainer, CriContainerConfig,
+    CriContainerFilter, CriContainerMetadata, CriContainerState, CriContainerStatus,
+    CriContainerStatusResult, CriCreateContainerResult, CriExecSyncResult,
+    CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter, CriImageFsInfoResult,
+    CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
     CriLinuxPodSandboxConfig, CriLinuxResources, CriListContainersResult, CriListImagesResult,
     CriListPodSandboxResult, CriMount, CriPodSandbox, CriPodSandboxConfig, CriPodSandboxFilter,
     CriPodSandboxMetadata, CriPodSandboxNetworkStatus, CriPodSandboxState, CriPodSandboxStatus,
     CriPodSandboxStatusResult, CriPullImageResult, CriRunPodSandboxResult, CriRuntimeCondition,
-    CriService, CriStatusResult, CriVersionResult, ImageStore, CRI_API_VERSION,
-    CRI_RUNTIME_API_VERSION,
+    CriService, CriStatusResult, CriVersionResult, ImageStore, ManagedNetns, OciImageConfig,
+    OciImageRef, PulledOciImage, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, OCI_LOCAL_SCHEME,
 };
 pub use netns::{NetworkAttachmentPlan, NetworkPolicy, NetworkTeardownPlan, TapConfig};
 pub use oci::{
@@ -48,6 +51,7 @@ pub use protocol::{
     ZAP_FLAG_REQUEST, ZAP_FLAG_RESPONSE, ZAP_FLAG_TCP, ZAP_FLAG_VSOCK, ZAP_HEADER_LEN, ZAP_MAGIC,
     ZAP_TCP_TRANSPORT, ZAP_UNIX_TRANSPORT, ZAP_VERSION, ZAP_VSOCK_TRANSPORT, ZAP_WIRE_PROTOCOL,
 };
+pub use linux_process::LinuxProcessHypervisor;
 pub use runtime::{
     CheckpointParams, CheckpointReceipt, ContainerStats, CreateParams, ExecParams, ExitOutcome,
     MicroVmInstance, NativeVmHypervisor, ProcessInfo, RestoreParams, RuntimeConfig, RuntimeManager,

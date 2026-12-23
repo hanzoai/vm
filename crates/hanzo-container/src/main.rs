@@ -353,6 +353,8 @@ fn cmd_serve(
         None
     };
 
+    let caps = current_capabilities();
+    let use_linux_process = cfg!(target_os = "linux") && !cli.simulate && !caps.virtualization_supported;
     let cfg = if cli.simulate {
         RuntimeConfig {
             assets: VmAssets {
@@ -365,11 +367,21 @@ fn cmd_serve(
             digest_cache_path: None,
             ..Default::default()
         }
+    } else if use_linux_process {
+        RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }
     } else {
         RuntimeConfig::default()
     };
     let rt = if cli.simulate {
         Arc::new(RuntimeManager::simulated(cfg))
+    } else if use_linux_process {
+        tracing::info!(
+            "KVM hardware virtualization unavailable on host/guest; using Linux namespace/chroot container backend"
+        );
+        Arc::new(RuntimeManager::linux_process(cfg))
     } else {
         Arc::new(RuntimeManager::native(cfg))
     };

@@ -1,0 +1,413 @@
+//! HTTP/TLS transport and `WWW-Authenticate` Bearer/Basic token exchange for OCI Registry v2.
+//!
+//! Respects system CA roots + `/etc/ssl/hanzo-pq-ca` (plus `SSL_CERT_FILE` / `HANZO_OCI_CA_PATH`),
+//! handles `401 Unauthorized` Bearer token exchange with optional [`CriAuthConfig`] credentials,
+//! and streams layer blobs directly to disk while verifying SHA-256 digests.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use base64::Engine as _;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
+
+use crate::cri::types::CriAuthConfig;
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) fn build_http_agent() -> Result<ureq::Agent> {
+    let certs = load_trust_root_certs();
+    let root_certs = if certs.is_empty() {
+        RootCerts::WebPki
+    } else {
+        RootCerts::new_with_certs(&certs)
+    };
+    let tls = TlsConfig::builder().root_certs(root_certs).build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
+        .timeout_global(Some(DEFAULT_GLOBAL_TIMEOUT))
+        .build();
+    Ok(config.new_agent())
+}
+
+fn load_trust_root_certs() -> Vec<Certificate<'static>> {
+    let mut certs = Vec::new();
+    let mut sys_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_ca) = std::env::var("SSL_CERT_FILE") {
+        if !env_ca.trim().is_empty() {
+            sys_candidates.push(PathBuf::from(env_ca));
+        }
+    }
+    sys_candidates.extend([
+        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
+        PathBuf::from("/etc/ssl/ca-bundle.pem"),
+        PathBuf::from("/etc/ssl/cert.pem"),
+    ]);
+    for path in sys_candidates {
+        if path.is_file() {
+            let before = certs.len();
+            append_pem_certs_from_path(&path, &mut certs);
+            if certs.len() > before {
+                break;
+            }
+        }
+    }
+
+    let mut extra_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_ca) = std::env::var("HANZO_OCI_CA_PATH") {
+        if !env_ca.trim().is_empty() {
+            extra_candidates.push(PathBuf::from(env_ca));
+        }
+    }
+    extra_candidates.extend([
+        PathBuf::from("/etc/ssl/hanzo-pq-ca"),
+        PathBuf::from("/etc/ssl/hanzo-pq-ca.crt"),
+        PathBuf::from("/etc/ssl/hanzo-pq-ca.pem"),
+    ]);
+    for path in extra_candidates {
+        append_pem_certs_from_path(&path, &mut certs);
+    }
+    certs
+}
+
+fn append_pem_certs_from_path(path: &Path, out: &mut Vec<Certificate<'static>>) {
+    if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    append_pem_certs_from_file(&p, out);
+                }
+            }
+        }
+    } else if path.is_file() {
+        append_pem_certs_from_file(path, out);
+    }
+}
+
+fn append_pem_certs_from_file(path: &Path, out: &mut Vec<Certificate<'static>>) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    for item in ureq::tls::parse_pem(&bytes) {
+        if let Ok(PemItem::Certificate(cert)) = item {
+            out.push(cert.to_owned());
+        }
+    }
+}
+
+pub(crate) fn initial_bearer_token(auth: Option<&CriAuthConfig>) -> Option<String> {
+    let a = auth?;
+    if !a.registry_token.is_empty() {
+        return Some(a.registry_token.clone());
+    }
+    if !a.identity_token.is_empty() && a.username.is_empty() && a.password.is_empty() {
+        return Some(a.identity_token.clone());
+    }
+    None
+}
+
+fn basic_auth_header(auth: Option<&CriAuthConfig>) -> Option<String> {
+    let a = auth?;
+    if !a.auth.trim().is_empty() {
+        return Some(format!("Basic {}", a.auth.trim()));
+    }
+    if !a.username.is_empty() || !a.password.is_empty() {
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", a.username, a.password));
+        return Some(format!("Basic {encoded}"));
+    }
+    None
+}
+
+fn get_with_auth_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: &str,
+    auth: Option<&CriAuthConfig>,
+    bearer_token: &mut Option<String>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let send_once =
+        |token: Option<&str>, basic: Option<&str>| -> Result<ureq::http::Response<ureq::Body>> {
+            let mut req = agent.get(url);
+            if !accept.is_empty() {
+                req = req.header("Accept", accept);
+            }
+            if let Some(t) = token {
+                req = req.header("Authorization", &format!("Bearer {t}"));
+            } else if let Some(b) = basic {
+                req = req.header("Authorization", b);
+            }
+            req.call().with_context(|| format!("HTTP GET {url}"))
+        };
+
+    let resp = send_once(bearer_token.as_deref(), None)?;
+    if resp.status().as_u16() != 401 {
+        return Ok(resp);
+    }
+
+    let www_auth = resp
+        .headers()
+        .get("www-authenticate")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    drop(resp);
+
+    let challenge = parse_www_authenticate(&www_auth)
+        .with_context(|| format!("401 Unauthorized on {url} (WWW-Authenticate: '{www_auth}')"))?;
+
+    match challenge.scheme.as_str() {
+        "bearer" => {
+            let token = exchange_bearer_token(agent, &challenge, auth)?;
+            *bearer_token = Some(token.clone());
+            send_once(Some(&token), None)
+        }
+        "basic" => {
+            let basic = basic_auth_header(auth).ok_or_else(|| {
+                anyhow::anyhow!("registry {url} requires Basic auth but no CriAuthConfig provided")
+            })?;
+            send_once(None, Some(&basic))
+        }
+        other => bail!("unsupported registry auth scheme '{other}' on {url}"),
+    }
+}
+
+pub(crate) fn fetch_json_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: &str,
+    auth: Option<&CriAuthConfig>,
+    bearer_token: &mut Option<String>,
+) -> Result<(Vec<u8>, String, String)> {
+    let resp = get_with_auth_retry(agent, url, accept, auth, bearer_token)?;
+    let status = resp.status().as_u16();
+    let header_digest = resp
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = resp
+        .into_body()
+        .with_config()
+        .limit(MAX_MANIFEST_BYTES)
+        .read_to_vec()
+        .with_context(|| format!("reading response body from {url}"))?;
+    ensure!(
+        (200..300).contains(&status),
+        "OCI registry GET {url} failed with HTTP {status}: {}",
+        String::from_utf8_lossy(&bytes[..bytes.len().min(512)])
+    );
+    let digest = if header_digest.starts_with("sha256:") {
+        header_digest
+    } else {
+        format!("sha256:{:x}", Sha256::digest(&bytes))
+    };
+    Ok((bytes, digest, content_type))
+}
+
+pub(crate) fn download_and_verify_blob(
+    agent: &ureq::Agent,
+    url: &str,
+    expected_digest: &str,
+    dest_file: &Path,
+    auth: Option<&CriAuthConfig>,
+    bearer_token: &mut Option<String>,
+) -> Result<u64> {
+    let resp = get_with_auth_retry(agent, url, "", auth, bearer_token)?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let snippet = resp
+            .into_body()
+            .with_config()
+            .limit(4096)
+            .read_to_string()
+            .unwrap_or_default();
+        bail!("OCI blob GET {url} failed with HTTP {status}: {snippet}");
+    }
+
+    let mut reader = resp.into_body().into_reader();
+    let mut out = File::create(dest_file)
+        .with_context(|| format!("creating temp blob {}", dest_file.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    out.flush()?;
+
+    let actual = format!("sha256:{:x}", hasher.finalize());
+    ensure!(
+        actual == expected_digest,
+        "OCI layer blob digest mismatch: expected {expected_digest}, got {actual}"
+    );
+    Ok(total)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthChallenge {
+    pub(crate) scheme: String,
+    pub(crate) params: BTreeMap<String, String>,
+}
+
+pub(crate) fn parse_www_authenticate(header: &str) -> Result<AuthChallenge> {
+    let trimmed = header.trim();
+    ensure!(!trimmed.is_empty(), "missing WWW-Authenticate header");
+    let (scheme, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((s, r)) => (s.to_ascii_lowercase(), r.trim()),
+        None => (trimmed.to_ascii_lowercase(), ""),
+    };
+
+    let mut params = BTreeMap::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = rest[key_start..i].trim().to_ascii_lowercase();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut s = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    s.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            s
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            rest[val_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            params.insert(key, val);
+        }
+    }
+
+    Ok(AuthChallenge { scheme, params })
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+fn exchange_bearer_token(
+    agent: &ureq::Agent,
+    challenge: &AuthChallenge,
+    auth: Option<&CriAuthConfig>,
+) -> Result<String> {
+    let realm = challenge
+        .params
+        .get("realm")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Bearer challenge missing realm parameter"))?;
+
+    let mut req = agent.get(realm);
+    if let Some(service) = challenge.params.get("service") {
+        req = req.query("service", service);
+    }
+    if let Some(scope) = challenge.params.get("scope") {
+        req = req.query("scope", scope);
+    }
+    if let Some(basic) = basic_auth_header(auth) {
+        req = req.header("Authorization", &basic);
+    }
+
+    let resp = req
+        .call()
+        .with_context(|| format!("requesting Bearer token from {realm}"))?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .into_body()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec()
+        .context("reading Bearer token response")?;
+    ensure!(
+        (200..300).contains(&status),
+        "Bearer token exchange at {realm} failed with HTTP {status}: {}",
+        String::from_utf8_lossy(&body[..body.len().min(256)])
+    );
+    let parsed: TokenResponse =
+        serde_json::from_slice(&body).context("parsing Bearer token JSON response")?;
+    parsed
+        .token
+        .filter(|t| !t.is_empty())
+        .or_else(|| parsed.access_token.filter(|t| !t.is_empty()))
+        .ok_or_else(|| anyhow::anyhow!("Bearer token response from {realm} contained no token"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bearer_www_authenticate_header() {
+        let ch = parse_www_authenticate(
+            r#"Bearer realm="https://auth.docker.io/token", service="registry.docker.io", scope="repository:library/alpine:pull""#,
+        )
+        .unwrap();
+        assert_eq!(ch.scheme, "bearer");
+        assert_eq!(
+            ch.params.get("realm").map(String::as_str),
+            Some("https://auth.docker.io/token")
+        );
+        assert_eq!(
+            ch.params.get("service").map(String::as_str),
+            Some("registry.docker.io")
+        );
+        assert_eq!(
+            ch.params.get("scope").map(String::as_str),
+            Some("repository:library/alpine:pull")
+        );
+    }
+}

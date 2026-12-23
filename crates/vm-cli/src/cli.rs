@@ -11,6 +11,10 @@ pub(crate) struct VmArgs {
     #[arg(long)]
     pub cpus: Option<usize>,
 
+    /// Enable nested hardware virtualization (KVM inside guest, x86_64 Cloud Hypervisor)
+    #[arg(long)]
+    pub nested_virt: bool,
+
     /// Memory size (e.g. 8GiB, 4096MiB, or plain MiB integer 4096)
     #[arg(long, value_parser = parse_size_mb)]
     pub memory: Option<u64>,
@@ -505,6 +509,7 @@ mod tests {
             "run",
             "--no-copy-rootfs",
             "--allow-absolute-mounts",
+            "--nested-virt",
             "--guest-cidr",
             "172.28.40.0/24",
             "--net-tap",
@@ -520,6 +525,7 @@ mod tests {
             Commands::Run { vm, command, .. } => {
                 assert!(vm.no_copy_rootfs);
                 assert!(vm.allow_absolute_mounts);
+                assert!(vm.nested_virt);
                 assert_eq!(vm.guest_cidr.as_deref(), Some("172.28.40.0/24"));
                 assert_eq!(vm.net_tap.as_deref(), Some("tap-k3s0:02:aa:bb:cc:dd:ee"));
                 assert_eq!(

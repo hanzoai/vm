@@ -63,7 +63,7 @@ pub enum TaskStatus {
     Pausing,
 }
 
-/// Stdio FIFO/file paths supplied by containerd on Create/Exec.
+/// Stdio FIFO/file paths supplied by containerd/CRI on Create/Exec.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StdioSpec {
     #[serde(default)]
@@ -74,6 +74,10 @@ pub struct StdioSpec {
     pub stderr: String,
     #[serde(default)]
     pub terminal: bool,
+    /// When true, format container stdout/stderr lines in Kubernetes CRI log format
+    /// (`<RFC3339Nano> <stdout|stderr> F <line>\n`) for `kubectl logs`.
+    #[serde(default)]
+    pub cri_log_format: bool,
 }
 
 /// Parameters for `RuntimeManager::create`.
@@ -832,6 +836,10 @@ impl RuntimeManager {
 
     pub fn simulated(config: RuntimeConfig) -> Self {
         Self::new(config, Arc::new(SimulatedHypervisor::default()))
+    }
+
+    pub fn linux_process(config: RuntimeConfig) -> Self {
+        Self::new(config, Arc::new(crate::linux_process::LinuxProcessHypervisor::new()))
     }
 
     pub fn is_shutdown(&self) -> bool {

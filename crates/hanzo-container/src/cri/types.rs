@@ -134,6 +134,8 @@ pub struct CriLinuxPodSandboxConfig {
     pub cgroup_parent: String,
     #[serde(default)]
     pub net_namespace: String,
+    #[serde(default)]
+    pub host_network: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<CriLinuxResources>,
 }

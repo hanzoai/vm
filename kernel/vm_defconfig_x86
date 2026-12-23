@@ -19,6 +19,12 @@ CONFIG_KVM_GUEST=y
 CONFIG_PVH=y
 CONFIG_ACPI=y
 
+# Nested KVM (for opt-in --nested-virt / kata-clh workloads inside k3s microVMs)
+CONFIG_VIRTUALIZATION=y
+CONFIG_KVM=y
+CONFIG_KVM_AMD=y
+CONFIG_KVM_INTEL=y
+
 # No loadable modules
 # CONFIG_MODULES is not set
 
@@ -178,8 +184,14 @@ CONFIG_INOTIFY_USER=y
 # CONFIG_DRM is not set
 # CONFIG_FB is not set
 # CONFIG_VGA_CONSOLE is not set
+# Security / AppArmor (for workloads requiring localhost AppArmor profiles e.g. ds/git)
 # CONFIG_SELINUX is not set
-# CONFIG_SECURITY is not set
+CONFIG_SECURITY=y
+CONFIG_SECURITYFS=y
+CONFIG_SECURITY_NETWORK=y
+CONFIG_SECURITY_PATH=y
+CONFIG_SECURITY_APPARMOR=y
+CONFIG_LSM="lockdown,yama,loadpin,safesetid,apparmor"
 # CONFIG_AUDIT is not set
 # CONFIG_SWAP is not set
 # CONFIG_NFS_FS is not set

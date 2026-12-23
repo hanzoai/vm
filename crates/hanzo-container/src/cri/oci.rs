@@ -1,0 +1,856 @@
+//! Real OCI Distribution v2 / Docker Registry v2 image pull orchestrator.
+//!
+//! Zero `containerd`, zero `ttrpc`, zero `protobuf`, zero `gRPC`, zero `unsafe`.
+//! Parses OCI image references, resolves multi-arch OCI Image Indexes / Docker Manifest Lists
+//! for `linux/{amd64|arm64}`, verifies SHA-256 digests of manifests/configs/layers, and
+//! unpacks layers via [`crate::cri::layers`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::cri::layers::unpack_oci_layer;
+use crate::cri::registry::{
+    build_http_agent, download_and_verify_blob, fetch_json_bytes, initial_bearer_token,
+};
+use crate::cri::types::CriAuthConfig;
+
+/// Accept header covering OCI Image Index, Docker Manifest List, OCI Manifest, and Docker v2 Manifest.
+pub const MANIFEST_ACCEPT_HEADER: &str = concat!(
+    "application/vnd.oci.image.index.v1+json, ",
+    "application/vnd.docker.distribution.manifest.list.v2+json, ",
+    "application/vnd.oci.image.manifest.v1+json, ",
+    "application/vnd.docker.distribution.manifest.v2+json"
+);
+
+/// Parsed OCI image reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OciImageRef {
+    pub registry: String,
+    pub api_host: String,
+    pub repository: String,
+    pub tag: Option<String>,
+    pub digest: Option<String>,
+    pub scheme: String,
+}
+
+impl OciImageRef {
+    pub fn manifest_reference(&self) -> &str {
+        if let Some(ref d) = self.digest {
+            d.as_str()
+        } else if let Some(ref t) = self.tag {
+            t.as_str()
+        } else {
+            "latest"
+        }
+    }
+
+    pub fn display_repo(&self) -> String {
+        format!("{}/{}", self.registry, self.repository)
+    }
+
+    pub fn display_normalized(&self) -> String {
+        match (&self.tag, &self.digest) {
+            (Some(t), _) => format!("{}/{}:{t}", self.registry, self.repository),
+            (None, Some(d)) => format!("{}/{}@{d}", self.registry, self.repository),
+            (None, None) => format!("{}/{}:latest", self.registry, self.repository),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.api_host)
+    }
+}
+
+/// Extracted runtime defaults from an OCI / Docker image config blob (`config.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OciImageConfig {
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub os: String,
+}
+
+/// Output of a completed OCI Distribution v2 pull and rootfs extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledOciImage {
+    pub image_id: String,
+    pub short_id: String,
+    pub manifest_digest: String,
+    pub normalized_ref: String,
+    pub display_repo: String,
+    pub config: OciImageConfig,
+    pub size_bytes: u64,
+    pub rootfs_dir: PathBuf,
+}
+
+/// Current host architecture in OCI/Go naming (`amd64`, `arm64`, `riscv64`, ...).
+pub fn current_oci_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "arm" => "arm",
+        "riscv64" => "riscv64",
+        "s390x" => "s390x",
+        "powerpc64" => "ppc64le",
+        other => other,
+    }
+}
+
+/// Parse an OCI image reference (`[registry[:port]/]repo[:tag][@digest]`).
+pub fn parse_image_ref(raw: &str) -> Result<OciImageRef> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "image reference must not be empty");
+    ensure!(
+        !trimmed.chars().any(char::is_whitespace),
+        "image reference must not contain whitespace: '{trimmed}'"
+    );
+
+    let (explicit_scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (Some("http"), r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (Some("https"), r)
+    } else {
+        (None, trimmed)
+    };
+
+    let (before_digest, digest) = if let Some((left, d)) = rest.split_once('@') {
+        ensure!(
+            d.starts_with("sha256:") && d.len() == 7 + 64,
+            "invalid image digest '{d}'"
+        );
+        (left, Some(d.to_string()))
+    } else {
+        (rest, None)
+    };
+
+    let (raw_registry, repo_and_tag) = match before_digest.split_once('/') {
+        None => ("docker.io", before_digest),
+        Some((first, tail)) => {
+            if first.contains('.') || first.contains(':') || first == "localhost" {
+                (first, tail)
+            } else {
+                ("docker.io", before_digest)
+            }
+        }
+    };
+    ensure!(
+        !repo_and_tag.is_empty(),
+        "image repository must not be empty in '{raw}'"
+    );
+
+    let (raw_repo, tag) = match repo_and_tag.rsplit_once(':') {
+        Some((repo_part, tag_part)) if !tag_part.contains('/') => {
+            ensure!(!tag_part.is_empty(), "empty image tag in '{raw}'");
+            (repo_part, Some(tag_part.to_string()))
+        }
+        _ => (repo_and_tag, None),
+    };
+    ensure!(
+        !raw_repo.is_empty() && !raw_repo.contains(".."),
+        "invalid image repository '{raw_repo}'"
+    );
+
+    let (registry, api_host, repository) = match raw_registry {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
+            let repo = if raw_repo.contains('/') {
+                raw_repo.to_string()
+            } else {
+                format!("library/{raw_repo}")
+            };
+            ("docker.io".to_string(), "registry-1.docker.io".to_string(), repo)
+        }
+        other => (other.to_string(), other.to_string(), raw_repo.to_string()),
+    };
+
+    let tag = if tag.is_none() && digest.is_none() {
+        Some("latest".to_string())
+    } else {
+        tag
+    };
+
+    let scheme = match explicit_scheme {
+        Some(s) => s.to_string(),
+        None if is_insecure_registry(&api_host) => "http".to_string(),
+        None => "https".to_string(),
+    };
+
+    Ok(OciImageRef {
+        registry,
+        api_host,
+        repository,
+        tag,
+        digest,
+        scheme,
+    })
+}
+
+fn is_insecure_registry(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    if matches!(bare, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if let Ok(list) = std::env::var("HANZO_OCI_INSECURE_REGISTRIES") {
+        for item in list.split(',') {
+            let item = item.trim();
+            if !item.is_empty() && (item == host || item == bare) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pull an OCI image from a Registry v2 endpoint, verify all SHA-256 digests,
+/// unpack all layers with OCI whiteouts into `<images_dir>/<short_hex>/rootfs`,
+/// and persist parsed `config.json` and `manifest.json`.
+pub fn pull_oci_image(
+    images_dir: &Path,
+    raw_ref: &str,
+    auth: Option<&CriAuthConfig>,
+) -> Result<PulledOciImage> {
+    pull_oci_image_for_arch(images_dir, raw_ref, auth, current_oci_arch())
+}
+
+/// Same as [`pull_oci_image`], with an explicit target OCI architecture (`amd64` / `arm64`).
+pub fn pull_oci_image_for_arch(
+    images_dir: &Path,
+    raw_ref: &str,
+    auth: Option<&CriAuthConfig>,
+    target_arch: &str,
+) -> Result<PulledOciImage> {
+    let parsed = parse_image_ref(raw_ref)?;
+    let agent = build_http_agent()?;
+    let mut bearer_token = initial_bearer_token(auth);
+
+    let manifest_url = format!(
+        "{}/v2/{}/manifests/{}",
+        parsed.base_url(),
+        parsed.repository,
+        parsed.manifest_reference()
+    );
+    let (mut manifest_bytes, mut manifest_digest, content_type) = fetch_json_bytes(
+        &agent,
+        &manifest_url,
+        MANIFEST_ACCEPT_HEADER,
+        auth,
+        &mut bearer_token,
+    )
+    .with_context(|| format!("fetching OCI manifest for '{}'", parsed.display_normalized()))?;
+
+    if let Some(ref expected) = parsed.digest {
+        verify_sha256_bytes(&manifest_bytes, expected, "manifest")?;
+    }
+
+    let mut parsed_value: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes).context("parsing OCI manifest JSON")?;
+    if is_manifest_index(&content_type, &parsed_value) {
+        let index: OciImageIndex = serde_json::from_value(parsed_value)
+            .context("parsing OCI Image Index / Manifest List")?;
+        let selected = select_platform_manifest(&index.manifests, "linux", target_arch)
+            .with_context(|| {
+                format!(
+                    "no linux/{target_arch} manifest in OCI index for '{}'",
+                    parsed.display_normalized()
+                )
+            })?;
+        let child_url = format!(
+            "{}/v2/{}/manifests/{}",
+            parsed.base_url(),
+            parsed.repository,
+            selected.digest
+        );
+        let (child_bytes, _, _) = fetch_json_bytes(
+            &agent,
+            &child_url,
+            MANIFEST_ACCEPT_HEADER,
+            auth,
+            &mut bearer_token,
+        )
+        .with_context(|| format!("fetching child manifest {}", selected.digest))?;
+        verify_sha256_bytes(&child_bytes, &selected.digest, "child manifest")?;
+        manifest_bytes = child_bytes;
+        manifest_digest = selected.digest.clone();
+        parsed_value =
+            serde_json::from_slice(&manifest_bytes).context("parsing child OCI manifest JSON")?;
+    }
+
+    let manifest: OciImageManifest =
+        serde_json::from_value(parsed_value).context("parsing OCI image manifest")?;
+    ensure!(
+        !manifest.config.digest.is_empty(),
+        "OCI manifest missing config digest"
+    );
+
+    let config_url = format!(
+        "{}/v2/{}/blobs/{}",
+        parsed.base_url(),
+        parsed.repository,
+        manifest.config.digest
+    );
+    let (config_bytes, _, _) = fetch_json_bytes(
+        &agent,
+        &config_url,
+        "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, */*",
+        auth,
+        &mut bearer_token,
+    )
+    .with_context(|| format!("fetching OCI config blob {}", manifest.config.digest))?;
+    verify_sha256_bytes(&config_bytes, &manifest.config.digest, "image config blob")?;
+    let image_config = parse_oci_config_blob(&config_bytes)?;
+
+    let image_id = manifest.config.digest.clone();
+    let hex = image_id
+        .strip_prefix("sha256:")
+        .ok_or_else(|| anyhow::anyhow!("unsupported config digest algorithm: '{image_id}'"))?;
+    ensure!(hex.len() >= 24, "config digest hex too short: '{image_id}'");
+    let short_id = hex[..24].to_string();
+
+    fs::create_dir_all(images_dir)
+        .with_context(|| format!("creating images dir {}", images_dir.display()))?;
+    let staging_dir = images_dir.join(format!(".pull-{short_id}-{}", std::process::id()));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    let staging_rootfs = staging_dir.join("rootfs");
+    fs::create_dir_all(&staging_rootfs)?;
+
+    let mut total_bytes = manifest_bytes.len() as u64 + config_bytes.len() as u64;
+    let unpack_result: Result<()> = (|| {
+        for (idx, layer) in manifest.layers.iter().enumerate() {
+            let blob_url = format!(
+                "{}/v2/{}/blobs/{}",
+                parsed.base_url(),
+                parsed.repository,
+                layer.digest
+            );
+            let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
+            let layer_bytes = download_and_verify_blob(
+                &agent,
+                &blob_url,
+                &layer.digest,
+                &tmp_blob,
+                auth,
+                &mut bearer_token,
+            )
+            .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
+            total_bytes += layer_bytes;
+
+            unpack_oci_layer(&tmp_blob, &layer.media_type, &staging_rootfs)
+                .with_context(|| format!("unpacking layer {idx} ({})", layer.digest))?;
+            let _ = fs::remove_file(&tmp_blob);
+        }
+
+        let cfg_json = serde_json::to_vec_pretty(&image_config)?;
+        fs::write(staging_dir.join("config.json"), cfg_json)?;
+        fs::write(staging_dir.join("manifest.json"), &manifest_bytes)?;
+        Ok(())
+    })();
+
+    if let Err(err) = unpack_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    let final_dir = images_dir.join(&short_id);
+    if final_dir.exists() {
+        let _ = fs::remove_dir_all(&final_dir);
+    }
+    fs::rename(&staging_dir, &final_dir).with_context(|| {
+        format!(
+            "committing pulled image {} -> {}",
+            staging_dir.display(),
+            final_dir.display()
+        )
+    })?;
+
+    Ok(PulledOciImage {
+        image_id,
+        short_id,
+        manifest_digest,
+        normalized_ref: parsed.display_normalized(),
+        display_repo: parsed.display_repo(),
+        config: image_config,
+        size_bytes: total_bytes,
+        rootfs_dir: final_dir.join("rootfs"),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OCI manifest / index / config JSON parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct OciImageIndex {
+    #[serde(default)]
+    manifests: Vec<OciIndexDescriptor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OciIndexDescriptor {
+    digest: String,
+    #[serde(default)]
+    platform: Option<OciPlatform>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciPlatform {
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    variant: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciImageManifest {
+    config: OciDescriptor,
+    #[serde(default)]
+    layers: Vec<OciDescriptor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OciDescriptor {
+    #[serde(default)]
+    media_type: String,
+    digest: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOciConfigBlob {
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    config: Option<RawOciConfigInner>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawOciConfigInner {
+    #[serde(default, deserialize_with = "null_as_default")]
+    entrypoint: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cmd: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    env: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    working_dir: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    user: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    labels: BTreeMap<String, String>,
+}
+
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn is_manifest_index(content_type: &str, value: &serde_json::Value) -> bool {
+    let mt = value
+        .get("mediaType")
+        .and_then(|v| v.as_str())
+        .unwrap_or(content_type);
+    if mt.contains("image.index") || mt.contains("manifest.list") {
+        return true;
+    }
+    value
+        .get("manifests")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+        && value.get("layers").is_none()
+}
+
+fn select_platform_manifest<'a>(
+    manifests: &'a [OciIndexDescriptor],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a OciIndexDescriptor> {
+    let mut best: Option<&OciIndexDescriptor> = None;
+    for desc in manifests {
+        if desc
+            .annotations
+            .get("vnd.docker.reference.type")
+            .is_some_and(|v| v == "attestation-manifest")
+        {
+            continue;
+        }
+        let Some(ref p) = desc.platform else {
+            continue;
+        };
+        if p.os == target_os && p.architecture == target_arch {
+            if target_arch == "arm64" && p.variant.as_deref() == Some("v8") {
+                return Some(desc);
+            }
+            if best.is_none() {
+                best = Some(desc);
+            }
+        }
+    }
+    best
+}
+
+fn parse_oci_config_blob(bytes: &[u8]) -> Result<OciImageConfig> {
+    let raw: RawOciConfigBlob =
+        serde_json::from_slice(bytes).context("parsing OCI image config JSON")?;
+    let inner = raw.config;
+    Ok(OciImageConfig {
+        entrypoint: inner.as_ref().map(|c| c.entrypoint.clone()).unwrap_or_default(),
+        cmd: inner.as_ref().map(|c| c.cmd.clone()).unwrap_or_default(),
+        env: inner.as_ref().map(|c| c.env.clone()).unwrap_or_default(),
+        working_dir: inner
+            .as_ref()
+            .map(|c| c.working_dir.clone())
+            .unwrap_or_default(),
+        user: inner.as_ref().map(|c| c.user.clone()).unwrap_or_default(),
+        labels: inner.as_ref().map(|c| c.labels.clone()).unwrap_or_default(),
+        architecture: raw.architecture,
+        os: raw.os,
+    })
+}
+
+fn verify_sha256_bytes(bytes: &[u8], expected: &str, label: &str) -> Result<()> {
+    let actual = format!("sha256:{:x}", Sha256::digest(bytes));
+    ensure!(
+        actual == expected,
+        "OCI {label} SHA-256 mismatch: expected {expected}, got {actual}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_bare_docker_hub_and_private_registry_refs() {
+        let bare = parse_image_ref("alpine:latest").unwrap();
+        assert_eq!(bare.registry, "docker.io");
+        assert_eq!(bare.api_host, "registry-1.docker.io");
+        assert_eq!(bare.repository, "library/alpine");
+        assert_eq!(bare.tag.as_deref(), Some("latest"));
+        assert_eq!(bare.scheme, "https");
+
+        let bare_no_tag = parse_image_ref("busybox").unwrap();
+        assert_eq!(bare_no_tag.repository, "library/busybox");
+        assert_eq!(bare_no_tag.tag.as_deref(), Some("latest"));
+
+        let priv_reg = parse_image_ref("factory.hanzo.ai:8443/hanzoai/vm:2.2.2").unwrap();
+        assert_eq!(priv_reg.registry, "factory.hanzo.ai:8443");
+        assert_eq!(priv_reg.repository, "hanzoai/vm");
+        assert_eq!(priv_reg.scheme, "https");
+
+        let local = parse_image_ref("127.0.0.1:5000/test/app:v1").unwrap();
+        assert_eq!(local.scheme, "http");
+    }
+
+    fn build_gzip_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (path, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, *path, *data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar_buf).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn pulls_multi_arch_oci_image_with_bearer_auth_sha256_and_whiteouts() {
+        let layer1 = build_gzip_tar(&[
+            ("etc/app.conf", b"version=1\n"),
+            ("etc/obsolete.conf", b"remove-me\n"),
+            ("var/cache/old.txt", b"stale\n"),
+            ("usr/local/bin/hello", b"#!/bin/sh\necho hi\n"),
+        ]);
+        let layer1_digest = format!("sha256:{:x}", Sha256::digest(&layer1));
+
+        let layer2 = build_gzip_tar(&[
+            ("etc/app.conf", b"version=2\n"),
+            ("etc/.wh.obsolete.conf", b""),
+            ("var/cache/.wh..wh..opq", b""),
+            ("var/cache/fresh.txt", b"fresh\n"),
+        ]);
+        let layer2_digest = format!("sha256:{:x}", Sha256::digest(&layer2));
+
+        let arch = current_oci_arch().to_string();
+        let config_json = serde_json::to_vec(&serde_json::json!({
+            "architecture": arch,
+            "os": "linux",
+            "config": {
+                "Entrypoint": ["/usr/local/bin/hello"],
+                "Cmd": ["--serve"],
+                "Env": ["PATH=/usr/local/bin:/usr/bin:/bin", "APP_ENV=prod"],
+                "WorkingDir": "/app",
+                "User": "1000:1000"
+            }
+        }))
+        .unwrap();
+        let config_digest = format!("sha256:{:x}", Sha256::digest(&config_json));
+
+        let arch_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len(),
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": layer1_digest,
+                    "size": layer1.len(),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": layer2_digest,
+                    "size": layer2.len(),
+                }
+            ]
+        }))
+        .unwrap();
+        let arch_manifest_digest = format!("sha256:{:x}", Sha256::digest(&arch_manifest));
+
+        let other_arch = if arch == "arm64" { "amd64" } else { "arm64" };
+        let index_json = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "size": 123,
+                    "platform": { "architecture": other_arch, "os": "linux" }
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": arch_manifest_digest,
+                    "size": arch_manifest.len(),
+                    "platform": { "architecture": arch, "os": "linux" }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("hanzo:s3cr3t")
+        );
+        let token_val = "tok-oci-v2-verified";
+        let m_dig = arch_manifest_digest.clone();
+        let c_dig = config_digest.clone();
+        let l1_dig = layer1_digest.clone();
+        let l2_dig = layer2_digest.clone();
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut s = stream;
+                if path.starts_with("/token") {
+                    assert_eq!(auth_hdr, expected_basic);
+                    let body = format!(r#"{{"token":"{token_val}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    continue;
+                }
+                if auth_hdr != format!("Bearer {token_val}") {
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"mock-reg\",scope=\"repository:hanzo/demo:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    continue;
+                }
+                let (ct, body): (&str, &[u8]) = if path == "/v2/hanzo/demo/manifests/v1" {
+                    ("application/vnd.oci.image.index.v1+json", &index_json)
+                } else if path == format!("/v2/hanzo/demo/manifests/{m_dig}") {
+                    ("application/vnd.oci.image.manifest.v1+json", &arch_manifest)
+                } else if path == format!("/v2/hanzo/demo/blobs/{c_dig}") {
+                    ("application/vnd.oci.image.config.v1+json", &config_json)
+                } else if path == format!("/v2/hanzo/demo/blobs/{l1_dig}") {
+                    ("application/vnd.oci.image.layer.v1.tar+gzip", &layer1)
+                } else if path == format!("/v2/hanzo/demo/blobs/{l2_dig}") {
+                    ("application/vnd.oci.image.layer.v1.tar+gzip", &layer2)
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+                if path == format!("/v2/hanzo/demo/blobs/{l2_dig}") {
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = CriAuthConfig {
+            username: "hanzo".into(),
+            password: "s3cr3t".into(),
+            ..Default::default()
+        };
+        let pulled =
+            pull_oci_image(tmp.path(), &format!("{addr}/hanzo/demo:v1"), Some(&auth)).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(pulled.image_id, config_digest);
+        assert_eq!(pulled.manifest_digest, arch_manifest_digest);
+        assert_eq!(pulled.config.entrypoint, vec!["/usr/local/bin/hello"]);
+        assert_eq!(pulled.config.cmd, vec!["--serve"]);
+        assert_eq!(pulled.config.working_dir, "/app");
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/app.conf")).unwrap(),
+            "version=2\n"
+        );
+        assert!(!pulled.rootfs_dir.join("etc/obsolete.conf").exists());
+        assert!(!pulled.rootfs_dir.join("var/cache/old.txt").exists());
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("var/cache/fresh.txt")).unwrap(),
+            "fresh\n"
+        );
+    }
+
+    #[test]
+    fn rejects_corrupted_layer_digest() {
+        let good_layer = build_gzip_tar(&[("hello.txt", b"hello\n")]);
+        let bad_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let config_json = serde_json::to_vec(&serde_json::json!({
+            "architecture": current_oci_arch(),
+            "os": "linux",
+            "config": {}
+        }))
+        .unwrap();
+        let config_digest = format!("sha256:{:x}", Sha256::digest(&config_json));
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": bad_digest,
+                "size": good_layer.len(),
+            }]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg_dig = config_digest.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                let body: &[u8] = if path == "/v2/tampered/img/manifests/latest" {
+                    &manifest
+                } else if path == format!("/v2/tampered/img/blobs/{cfg_dig}") {
+                    &config_json
+                } else if path == format!("/v2/tampered/img/blobs/{bad_digest}") {
+                    &good_layer
+                } else {
+                    break;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+                if path.contains(bad_digest) {
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let err = pull_oci_image(tmp.path(), &format!("{addr}/tampered/img:latest"), None)
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
+    }
+}

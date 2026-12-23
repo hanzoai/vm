@@ -20,15 +20,19 @@ vm-proto = { version = "2.2.2", path = "../vm-proto" }
 vm-measure = { version = "2.2.2", path = "../vm-measure" }
 vm-store = { version = "2.2.2", path = "../vm-store" }
 anyhow = "1"
+base64 = "0.22"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = "0.4.45"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", features = ["json"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
