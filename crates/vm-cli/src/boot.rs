@@ -89,6 +89,9 @@ pub(crate) struct PreparedVm {
     pub persist: bool,
     /// Resolve the disk backend once, before touching a persistent disk.
     pub use_cas: bool,
+    /// Exclusive advisory lock on `<disk>.lock` for `--persist` runs, held
+    /// until the VM stops so concurrent VMs never corrupt the same ext4 disk.
+    _persist_lock: Option<std::fs::File>,
 }
 
 /// A prepared VM answers for its plan: `prepared.cpus` is the plan's, and
@@ -319,10 +322,49 @@ pub(crate) fn prepare_vm(plan: Plan, discard: bool) -> Result<PreparedVm> {
     prepare_vm_with_persist(plan, discard, None)
 }
 
+/// Acquire an exclusive non-blocking advisory lock on `<disk_path>.lock` so two
+/// concurrent VMs cannot mount the same `--persist` ext4 image read-write.
+/// The kernel drops the lock automatically if the process exits or is killed.
+fn lock_persistent_disk(disk_path: &str, name: &str) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_path = format!("{disk_path}.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open persistent disk lock {lock_path}"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            bail!(
+                "persistent disk '{name}' ({disk_path}) is already in use by another running VM \
+                 (lock held on {lock_path})"
+            );
+        }
+        return Err(err).with_context(|| format!("failed to lock persistent disk {lock_path}"));
+    }
+    Ok(file)
+}
+
 pub(crate) fn prepare_vm_with_persist(
     plan: Plan,
     discard: bool,
     persist_name: Option<&str>,
+) -> Result<PreparedVm> {
+    let data_dir = vm::default_data_dir();
+    prepare_vm_in_dir(plan, discard, persist_name, &data_dir)
+}
+
+fn prepare_vm_in_dir(
+    plan: Plan,
+    discard: bool,
+    persist_name: Option<&str>,
+    data_dir: &str,
 ) -> Result<PreparedVm> {
     let use_cas = disk_backend(
         plan.cas_index.is_some(),
@@ -331,19 +373,24 @@ pub(crate) fn prepare_vm_with_persist(
         vm_store::archive_required()?,
     )?;
     let (verbose, disk_size) = (plan.verbose, plan.disk_size);
-    let data_dir = vm::default_data_dir();
     // Create per-instance working copy (clean any stale dir from PID reuse)
     let instance_dir = format!("{}/instances/{}", data_dir, std::process::id());
     let _ = std::fs::remove_dir_all(&instance_dir);
     std::fs::create_dir_all(&instance_dir)?;
 
-    let (mut work_rootfs, persist) = if let Some(name) = persist_name {
+    let (mut work_rootfs, persist, persist_lock) = if let Some(name) = persist_name {
         vm::validate_checkpoint_name(name).map_err(|e| anyhow::anyhow!(e))?;
+        anyhow::ensure!(
+            !plan.no_copy_rootfs,
+            "--no-copy-rootfs cannot be combined with --persist"
+        );
         let disks_dir = format!("{}/disks", data_dir);
         std::fs::create_dir_all(&disks_dir)?;
-        (format!("{}/{}.ext4", disks_dir, name), true)
+        let disk_path = format!("{}/{}.ext4", disks_dir, name);
+        let lock = lock_persistent_disk(&disk_path, name)?;
+        (disk_path, true, Some(lock))
     } else {
-        (format!("{}/rootfs.ext4", instance_dir), false)
+        (format!("{}/rootfs.ext4", instance_dir), false, None)
     };
     trace_boot("prepare: instance dir ready");
 
@@ -351,7 +398,7 @@ pub(crate) fn prepare_vm_with_persist(
     let mut skip_resize = false;
 
     // CAS checkpoints don't need a file copy — the NBD server reads from the chunk store.
-    // Persistent disks clone once on first creation and boot in-place on subsequent starts.
+    // Persistent disks clone once atomically on first creation and boot in-place on subsequent starts.
     // Ephemeral Linux runs avoid copying the entire rootfs into /dev/shm:
     //   - aarch64 (vm-linux): mounts source_rootfs directly with in-memory 4 KiB CoW overlay
     //   - x86_64 (vm-ch): creates a 256 KiB qcow2 v3 thin overlay backed by source_rootfs
@@ -381,9 +428,34 @@ pub(crate) fn prepare_vm_with_persist(
             if verbose {
                 eprintln!("hanzo-vm: creating working copy...");
             }
-            clone_rootfs(&plan.source_rootfs, &mut work_rootfs, !persist, target)?;
             if persist {
-                stamp::grant(&work_rootfs)?;
+                // Stage into a sibling temp file, extend to target size, then rename
+                // atomically so a crashed or interrupted creation never leaves a
+                // truncated persistent disk or orphaned `.guest-auth` sidecar.
+                let mut staging = format!("{}.tmp.{}", work_rootfs, std::process::id());
+                let _ = std::fs::remove_file(&staging);
+                let init_res = (|| -> Result<()> {
+                    clone_rootfs(&plan.source_rootfs, &mut staging, false, target)?;
+                    let f = std::fs::OpenOptions::new().write(true).open(&staging)?;
+                    let current = f.metadata()?.len();
+                    require_capacity(target, current)?;
+                    if target > current {
+                        f.set_len(target)?;
+                    }
+                    drop(f);
+                    std::fs::rename(&staging, &work_rootfs).with_context(|| {
+                        format!("failed to move staged persistent disk into {work_rootfs}")
+                    })?;
+                    stamp::grant(&work_rootfs)?;
+                    Ok(())
+                })();
+                if let Err(e) = init_res {
+                    let _ = std::fs::remove_file(&staging);
+                    return Err(e);
+                }
+                skip_resize = true;
+            } else {
+                clone_rootfs(&plan.source_rootfs, &mut work_rootfs, true, target)?;
             }
             // The clone is a fresh vnode: its pages are cold even when the source
             // is cached, and the guest's root mount pays for that in disk reads.
@@ -424,6 +496,7 @@ pub(crate) fn prepare_vm_with_persist(
         discard_disk: discard && !persist,
         persist,
         use_cas,
+        _persist_lock: persist_lock,
     })
 }
 
@@ -784,7 +857,18 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
         });
     }
 
-    let exit_code = exec_result?;
+    let exit_code = match exec_result {
+        Ok(code) => code,
+        Err(e) => {
+            // Stop the VMM cleanly on error (e.g. guest auth or vsock failure)
+            // so child processes are reaped and guest CID lock files are unlinked.
+            drop(proxy_handle);
+            let _ = sandbox.stop();
+            drop(_zt_guard);
+            trace_boot("vm stopped (error)");
+            return Err(e);
+        }
+    };
     if prepared.sync_before_stop {
         let sync = sandbox.exec(&["sync"], &mut std::io::sink(), &mut std::io::sink());
         drop(proxy_handle);
@@ -1507,5 +1591,112 @@ mod tests {
             proxy.guest_cidr.gateway_ip(),
             std::net::Ipv4Addr::new(172, 28, 40, 1)
         );
+    }
+
+    #[test]
+    fn persistent_disk_lock_prevents_concurrent_writers_and_allows_distinct_names() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+        let kernel = dir.path().join("Image");
+        let root = dir.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"synthetic kernel").unwrap();
+        std::fs::write(&root, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        stamp::grant(root.to_str().unwrap()).unwrap();
+
+        let make_plan = || {
+            let parsed = crate::cli::Cli::try_parse_from([
+                "hanzo-vm",
+                "run",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--rootfs",
+                root.to_str().unwrap(),
+                "--disk-size",
+                "4",
+                "true",
+            ])
+            .unwrap();
+            let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+                panic!("expected Run");
+            };
+            plan(&vm, &Config::default(), None).unwrap()
+        };
+
+        // First VM claims and atomically creates `k3s-node.ext4`.
+        let k3s = prepare_vm_in_dir(make_plan(), true, Some("k3s-node"), data_dir).unwrap();
+        assert!(k3s.persist);
+        assert!(stamp::granted(&k3s.work_rootfs));
+        assert_eq!(std::fs::metadata(&k3s.work_rootfs).unwrap().len(), 4 * MIB);
+
+        // A second concurrent VM with a DISTINCT persistent name (`builder`) succeeds!
+        let builder = prepare_vm_in_dir(make_plan(), true, Some("builder"), data_dir).unwrap();
+        assert!(builder.persist);
+        assert_ne!(k3s.work_rootfs, builder.work_rootfs);
+        assert!(stamp::granted(&builder.work_rootfs));
+
+        // A second concurrent VM targeting the SAME persistent disk (`builder`) is rejected!
+        let err = prepare_vm_in_dir(make_plan(), true, Some("builder"), data_dir)
+            .err()
+            .expect("concurrent writer to same persistent disk must fail")
+            .to_string();
+        assert!(err.contains("already in use"), "{err}");
+        assert!(err.contains("builder"), "{err}");
+
+        // Once the first `builder` VM stops and drops its PreparedVm, reuse succeeds.
+        drop(builder);
+        let builder_reused =
+            prepare_vm_in_dir(make_plan(), true, Some("builder"), data_dir).unwrap();
+        assert!(stamp::granted(&builder_reused.work_rootfs));
+
+        drop(builder_reused);
+        drop(k3s);
+    }
+
+    #[test]
+    fn persistent_disk_rejects_stale_pre_zap1_generation_before_boot() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+        let kernel = dir.path().join("Image");
+        let root = dir.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"synthetic kernel").unwrap();
+        std::fs::write(&root, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        stamp::grant(root.to_str().unwrap()).unwrap();
+
+        // Pre-seed a stale persistent disk carrying pre-ZAP1 hanzo-vm-guest-auth/2.
+        let disks_dir = dir.path().join("disks");
+        std::fs::create_dir_all(&disks_dir).unwrap();
+        let stale_disk = disks_dir.join("builder.ext4");
+        std::fs::write(&stale_disk, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(
+            format!("{}.guest-auth", stale_disk.display()),
+            "hanzo-vm-guest-auth/2\n",
+        )
+        .unwrap();
+
+        let parsed = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--disk-size",
+            "4",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        let p = plan(&vm, &Config::default(), None).unwrap();
+        let err = prepare_vm_in_dir(p, true, Some("builder"), data_dir)
+            .err()
+            .expect("stale pre-ZAP1 persistent disk must be refused")
+            .to_string();
+        assert!(err.contains("hanzo-vm-guest-auth/2"), "{err}");
+        assert!(err.contains(vm_proto::auth::GUEST_AUTH), "{err}");
+        assert!(err.contains("ZAP1"), "{err}");
     }
 }

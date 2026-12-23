@@ -34,7 +34,11 @@ pub const TOKEN_LEN: usize = 32;
 /// logs it at boot; the image build looks for it in the binary and stamps the
 /// image with it, and the host boots only disks carrying that stamp. Change it
 /// when a guest from before the change must stop being booted.
-pub const GUEST_AUTH: &str = "hanzo-vm-guest-auth/2";
+///
+/// Generation 3 requires ZAP1 binary framing (`frame::ZAP_MAGIC`) on vsock
+/// connections so pre-ZAP1 (`hanzo-vm-guest-auth/2`) images are refused before
+/// boot instead of failing with a generic connection-closed auth error.
+pub const GUEST_AUTH: &str = "hanzo-vm-guest-auth/3";
 
 /// The CID the host has on a guest's vsock (`VMADDR_CID_HOST`). Every
 /// connection from the host arrives from it, whoever opened it.
@@ -174,8 +178,12 @@ fn cut_off(cause: io::Error) -> io::Error {
         | io::ErrorKind::BrokenPipe
         | io::ErrorKind::UnexpectedEof => io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            "guest closed the connection before acknowledging the run token: other peers on this \
-             host are holding its authentication places, or it does not hold this run's token",
+            format!(
+                "guest closed the connection before acknowledging the run token: other peers on \
+                 this host are holding its authentication places, it does not hold this run's \
+                 token, or its /usr/bin/vm-guest (in rootfs or --initrd) speaks a mismatched wire \
+                 framing protocol (expected ZAP1 / {GUEST_AUTH})"
+            ),
         ),
         _ => cause,
     }
@@ -414,6 +422,35 @@ mod tests {
         let err = outcome.unwrap_err();
         assert!(dropped(&err), "{err}");
         assert!(err.to_string().contains("closed the connection"), "{err}");
+    }
+
+    #[test]
+    fn pre_zap1_guest_closing_connection_surfaces_framing_mismatch_hint() {
+        // Simulates a pre-ZAP1 guest (hanzo-vm-guest-auth/2) that reads the
+        // legacy 5-byte [u32 BE len][u8 type] header, rejects "ZAP1\x01", and
+        // immediately closes the vsock stream.
+        let (mut host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        std::thread::scope(|s| {
+            let legacy = s.spawn(move || {
+                let mut head = [0u8; 5];
+                guest.read_exact(&mut head).unwrap();
+                assert_ne!(head, [0, 0, 0, TOKEN_LEN as u8 + 1, AUTH_REQ]);
+                assert_eq!(&head[..4], b"ZAP1");
+                drop(guest);
+            });
+            let err = authenticate(&mut host, &TOKEN).unwrap_err();
+            assert!(dropped(&err), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("ZAP1"), "{msg}");
+            assert!(msg.contains(GUEST_AUTH), "{msg}");
+            assert!(msg.contains("vm-guest"), "{msg}");
+            legacy.join().unwrap();
+        });
     }
 
     #[test]

@@ -152,6 +152,7 @@ fn main() -> Result<()> {
                 let _ = std::fs::remove_file(&prepared.work_rootfs);
             }
             let _ = std::fs::remove_dir_all(&prepared.instance_dir);
+            drop(prepared);
             boot::trace_boot("instance dir removed");
             process::exit(result?);
         }

@@ -24,13 +24,24 @@ pub(crate) fn granted(disk: &str) -> bool {
 
 /// Refuse to boot `disk` unless it is stamped. `what` names it for the error.
 pub(crate) fn require(disk: &str, what: &str) -> Result<()> {
-    if granted(disk) {
-        return Ok(());
+    let stamp_path = path(disk);
+    if let Ok(raw) = std::fs::read_to_string(&stamp_path) {
+        let found = raw.trim();
+        if found == GUEST_AUTH {
+            return Ok(());
+        }
+        if !found.is_empty() {
+            bail!(
+                "{what} is stamped `{found}`, but this hanzo-vm requires `{GUEST_AUTH}` \
+                 (ZAP1 binary framing). A guest image from an older protocol generation \
+                 cannot authenticate with this host. Rebuild or refresh the image with the \
+                 current `vm-guest` binary (or run `hanzo-vm init --force`) and update {stamp_path}."
+            );
+        }
     }
     bail!(
         "{what} holds a guest that does not check the run token, so any user on this host could drive it. \
-         Create it again from the current image (an image you built needs `{GUEST_AUTH}` in {})",
-        path(disk)
+         Create it again from the current image (an image you built needs `{GUEST_AUTH}` in {stamp_path})"
     )
 }
 
@@ -83,8 +94,25 @@ mod tests {
         let disk = scratch("other");
         std::fs::write(path(&disk), "hanzo-vm-guest-auth/0\n").unwrap();
         assert!(!granted(&disk));
+        let err = require(&disk, "persistent disk 'builder'")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hanzo-vm-guest-auth/0"), "{err}");
+        assert!(err.contains(GUEST_AUTH), "{err}");
+        assert!(err.contains("ZAP1"), "{err}");
+
+        std::fs::write(path(&disk), "hanzo-vm-guest-auth/2\n").unwrap();
+        assert!(!granted(&disk));
+        let err = require(&disk, "the root filesystem rootfs.ext4")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hanzo-vm-guest-auth/2"), "{err}");
+        assert!(err.contains(GUEST_AUTH), "{err}");
+
         std::fs::write(path(&disk), "").unwrap();
         assert!(!granted(&disk));
+        let err = require(&disk, "empty stamp disk").unwrap_err().to_string();
+        assert!(err.contains("does not check the run token"), "{err}");
     }
 
     #[test]

@@ -181,7 +181,7 @@ Anything older is refused before it boots; create it again. An image you built
 yourself needs the stamp written by `scripts/prepare-rootfs.sh`. A checkpoint
 pulled from the portable store carries no stamp, because the store does not
 record which guest the disk holds: it is refused too, until you write
-`hanzo-vm-guest-auth/2` to `checkpoints/NAME.ext4.guest-auth` having checked
+`hanzo-vm-guest-auth/3` to `checkpoints/NAME.ext4.guest-auth` having checked
 that the image it was made from is this generation. A memory snapshot restored
 with `--restore` is refused when its `config.json` carries no run token.
 
