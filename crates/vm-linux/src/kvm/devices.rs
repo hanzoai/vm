@@ -1787,6 +1787,7 @@ mod tests {
         let mem = test_mem(0x10000);
         let q = VirtioQueueState {
             size: 4,
+            max_size: 4,
             ready: true,
             desc_addr: 0x1000,
             avail_addr: 0x2000,
@@ -1830,6 +1831,7 @@ mod tests {
         let mem = test_mem(0x40000);
         let mut tx_q = VirtioQueueState {
             size: 16,
+            max_size: 16,
             ready: true,
             desc_addr: 0x1000,
             avail_addr: 0x2000,
@@ -1838,6 +1840,7 @@ mod tests {
         };
         let rx_q = VirtioQueueState {
             size: 16,
+            max_size: 16,
             ready: true,
             desc_addr: 0x5000,
             avail_addr: 0x6000,
@@ -1955,6 +1958,7 @@ mod tests {
         // Optimized: reusable scratch Vec + drain_tx_queue (zero per-packet allocs)
         let mut tx_q = VirtioQueueState {
             size: qsize,
+            max_size: qsize,
             ready: true,
             desc_addr: tx_desc,
             avail_addr: tx_avail,
@@ -1977,6 +1981,7 @@ mod tests {
         // RX chained scatter + batch delivery (1400B payload + 12B hdr)
         let rx_q = VirtioQueueState {
             size: qsize,
+            max_size: qsize,
             ready: true,
             desc_addr: 0x9000,
             avail_addr: 0xc000,
