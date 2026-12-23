@@ -157,8 +157,8 @@ path-exclude /usr/share/locale/*
 path-include /usr/share/locale/en*
 DPKG
 
-    $SUDO chroot "$ROOT" apt-get update -qq
-    $SUDO chroot "$ROOT" apt-get install -y -qq --no-install-recommends \
+    $SUDO env DEBIAN_FRONTEND=noninteractive LC_ALL=C TMPDIR=/tmp chroot "$ROOT" apt-get update -qq
+    $SUDO env DEBIAN_FRONTEND=noninteractive LC_ALL=C TMPDIR=/tmp chroot "$ROOT" apt-get install -y -qq --no-install-recommends \
         "${packages[@]}" > /dev/null
     if [ "$PROFILE" = coding ]; then
         $SUDO chroot "$ROOT" /usr/bin/python3 -IB -c 'import numpy, pytest, resource, sys; assert sys.version_info.major == 3'
