@@ -13,6 +13,11 @@ impl SharedDirectory {
             read_only,
         }
     }
+
+    /// API parity with `vm-ch` (`virtiofsd --cache`).
+    pub fn with_cache_mode(self, _mode: &str) -> Self {
+        self
+    }
 }
 
 pub struct VirtioFileSystemDevice {

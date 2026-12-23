@@ -54,6 +54,11 @@ impl DiskImageAttachment {
             ephemeral: !read_only && matches!(sync_mode, DiskImageSynchronizationMode::None),
         })
     }
+
+    /// API parity with `vm-ch` (`sparse` / discard).
+    pub fn with_sparse(self, _sparse: bool) -> Self {
+        self
+    }
 }
 
 impl StorageAttachment for DiskImageAttachment {

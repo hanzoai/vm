@@ -25,7 +25,10 @@ pub(crate) fn clone_file(src: &str, dst: &str) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub(crate) use vm::clone_file;
 
-use vm::{DiskConfig, MountConfig, PortMapping, Sandbox, TapConfig};
+use vm::{
+    balloon_enabled_by_env, BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,
+    PortMapping, Sandbox, TapConfig,
+};
 
 use crate::assets;
 use crate::cli::VmArgs;
@@ -60,6 +63,7 @@ pub(crate) struct Plan {
     pub cpus: usize,
     pub nested_virt: bool,
     pub memory: u64,
+    pub balloon: Option<BalloonConfig>,
     pub disk_size: u64,
     pub no_copy_rootfs: bool,
     pub extra_disks: Vec<DiskConfig>,
@@ -138,6 +142,26 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
+    let balloon_enabled = !vm.no_balloon && balloon_enabled_by_env() && cfg.balloon.unwrap_or(true);
+    let balloon = if balloon_enabled {
+        let balloon_size_mb = vm.balloon_size.or(cfg.balloon_size).unwrap_or(0);
+        if balloon_size_mb >= memory {
+            bail!(
+                "--balloon-size ({}MB) must be smaller than --memory ({}MB)",
+                balloon_size_mb,
+                memory
+            );
+        }
+        Some(BalloonConfig {
+            size_bytes: balloon_size_mb
+                .checked_mul(MIB)
+                .context("--balloon-size overflows byte size")?,
+            deflate_on_oom: true,
+            free_page_reporting: true,
+        })
+    } else {
+        None
+    };
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
     let no_copy_rootfs = vm.no_copy_rootfs;
     let allow_net = vm.allow_net || cfg.allow_net.unwrap_or(false);
@@ -300,6 +324,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         cpus,
         nested_virt,
         memory,
+        balloon,
         disk_size,
         no_copy_rootfs,
         extra_disks,
@@ -595,6 +620,7 @@ pub(crate) fn build_sandbox(
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
         .memory_mb(prepared.memory)
+        .balloon_config(prepared.balloon.clone())
         .console(console)
         .verbose(prepared.verbose)
         .sync_disk(!prepared.discard_disk);
@@ -928,27 +954,80 @@ fn disk_backend(indexed: bool, storage: &str, persist: bool, archive: bool) -> R
 }
 
 /// Pure string validation — no filesystem access. Separated from `parse_mount_spec`
-/// so unit tests can exercise mode/path logic without touching the filesystem.
-fn parse_mount_parts(host: &str, guest: &str, mode: Option<&str>) -> Result<MountConfig> {
+/// so unit tests can exercise mode/path/cache logic without touching the filesystem.
+///
+/// Accepts `HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]` (options may
+/// be separated by `:` or `,` in any order). Defaults to `ro` and `cache_mode: None`
+/// (which defers to `HANZO_VM_VIRTIOFS_CACHE`, then `auto` so guest `MAP_SHARED`
+/// mmap continues to work safely).
+fn parse_mount_parts(host: &str, guest: &str, opts: Option<&str>) -> Result<MountConfig> {
     if !guest.starts_with('/') {
         bail!("guest path must be absolute (start with /): '{}'", guest);
     }
-    let read_only = match mode {
-        None | Some("ro") => true,
-        Some("rw") => false,
-        Some(other) => bail!("invalid mount mode '{}': expected 'ro' or 'rw'", other),
-    };
+    let mut read_only: Option<bool> = None;
+    let mut cache_mode: Option<MountCacheMode> = None;
+
+    if let Some(raw_opts) = opts {
+        for tok in raw_opts.split([':', ',']) {
+            match tok {
+                "ro" => {
+                    if read_only == Some(false) {
+                        bail!("conflicting mount options: both 'ro' and 'rw' specified");
+                    }
+                    read_only = Some(true);
+                }
+                "rw" => {
+                    if read_only == Some(true) {
+                        bail!("conflicting mount options: both 'ro' and 'rw' specified");
+                    }
+                    read_only = Some(false);
+                }
+                "nocache" | "cache=never" => {
+                    if let Some(prev) = cache_mode {
+                        if prev != MountCacheMode::Never {
+                            bail!("conflicting mount cache options");
+                        }
+                    }
+                    cache_mode = Some(MountCacheMode::Never);
+                }
+                "cache=auto" => {
+                    if let Some(prev) = cache_mode {
+                        if prev != MountCacheMode::Auto {
+                            bail!("conflicting mount cache options");
+                        }
+                    }
+                    cache_mode = Some(MountCacheMode::Auto);
+                }
+                "cache=always" => {
+                    if let Some(prev) = cache_mode {
+                        if prev != MountCacheMode::Always {
+                            bail!("conflicting mount cache options");
+                        }
+                    }
+                    cache_mode = Some(MountCacheMode::Always);
+                }
+                other => {
+                    bail!(
+                        "invalid mount option '{}': expected 'ro', 'rw', 'nocache', or 'cache=never|auto|always'",
+                        other
+                    );
+                }
+            }
+        }
+    }
+
     Ok(MountConfig {
         host_path: host.to_string(),
         guest_path: guest.to_string(),
-        read_only,
+        read_only: read_only.unwrap_or(true),
+        cache_mode,
     })
 }
 
 fn parse_mount_spec(s: &str) -> Result<MountConfig> {
     let parts: Vec<&str> = s.splitn(3, ':').collect();
     if parts.len() < 2 {
-        bail!("expected HOST:GUEST[:ro|rw] format (e.g. ./src:/workspace:rw)");
+        bail!("expected HOST:GUEST[:ro|rw][:nocache|cache=never|auto|always] format (e.g. ./src:/workspace:rw)");
     }
 
     let host_path = std::fs::canonicalize(parts[0])
@@ -957,9 +1036,9 @@ fn parse_mount_spec(s: &str) -> Result<MountConfig> {
         .to_string();
 
     let guest = parts[1];
-    let mode = parts.get(2).copied();
+    let opts = parts.get(2).copied();
 
-    parse_mount_parts(&host_path, guest, mode)
+    parse_mount_parts(&host_path, guest, opts)
 }
 
 fn validate_mounts(
@@ -1027,22 +1106,79 @@ fn validate_mounts_policy(
     Ok(())
 }
 
-/// Parse `--disk PATH[:ro|:rw]` (default mode: `rw`).
+/// Parse `--disk PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard]`
+/// (default mode: `rw`, `DiskCacheMode::Auto`, `discard: true`).
+///
+/// Options may be separated by `:` or `,` in any order after the path. Any colons
+/// in parent directory names (before the final `/`) are preserved untouched.
 pub(crate) fn parse_disk_spec(s: &str) -> Result<DiskConfig> {
-    let (path, read_only) = match s.rsplit_once(':') {
-        Some((p, mode)) if !mode.contains('/') => match mode {
-            "ro" => (p, true),
-            "rw" => (p, false),
-            other => bail!("invalid disk mode '{other}': expected 'ro' or 'rw'"),
-        },
-        _ => (s, false),
+    let base_start = s.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let (path, raw_opts) = match s[base_start..].find(':') {
+        Some(rel_colon) => {
+            let split_at = base_start + rel_colon;
+            (&s[..split_at], Some(&s[split_at + 1..]))
+        }
+        None => (s, None),
     };
     if path.is_empty() {
         bail!("disk path cannot be empty");
     }
+
+    let mut read_only: Option<bool> = None;
+    let mut cache_mode: Option<DiskCacheMode> = None;
+    let mut discard: Option<bool> = None;
+
+    if let Some(opts) = raw_opts {
+        for tok in opts.split([':', ',']) {
+            match tok {
+                "ro" => {
+                    if read_only == Some(false) {
+                        bail!("conflicting disk options: both 'ro' and 'rw' specified");
+                    }
+                    read_only = Some(true);
+                }
+                "rw" => {
+                    if read_only == Some(true) {
+                        bail!("conflicting disk options: both 'ro' and 'rw' specified");
+                    }
+                    read_only = Some(false);
+                }
+                "direct" => {
+                    if cache_mode == Some(DiskCacheMode::Cached) {
+                        bail!("conflicting disk cache options: both 'direct' and 'cached' specified");
+                    }
+                    cache_mode = Some(DiskCacheMode::Direct);
+                }
+                "cached" => {
+                    if cache_mode == Some(DiskCacheMode::Direct) {
+                        bail!("conflicting disk cache options: both 'direct' and 'cached' specified");
+                    }
+                    cache_mode = Some(DiskCacheMode::Cached);
+                }
+                "discard" => {
+                    if discard == Some(false) {
+                        bail!("conflicting disk options: both 'discard' and 'nodiscard' specified");
+                    }
+                    discard = Some(true);
+                }
+                "nodiscard" => {
+                    if discard == Some(true) {
+                        bail!("conflicting disk options: both 'discard' and 'nodiscard' specified");
+                    }
+                    discard = Some(false);
+                }
+                other => bail!(
+                    "invalid disk option '{other}': expected 'ro', 'rw', 'direct', 'cached', 'discard', or 'nodiscard'"
+                ),
+            }
+        }
+    }
+
     Ok(DiskConfig {
         path: path.to_string(),
-        read_only,
+        read_only: read_only.unwrap_or(false),
+        cache_mode: cache_mode.unwrap_or(DiskCacheMode::Auto),
+        discard: discard.unwrap_or(true),
     })
 }
 
@@ -1215,6 +1351,7 @@ mod tests {
     fn mount_defaults_to_read_only() {
         let mc = parse_mount_parts("/some/host", "/workspace", None).unwrap();
         assert!(mc.read_only);
+        assert_eq!(mc.cache_mode, None);
         assert_eq!(mc.guest_path, "/workspace");
     }
 
@@ -1222,12 +1359,49 @@ mod tests {
     fn mount_ro_suffix() {
         let mc = parse_mount_parts("/some/host", "/workspace", Some("ro")).unwrap();
         assert!(mc.read_only);
+        assert_eq!(mc.cache_mode, None);
     }
 
     #[test]
     fn mount_rw_suffix() {
         let mc = parse_mount_parts("/some/host", "/workspace", Some("rw")).unwrap();
         assert!(!mc.read_only);
+        assert_eq!(mc.cache_mode, None);
+    }
+
+    #[test]
+    fn mount_per_mount_cache_options_parse_and_validate() {
+        let m1 = parse_mount_parts("/host/logs", "/var/log/app", Some("rw:nocache")).unwrap();
+        assert!(!m1.read_only);
+        assert_eq!(m1.cache_mode, Some(MountCacheMode::Never));
+
+        let m2 = parse_mount_parts("/host/logs", "/var/log/app", Some("ro:cache=never")).unwrap();
+        assert!(m2.read_only);
+        assert_eq!(m2.cache_mode, Some(MountCacheMode::Never));
+
+        let m3 = parse_mount_parts("/host/db", "/var/lib/db", Some("rw:cache=auto")).unwrap();
+        assert!(!m3.read_only);
+        assert_eq!(m3.cache_mode, Some(MountCacheMode::Auto));
+
+        let m4 = parse_mount_parts("/host/ro", "/opt/data", Some("ro,cache=always")).unwrap();
+        assert!(m4.read_only);
+        assert_eq!(m4.cache_mode, Some(MountCacheMode::Always));
+
+        // Cache-only option keeps safe ro default
+        let m5 = parse_mount_parts("/host/bulk", "/mnt/bulk", Some("nocache")).unwrap();
+        assert!(m5.read_only);
+        assert_eq!(m5.cache_mode, Some(MountCacheMode::Never));
+
+        // Order-independent
+        let m6 = parse_mount_parts("/host/logs", "/var/log/app", Some("cache=never:rw")).unwrap();
+        assert!(!m6.read_only);
+        assert_eq!(m6.cache_mode, Some(MountCacheMode::Never));
+
+        // Reject conflicts and invalid tokens
+        assert!(parse_mount_parts("/host", "/guest", Some("ro:rw")).is_err());
+        assert!(parse_mount_parts("/host", "/guest", Some("nocache:cache=auto")).is_err());
+        assert!(parse_mount_parts("/host", "/guest", Some("cache=bogus")).is_err());
+        assert!(parse_mount_parts("/host", "/guest", Some("ro:")).is_err());
     }
 
     #[test]
@@ -1247,6 +1421,7 @@ mod tests {
             host_path: cwd.to_string_lossy().to_string(),
             guest_path: "/workspace".to_string(),
             read_only: false,
+            cache_mode: None,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, &cwd).unwrap_err();
         assert!(err.to_string().contains("--allow-host-writes"));
@@ -1259,6 +1434,7 @@ mod tests {
             host_path: cwd.to_string_lossy().to_string(),
             guest_path: "/workspace".to_string(),
             read_only: false,
+            cache_mode: None,
         }];
         assert!(validate_mounts_with_cwd(&mounts, true, &cwd).is_ok());
     }
@@ -1270,6 +1446,7 @@ mod tests {
             host_path: cwd.to_string_lossy().to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            cache_mode: None,
         }];
         assert!(validate_mounts_with_cwd(&mounts, false, &cwd).is_ok());
     }
@@ -1281,6 +1458,7 @@ mod tests {
             host_path: "/tmp".to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            cache_mode: None,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, cwd).unwrap_err();
         assert!(err
@@ -1295,6 +1473,7 @@ mod tests {
             host_path: "/".to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            cache_mode: None,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, cwd).unwrap_err();
         assert!(err.to_string().contains("mounting '/'"));
@@ -1312,6 +1491,7 @@ mod tests {
             host_path: "/usr".to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            cache_mode: None,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, std::path::Path::new("/")).unwrap_err();
         assert!(err.to_string().contains("current working directory is '/'"));
@@ -1360,17 +1540,44 @@ mod tests {
         let d1 = parse_disk_spec("/var/lib/hanzo/data.raw").unwrap();
         assert_eq!(d1.path, "/var/lib/hanzo/data.raw");
         assert!(!d1.read_only);
+        assert_eq!(d1.cache_mode, DiskCacheMode::Auto);
+        assert!(d1.discard);
 
         let d2 = parse_disk_spec("/var/lib/hanzo/data.raw:ro").unwrap();
         assert_eq!(d2.path, "/var/lib/hanzo/data.raw");
         assert!(d2.read_only);
+        assert_eq!(d2.cache_mode, DiskCacheMode::Auto);
+        assert!(d2.discard);
 
         let d3 = parse_disk_spec("/dev/nvme0n1p3:rw").unwrap();
         assert_eq!(d3.path, "/dev/nvme0n1p3");
         assert!(!d3.read_only);
+        assert_eq!(d3.cache_mode, DiskCacheMode::Auto);
+        assert!(d3.discard);
+
+        let d4 = parse_disk_spec("/var/lib/hanzo/sql.raw:rw:direct:discard").unwrap();
+        assert_eq!(d4.path, "/var/lib/hanzo/sql.raw");
+        assert!(!d4.read_only);
+        assert_eq!(d4.cache_mode, DiskCacheMode::Direct);
+        assert!(d4.discard);
+
+        let d5 = parse_disk_spec("/var/lib/hanzo/cache.raw:rw,cached,nodiscard").unwrap();
+        assert_eq!(d5.path, "/var/lib/hanzo/cache.raw");
+        assert!(!d5.read_only);
+        assert_eq!(d5.cache_mode, DiskCacheMode::Cached);
+        assert!(!d5.discard);
+
+        // Parent directory containing colons is preserved
+        let d6 = parse_disk_spec("/mnt/disk:0/datastore.raw:rw:direct").unwrap();
+        assert_eq!(d6.path, "/mnt/disk:0/datastore.raw");
+        assert!(!d6.read_only);
+        assert_eq!(d6.cache_mode, DiskCacheMode::Direct);
 
         assert!(parse_disk_spec(":ro").is_err());
         assert!(parse_disk_spec("/var/lib/hanzo/data.raw:bogus").is_err());
+        assert!(parse_disk_spec("/var/lib/hanzo/data.raw:ro:rw").is_err());
+        assert!(parse_disk_spec("/var/lib/hanzo/data.raw:direct:cached").is_err());
+        assert!(parse_disk_spec("/var/lib/hanzo/data.raw:discard:nodiscard").is_err());
     }
 
     #[test]
@@ -1396,6 +1603,7 @@ mod tests {
             host_path: "/var/lib/hanzo/tls".to_string(),
             guest_path: "/etc/hanzo/tls".to_string(),
             read_only: true,
+            cache_mode: None,
         }];
         let cwd = std::path::Path::new("/srv/app");
         assert!(validate_mounts_policy(&mounts, false, false, cwd).is_err());
@@ -1407,6 +1615,7 @@ mod tests {
             host_path: "/".to_string(),
             guest_path: "/host".to_string(),
             read_only: true,
+            cache_mode: None,
         }];
         assert!(validate_mounts_policy(&root_mount, false, true, cwd).is_err());
 
@@ -1415,6 +1624,7 @@ mod tests {
             host_path: "/var/lib/hanzo/data".to_string(),
             guest_path: "/var/lib/data".to_string(),
             read_only: false,
+            cache_mode: None,
         }];
         assert!(validate_mounts_policy(&rw_mount, false, true, cwd).is_err());
         assert!(validate_mounts_policy(&rw_mount, true, true, cwd).is_ok());
@@ -1507,5 +1717,78 @@ mod tests {
             proxy.guest_cidr.gateway_ip(),
             std::net::Ipv4Addr::new(172, 28, 40, 1)
         );
+    }
+
+    #[test]
+    fn plan_enables_balloon_by_default_and_honors_opt_out_and_size() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("Image");
+        let root = dir.path().join("rootfs.ext4");
+        std::fs::write(&kernel, "k").unwrap();
+        std::fs::write(&root, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        stamp::grant(root.to_str().unwrap()).unwrap();
+
+        let parse_vm = |extra: &[&str]| {
+            let mut argv = vec![
+                "hanzo-vm",
+                "run",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--rootfs",
+                root.to_str().unwrap(),
+                "--memory",
+                "2048",
+            ];
+            argv.extend_from_slice(extra);
+            argv.push("true");
+            let parsed = crate::cli::Cli::try_parse_from(argv).unwrap();
+            let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+                panic!("expected Run");
+            };
+            vm
+        };
+
+        // Default: enabled with size=0, deflate_on_oom=true, free_page_reporting=true
+        let p_default = plan(&parse_vm(&[]), &Config::default(), None).unwrap();
+        assert_eq!(
+            p_default.balloon,
+            Some(BalloonConfig {
+                size_bytes: 0,
+                deflate_on_oom: true,
+                free_page_reporting: true,
+            })
+        );
+
+        // Opt-out via --no-balloon
+        let p_off = plan(&parse_vm(&["--no-balloon"]), &Config::default(), None).unwrap();
+        assert_eq!(p_off.balloon, None);
+
+        // Opt-out via vm.json config
+        let cfg_off = Config {
+            balloon: Some(false),
+            ..Default::default()
+        };
+        let p_cfg_off = plan(&parse_vm(&[]), &cfg_off, None).unwrap();
+        assert_eq!(p_cfg_off.balloon, None);
+
+        // Custom --balloon-size
+        let p_sized = plan(
+            &parse_vm(&["--balloon-size", "512MiB"]),
+            &Config::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_sized.balloon.as_ref().unwrap().size_bytes, 512 * MIB);
+
+        // --balloon-size >= --memory is rejected
+        let err = plan(
+            &parse_vm(&["--balloon-size", "2GiB"]),
+            &Config::default(),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("--balloon-size"), "{err}");
     }
 }

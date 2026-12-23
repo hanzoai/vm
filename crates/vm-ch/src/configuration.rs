@@ -16,6 +16,23 @@ pub(crate) struct DiskConfig {
     pub path: String,
     pub read_only: bool,
     pub ephemeral: bool,
+    pub direct: bool,
+    pub sparse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BalloonConfig {
+    pub size: u64,
+    pub deflate_on_oom: bool,
+    pub free_page_reporting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountConfig {
+    pub tag: String,
+    pub host_path: String,
+    pub read_only: bool,
+    pub cache_mode: Option<String>,
 }
 
 #[derive(Clone)]
@@ -23,6 +40,7 @@ pub(crate) struct ConfigData {
     pub cpu_count: usize,
     pub nested_virt: bool,
     pub memory_size: u64,
+    pub balloon: Option<BalloonConfig>,
     pub kernel_path: String,
     pub initrd_path: Option<String>,
     pub command_line: String,
@@ -33,7 +51,7 @@ pub(crate) struct ConfigData {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
-    pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
+    pub mounts: Vec<MountConfig>,
 }
 
 pub struct VirtualMachineConfiguration {
@@ -47,6 +65,7 @@ impl VirtualMachineConfiguration {
                 cpu_count: cpus,
                 nested_virt: false,
                 memory_size: memory,
+                balloon: None,
                 kernel_path: boot_loader.kernel_path.clone(),
                 initrd_path: boot_loader.initrd_path.borrow().clone(),
                 command_line: boot_loader
@@ -104,6 +123,8 @@ impl VirtualMachineConfiguration {
                     path: path.to_string(),
                     read_only: device.get_read_only(),
                     ephemeral: device.get_ephemeral(),
+                    direct: device.get_direct(),
+                    sparse: device.get_sparse(),
                 });
             }
         }
@@ -129,10 +150,14 @@ impl VirtualMachineConfiguration {
 
     pub fn set_directory_sharing_devices(&self, devices: &[VirtioFileSystemDevice]) {
         let mut inner = self.inner.borrow_mut();
+        inner.mounts.clear();
         for dev in devices {
-            inner
-                .mounts
-                .push((dev.tag.clone(), dev.host_path.clone(), dev.read_only));
+            inner.mounts.push(MountConfig {
+                tag: dev.tag.clone(),
+                host_path: dev.host_path.clone(),
+                read_only: dev.read_only,
+                cache_mode: dev.cache_mode.clone(),
+            });
         }
     }
 
@@ -140,8 +165,13 @@ impl VirtualMachineConfiguration {
         // Entropy device is a no-op on KVM — /dev/urandom is available.
     }
 
-    pub fn set_memory_balloon_devices(&self, _devices: &[VirtioMemoryBalloonDevice]) {
-        // Memory balloon is not yet implemented for KVM.
+    pub fn set_memory_balloon_devices(&self, devices: &[VirtioMemoryBalloonDevice]) {
+        let mut inner = self.inner.borrow_mut();
+        inner.balloon = devices.first().map(|b| BalloonConfig {
+            size: b.size,
+            deflate_on_oom: b.deflate_on_oom,
+            free_page_reporting: b.free_page_reporting,
+        });
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -154,6 +184,14 @@ impl VirtualMachineConfiguration {
         }
         if inner.cpu_count == 0 {
             return Err(VzError::new("CPU count must be > 0"));
+        }
+        if let Some(ref balloon) = inner.balloon {
+            if balloon.size >= inner.memory_size {
+                return Err(VzError::new(format!(
+                    "balloon size ({} bytes) must be smaller than memory size ({} bytes)",
+                    balloon.size, inner.memory_size
+                )));
+            }
         }
         Ok(())
     }

@@ -90,6 +90,12 @@ impl DiskImageAttachment {
             Ok(DiskImageAttachment { inner })
         }
     }
+
+    /// API parity with Linux `vm-ch` (`sparse` / discard). Apple Virtualization.framework
+    /// handles sparse APFS files automatically.
+    pub fn with_sparse(self, _sparse: bool) -> Self {
+        self
+    }
 }
 
 impl StorageAttachment for DiskImageAttachment {
