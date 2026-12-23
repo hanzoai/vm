@@ -1,27 +1,38 @@
 //! End-to-end native binary ZAP CRI (`RuntimeService` + `ImageService`) tests.
 //!
 //! Exercises all 19 Kubelet CRI operations over real `ZAP\x01` binary framing on
-//! `zap+unix://` (zero `ttrpc`, zero `protobuf`, zero `containerd`).
+//! `zap+unix://` (zero `ttrpc`, zero `protobuf`, zero `containerd`), plus real
+//! OCI Distribution v2 pulls (Bearer auth + multi-arch index + whiteouts + image
+//! defaults + K8s bind mounts) and CNI plugin chaining (`ADD` + reverse `DEL`).
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use hanzo_container::cri::oci::current_oci_arch;
 use hanzo_container::{
-    bind_unix_socket, format_zap_unix_address, serve_zap_unix_listener, CriContainerConfig,
-    CriContainerFilter, CriContainerMetadata, CriContainerState, CriImageFilter, CriImageSpec,
-    CriKeyValue, CriLinuxContainerConfig, CriLinuxPodSandboxConfig, CriLinuxResources,
-    CriPodSandboxConfig, CriPodSandboxFilter, CriPodSandboxMetadata, CriPodSandboxState, RpcCode,
-    RuntimeConfig, RuntimeManager, TaskRpcRequest, TaskRpcResult, TaskService, VmAssets,
-    ZapOpcode, ZapUnixClient, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, RUNTIME_TYPE,
+    bind_unix_socket, format_zap_unix_address, serve_zap_unix_listener, CniManager, CriAuthConfig,
+    CriContainerConfig, CriContainerFilter, CriContainerMetadata, CriContainerState,
+    CriImageFilter, CriImageSpec, CriKeyValue, CriLinuxContainerConfig, CriLinuxPodSandboxConfig,
+    CriLinuxResources, CriMount, CriPodSandboxConfig, CriPodSandboxFilter, CriPodSandboxMetadata,
+    CriPodSandboxState, CriService, OciSpec, RpcCode, RuntimeConfig, RuntimeManager,
+    TaskRpcRequest, TaskRpcResult, TaskService, VmAssets, ZapOpcode, ZapUnixClient,
+    CRI_API_VERSION, CRI_RUNTIME_API_VERSION, RUNTIME_TYPE,
 };
+use sha2::{Digest, Sha256};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_hanzo-container")
 }
 
-fn simulated_service(state_dir: &std::path::Path) -> Arc<TaskService> {
+fn simulated_runtime(state_dir: &std::path::Path) -> Arc<RuntimeManager> {
     let cfg = RuntimeConfig {
         assets: VmAssets {
             kernel_path: state_dir.join("sim-Image"),
@@ -33,8 +44,32 @@ fn simulated_service(state_dir: &std::path::Path) -> Arc<TaskService> {
         digest_cache_path: None,
         ..Default::default()
     };
-    let rt = Arc::new(RuntimeManager::simulated(cfg));
-    Arc::new(TaskService::with_state_dir(rt, state_dir.to_path_buf()))
+    Arc::new(RuntimeManager::simulated(cfg))
+}
+
+fn simulated_service(state_dir: &std::path::Path) -> Arc<TaskService> {
+    Arc::new(TaskService::with_state_dir(
+        simulated_runtime(state_dir),
+        state_dir.to_path_buf(),
+    ))
+}
+
+fn build_gzip_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        for (path, data) in entries {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, *path, *data).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar_buf).unwrap();
+    gz.finish().unwrap()
 }
 
 #[test]
@@ -86,11 +121,11 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
         other => panic!("unexpected CriStatus result: {other:?}"),
     }
 
-    // 3. CriPullImage + CriListImages + CriImageStatus + CriImageFsInfo
+    // 3. CriPullImage (explicit offline oci-local://) + CriListImages + CriImageStatus + CriImageFsInfo
     let pull_resp = client
         .call(&TaskRpcRequest::CriPullImage {
             image: CriImageSpec {
-                image: "busybox:1.36".into(),
+                image: "oci-local://busybox:1.36".into(),
                 annotations: BTreeMap::new(),
             },
             auth: None,
@@ -362,7 +397,6 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
         RpcCode::Ok
     );
 
-    // Verify clean removal
     match client
         .call(&TaskRpcRequest::CriListImages { filter: None })
         .unwrap()
@@ -372,7 +406,6 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
         other => panic!("unexpected CriListImages after remove: {other:?}"),
     }
 
-    // Clean shutdown
     assert_eq!(
         client
             .call(&TaskRpcRequest::Shutdown {
@@ -384,6 +417,400 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
         RpcCode::Ok
     );
     handle.join().unwrap();
+}
+
+#[test]
+fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
+    let layer1 = build_gzip_tar(&[
+        ("app/config.yaml", b"mode: old\n"),
+        ("app/deleted.txt", b"must-vanish\n"),
+        ("bin/demo", b"#!/bin/sh\necho ok\n"),
+    ]);
+    let layer1_dig = format!("sha256:{:x}", Sha256::digest(&layer1));
+
+    let layer2 = build_gzip_tar(&[
+        ("app/config.yaml", b"mode: live\n"),
+        ("app/.wh.deleted.txt", b""),
+    ]);
+    let layer2_dig = format!("sha256:{:x}", Sha256::digest(&layer2));
+
+    let arch = current_oci_arch();
+    let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+        "architecture": arch,
+        "os": "linux",
+        "config": {
+            "Entrypoint": ["/bin/demo"],
+            "Cmd": ["--port", "8080"],
+            "Env": ["PATH=/bin:/usr/bin", "APP_MODE=from-image", "KEEP=yes"],
+            "WorkingDir": "/app",
+            "User": "1001:1001"
+        }
+    }))
+    .unwrap();
+    let cfg_dig = format!("sha256:{:x}", Sha256::digest(&cfg_bytes));
+
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": cfg_dig,
+            "size": cfg_bytes.len()
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer1_dig,
+                "size": layer1.len()
+            },
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer2_dig,
+                "size": layer2.len()
+            }
+        ]
+    }))
+    .unwrap();
+    let manifest_dig = format!("sha256:{:x}", Sha256::digest(&manifest_bytes));
+
+    let index_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": manifest_dig,
+            "size": manifest_bytes.len(),
+            "platform": { "architecture": arch, "os": "linux" }
+        }]
+    }))
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reg_addr = listener.local_addr().unwrap();
+    let token_val = "cri-e2e-bearer-tok";
+    let expected_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("z:pass123")
+    );
+
+    let m_dig = manifest_dig.clone();
+    let c_dig = cfg_dig.clone();
+    let l1_d = layer1_dig.clone();
+    let l2_d = layer2_dig.clone();
+
+    let reg_thread = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            let mut auth_hdr = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("authorization") {
+                        auth_hdr = v.trim().to_string();
+                    }
+                }
+            }
+            let mut s = stream;
+            if path.starts_with("/auth/token") {
+                assert_eq!(auth_hdr, expected_basic);
+                let body = format!(r#"{{"access_token":"{token_val}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                continue;
+            }
+            if auth_hdr != format!("Bearer {token_val}") {
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{reg_addr}/auth/token\",service=\"test-reg\",scope=\"repository:hanzo/api:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+                continue;
+            }
+            let (ct, body): (&str, &[u8]) = if path == "/v2/hanzo/api/manifests/v2" {
+                ("application/vnd.oci.image.index.v1+json", &index_bytes)
+            } else if path == format!("/v2/hanzo/api/manifests/{m_dig}") {
+                ("application/vnd.oci.image.manifest.v1+json", &manifest_bytes)
+            } else if path == format!("/v2/hanzo/api/blobs/{c_dig}") {
+                ("application/vnd.oci.image.config.v1+json", &cfg_bytes)
+            } else if path == format!("/v2/hanzo/api/blobs/{l1_d}") {
+                ("application/vnd.oci.image.layer.v1.tar+gzip", &layer1)
+            } else if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
+                ("application/vnd.oci.image.layer.v1.tar+gzip", &layer2)
+            } else {
+                let _ = s.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(body);
+            if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
+                break;
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_data = tmp.path().join("host-vol");
+    fs::create_dir_all(&host_data).unwrap();
+
+    let cri = CriService::with_cni(
+        simulated_runtime(tmp.path()),
+        tmp.path().to_path_buf(),
+        CniManager::new(
+            tmp.path().join("no-cni"),
+            Vec::new(),
+            tmp.path().join("netns"),
+        ),
+    );
+
+    let img_ref_str = format!("{reg_addr}/hanzo/api:v2");
+    let pulled = cri
+        .pull_image(
+            CriImageSpec {
+                image: img_ref_str.clone(),
+                annotations: BTreeMap::new(),
+            },
+            Some(CriAuthConfig {
+                username: "z".into(),
+                password: "pass123".into(),
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    reg_thread.join().unwrap();
+
+    let pulled_id = match pulled {
+        TaskRpcResult::CriPullImage(r) => r.image_ref,
+        other => panic!("unexpected pull result: {other:?}"),
+    };
+    assert_eq!(pulled_id, cfg_dig);
+
+    let sb_id = match cri
+        .run_pod_sandbox(
+            CriPodSandboxConfig {
+                metadata: CriPodSandboxMetadata {
+                    name: "api-pod".into(),
+                    uid: "u-api".into(),
+                    namespace: "default".into(),
+                    attempt: 0,
+                },
+                ..Default::default()
+            },
+            RUNTIME_TYPE.into(),
+        )
+        .unwrap()
+    {
+        TaskRpcResult::CriRunPodSandbox(r) => r.pod_sandbox_id,
+        other => panic!("unexpected sandbox result: {other:?}"),
+    };
+
+    // Create container omitting command/args/working_dir so OCI image defaults apply,
+    // overriding APP_MODE env and attaching a K8s bind mount.
+    let ctr_id = match cri
+        .create_container(
+            sb_id.clone(),
+            CriContainerConfig {
+                metadata: CriContainerMetadata {
+                    name: "api".into(),
+                    attempt: 0,
+                },
+                image: CriImageSpec {
+                    image: img_ref_str,
+                    annotations: BTreeMap::new(),
+                },
+                envs: vec![CriKeyValue {
+                    key: "APP_MODE".into(),
+                    value: "from-pod".into(),
+                }],
+                mounts: vec![CriMount {
+                    container_path: "/data".into(),
+                    host_path: host_data.display().to_string(),
+                    readonly: true,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    {
+        TaskRpcResult::CriCreateContainer(r) => r.container_id,
+        other => panic!("unexpected create container result: {other:?}"),
+    };
+
+    let bundle_dir = cri.container_bundle_dir(&ctr_id).unwrap();
+    // Verify container rootfs was populated from pulled OCI layers with whiteouts applied!
+    assert_eq!(
+        fs::read_to_string(bundle_dir.join("rootfs/app/config.yaml")).unwrap(),
+        "mode: live\n"
+    );
+    assert!(!bundle_dir.join("rootfs/app/deleted.txt").exists());
+    assert!(bundle_dir.join("rootfs/bin/demo").is_file());
+
+    // Verify OCI config.json picked up image Entrypoint + Cmd + Env + WorkingDir + User + Mounts!
+    let spec: OciSpec =
+        serde_json::from_slice(&fs::read(bundle_dir.join("config.json")).unwrap()).unwrap();
+    let proc = spec.process.unwrap();
+    assert_eq!(proc.args, vec!["/bin/demo", "--port", "8080"]);
+    assert_eq!(proc.cwd, "/app");
+    assert_eq!(proc.user.uid, 1001);
+    assert_eq!(proc.user.gid, 1001);
+    assert!(proc.env.contains(&"KEEP=yes".to_string()));
+    assert!(proc.env.contains(&"APP_MODE=from-pod".to_string()));
+    assert!(!proc.env.contains(&"APP_MODE=from-image".to_string()));
+    assert_eq!(spec.mounts.len(), 1);
+    assert_eq!(spec.mounts[0].destination, "/data");
+    assert_eq!(spec.mounts[0].source, host_data.display().to_string());
+    assert!(spec.mounts[0].options.contains(&"ro".to_string()));
+
+    cri.remove_pod_sandbox(&sb_id).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn zap_cri_cni_add_del_plugin_chain_and_pod_ip_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let conf_dir = tmp.path().join("cni-net.d");
+    let bin_dir = tmp.path().join("cni-bin");
+    let netns_dir = tmp.path().join("cni-netns");
+    let trace_file = tmp.path().join("cni.trace");
+    fs::create_dir_all(&conf_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let p1 = bin_dir.join("hanzo-bridge");
+    fs::write(
+        &p1,
+        format!(
+            "#!/bin/sh\nset -e\ncat > /dev/null\necho \"bridge:$CNI_COMMAND\" >> \"{}\"\nif [ \"$CNI_COMMAND\" = \"ADD\" ]; then\n  printf '{{\"cniVersion\":\"1.0.0\",\"ips\":[{{\"address\":\"10.42.1.23/24\",\"gateway\":\"10.42.1.1\"}},{{\"address\":\"fd00:42::23/64\"}}]}}'\nfi\n",
+            trace_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&p1, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let p2 = bin_dir.join("hanzo-firewall");
+    fs::write(
+        &p2,
+        format!(
+            "#!/bin/sh\nset -e\nSTDIN=$(cat)\necho \"firewall:$CNI_COMMAND\" >> \"{}\"\nif [ \"$CNI_COMMAND\" = \"ADD\" ]; then\n  echo \"$STDIN\" | grep -q '\"prevResult\"'\n  printf '{{\"cniVersion\":\"1.0.0\",\"ips\":[{{\"address\":\"10.42.1.23/24\",\"gateway\":\"10.42.1.1\"}},{{\"address\":\"fd00:42::23/64\"}}]}}'\nfi\n",
+            trace_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&p2, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        conf_dir.join("10-hanzo.conflist"),
+        serde_json::to_vec(&serde_json::json!({
+            "cniVersion": "1.0.0",
+            "name": "hanzo-cluster",
+            "plugins": [
+                { "type": "hanzo-bridge", "bridge": "cni0" },
+                { "type": "hanzo-firewall" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cri = CriService::with_cni(
+        simulated_runtime(tmp.path()),
+        tmp.path().to_path_buf(),
+        CniManager::new(conf_dir, vec![bin_dir], netns_dir),
+    );
+
+    let sb_id = match cri
+        .run_pod_sandbox(
+            CriPodSandboxConfig {
+                metadata: CriPodSandboxMetadata {
+                    name: "net-pod".into(),
+                    uid: "uid-net".into(),
+                    namespace: "kube-system".into(),
+                    attempt: 0,
+                },
+                ..Default::default()
+            },
+            RUNTIME_TYPE.into(),
+        )
+        .unwrap()
+    {
+        TaskRpcResult::CriRunPodSandbox(r) => r.pod_sandbox_id,
+        other => panic!("unexpected sandbox result: {other:?}"),
+    };
+
+    match cri.pod_sandbox_status(&sb_id, false).unwrap() {
+        TaskRpcResult::CriPodSandboxStatus(st) => {
+            assert_eq!(st.status.network.ip, "10.42.1.23");
+            assert_eq!(st.status.network.additional_ips, vec!["fd00:42::23"]);
+        }
+        other => panic!("unexpected sandbox status: {other:?}"),
+    }
+
+    cri.stop_pod_sandbox(&sb_id).unwrap();
+    cri.remove_pod_sandbox(&sb_id).unwrap();
+
+    // Also verify host_network=true skips CNI completely.
+    let host_sb = match cri
+        .run_pod_sandbox(
+            CriPodSandboxConfig {
+                metadata: CriPodSandboxMetadata {
+                    name: "host-pod".into(),
+                    uid: "uid-host".into(),
+                    namespace: "kube-system".into(),
+                    attempt: 0,
+                },
+                linux: Some(CriLinuxPodSandboxConfig {
+                    host_network: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            RUNTIME_TYPE.into(),
+        )
+        .unwrap()
+    {
+        TaskRpcResult::CriRunPodSandbox(r) => r.pod_sandbox_id,
+        other => panic!("unexpected host sandbox result: {other:?}"),
+    };
+    match cri.pod_sandbox_status(&host_sb, false).unwrap() {
+        TaskRpcResult::CriPodSandboxStatus(st) => assert!(st.status.network.ip.is_empty()),
+        other => panic!("unexpected host sandbox status: {other:?}"),
+    }
+    cri.remove_pod_sandbox(&host_sb).unwrap();
+
+    let events: Vec<String> = fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "bridge:ADD",
+            "firewall:ADD",
+            "firewall:DEL",
+            "bridge:DEL",
+        ]
+    );
 }
 
 #[test]
@@ -416,11 +843,13 @@ fn zap_cri_opcodes_roundtrip_and_cli_accepts_zap_unix_scheme() {
         if let Ok(c) = ZapUnixClient::connect_address(&zap_uri) {
             break c;
         }
-        assert!(Instant::now() < deadline, "hanzo-container serve did not bind {zap_uri}");
+        assert!(
+            Instant::now() < deadline,
+            "hanzo-container serve did not bind {zap_uri}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    // Also verify a second concurrent connection works while `client` stays open.
     let mut client2 = ZapUnixClient::connect_address(&zap_uri).unwrap();
     let v1 = client
         .call(&TaskRpcRequest::CriVersion {
@@ -439,5 +868,8 @@ fn zap_cri_opcodes_roundtrip_and_cli_accepts_zap_unix_scheme() {
         now: true,
     });
     let status = child.wait().unwrap();
-    assert!(status.success(), "hanzo-container serve exited with {status}");
+    assert!(
+        status.success(),
+        "hanzo-container serve exited with {status}"
+    );
 }

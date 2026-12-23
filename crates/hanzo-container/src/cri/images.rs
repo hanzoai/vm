@@ -1,4 +1,9 @@
 //! Local persistent OCI image store backing ZAP CRI `ImageService` operations.
+//!
+//! Pulls real OCI Distribution v2 images via [`crate::cri::oci::pull_oci_image`],
+//! unpacks layers into `<images_dir>/<short_hex>/rootfs`, persists parsed
+//! [`OciImageConfig`] in `config.json`, and supports an explicit `oci-local://`
+//! offline scheme for deterministic local/air-gapped tests.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,12 +13,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 
+use crate::cri::oci::{parse_image_ref, pull_oci_image, OciImageConfig};
 use crate::cri::types::{
     CriAuthConfig, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
     CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriListImagesResult,
     CriPodSandboxConfig, CriPullImageResult,
 };
 use crate::protocol::RUNTIME_TYPE;
+
+/// Explicit offline/local image scheme (`oci-local://<repo>[:<tag>]`) that skips network pull.
+pub const OCI_LOCAL_SCHEME: &str = "oci-local://";
 
 fn now_unix_ns() -> i64 {
     SystemTime::now()
@@ -22,7 +31,7 @@ fn now_unix_ns() -> i64 {
         .as_nanos() as i64
 }
 
-/// Thread-safe local image metadata and content store for `hanzo-vm` CRI.
+/// Thread-safe local image metadata and unpacked rootfs store for `hanzo-vm` CRI.
 pub struct ImageStore {
     images_dir: PathBuf,
     images: Mutex<BTreeMap<String, CriImage>>,
@@ -50,6 +59,30 @@ impl ImageStore {
             .find(|img| image_matches(img, query))
             .map(|img| img.id.clone())
             .unwrap_or_else(|| normalize_image_ref(query))
+    }
+
+    /// Return the unpacked rootfs directory (`<images_dir>/<short_hex>/rootfs`) for a pulled image.
+    pub fn rootfs_dir(&self, query: &str) -> Option<PathBuf> {
+        let dir = self.image_dir(query)?;
+        let rootfs = dir.join("rootfs");
+        rootfs.is_dir().then_some(rootfs)
+    }
+
+    /// Return the parsed [`OciImageConfig`] (`<images_dir>/<short_hex>/config.json`) for a pulled image.
+    pub fn image_config(&self, query: &str) -> Option<OciImageConfig> {
+        let dir = self.image_dir(query)?;
+        let raw = std::fs::read(dir.join("config.json")).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn image_dir(&self, query: &str) -> Option<PathBuf> {
+        let map = self.images.lock().unwrap();
+        let img = map.values().find(|img| image_matches(img, query))?;
+        let hex = img.id.strip_prefix("sha256:")?;
+        if hex.len() < 24 {
+            return None;
+        }
+        Some(self.images_dir.join(&hex[..24]))
     }
 
     pub fn list(&self, filter: Option<CriImageFilter>) -> Result<CriListImagesResult> {
@@ -87,17 +120,86 @@ impl ImageStore {
     pub fn pull(
         &self,
         image: CriImageSpec,
-        _auth: Option<CriAuthConfig>,
+        auth: Option<CriAuthConfig>,
         _sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<CriPullImageResult> {
         let raw_ref = image.image.trim();
         ensure!(!raw_ref.is_empty(), "image reference must not be empty");
+
+        // Explicit offline/local fallback (`oci-local://...`) for deterministic air-gapped tests.
+        if let Some(local_name) = raw_ref.strip_prefix(OCI_LOCAL_SCHEME) {
+            return self.pull_local_offline(local_name, image.annotations);
+        }
+
         let normalized = normalize_image_ref(raw_ref);
+
+        // Return cached image immediately if already pulled AND unpacked on disk.
+        {
+            let map = self.images.lock().unwrap();
+            if let Some(existing) = map
+                .values()
+                .find(|img| image_matches(img, raw_ref) || image_matches(img, &normalized))
+            {
+                let has_rootfs = existing
+                    .id
+                    .strip_prefix("sha256:")
+                    .filter(|h| h.len() >= 24)
+                    .is_some_and(|h| self.images_dir.join(&h[..24]).join("rootfs").is_dir());
+                if has_rootfs {
+                    return Ok(CriPullImageResult {
+                        image_ref: existing.id.clone(),
+                    });
+                }
+            }
+        }
+
+        // Perform real OCI Distribution v2 pull outside the index lock.
+        let pulled = pull_oci_image(&self.images_dir, raw_ref, auth.as_ref())?;
+        let repo_digest = format!("{}@{}", pulled.display_repo, pulled.manifest_digest);
+
+        let mut map = self.images.lock().unwrap();
+        let entry = map
+            .entry(pulled.image_id.clone())
+            .or_insert_with(|| CriImage {
+                id: pulled.image_id.clone(),
+                repo_tags: Vec::new(),
+                repo_digests: Vec::new(),
+                size: pulled.size_bytes,
+                uid: None,
+                username: String::new(),
+                spec: Some(CriImageSpec {
+                    image: pulled.normalized_ref.clone(),
+                    annotations: image.annotations.clone(),
+                }),
+                pinned: false,
+            });
+        if !entry.repo_tags.iter().any(|t| t == &pulled.normalized_ref) {
+            entry.repo_tags.push(pulled.normalized_ref.clone());
+        }
+        if !entry.repo_digests.iter().any(|d| d == &repo_digest) {
+            entry.repo_digests.push(repo_digest);
+        }
+        entry.size = pulled.size_bytes;
+        save_image_index(&self.images_dir.join("index.json"), &map)?;
+
+        Ok(CriPullImageResult {
+            image_ref: pulled.image_id,
+        })
+    }
+
+    fn pull_local_offline(
+        &self,
+        local_name: &str,
+        annotations: BTreeMap<String, String>,
+    ) -> Result<CriPullImageResult> {
+        let trimmed = local_name.trim();
+        ensure!(!trimmed.is_empty(), "oci-local:// image name must not be empty");
+        let normalized = normalize_image_ref(trimmed);
 
         let mut map = self.images.lock().unwrap();
         if let Some(existing) = map
             .values()
-            .find(|img| image_matches(img, raw_ref) || image_matches(img, &normalized))
+            .find(|img| image_matches(img, trimmed) || image_matches(img, &normalized))
         {
             return Ok(CriPullImageResult {
                 image_ref: existing.id.clone(),
@@ -115,7 +217,7 @@ impl ImageStore {
         let repo_digest = format!("{repo}@{image_id}");
 
         let img_dir = self.images_dir.join(&hex[..24]);
-        std::fs::create_dir_all(&img_dir)?;
+        std::fs::create_dir_all(img_dir.join("rootfs"))?;
         let manifest_bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -123,19 +225,22 @@ impl ImageStore {
             "reference": normalized,
             "digest": repo_digest,
             "runtime": RUNTIME_TYPE,
+            "offline": true,
         }))?;
         std::fs::write(img_dir.join("manifest.json"), &manifest_bytes)?;
+        let cfg_bytes = serde_json::to_vec_pretty(&OciImageConfig::default())?;
+        std::fs::write(img_dir.join("config.json"), &cfg_bytes)?;
 
         let record = CriImage {
             id: image_id.clone(),
             repo_tags: vec![normalized.clone()],
             repo_digests: vec![repo_digest],
-            size: manifest_bytes.len() as u64,
+            size: (manifest_bytes.len() + cfg_bytes.len()) as u64,
             uid: None,
             username: String::new(),
             spec: Some(CriImageSpec {
                 image: normalized,
-                annotations: image.annotations,
+                annotations,
             }),
             pinned: false,
         };
@@ -185,30 +290,24 @@ impl ImageStore {
 }
 
 pub fn normalize_image_ref(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw
+        .trim()
+        .strip_prefix(OCI_LOCAL_SCHEME)
+        .unwrap_or_else(|| raw.trim());
     if trimmed.is_empty() || trimmed.starts_with("sha256:") {
         return trimmed.to_string();
     }
-    let with_registry = if !trimmed.contains('/') {
-        format!("docker.io/library/{trimmed}")
-    } else {
-        let first = trimmed.split('/').next().unwrap_or("");
-        if first.contains('.') || first.contains(':') || first == "localhost" {
-            trimmed.to_string()
-        } else {
-            format!("docker.io/{trimmed}")
-        }
-    };
-    let last_segment = with_registry.rsplit('/').next().unwrap_or("");
-    if last_segment.contains(':') || last_segment.contains('@') {
-        with_registry
-    } else {
-        format!("{with_registry}:latest")
+    if let Ok(parsed) = parse_image_ref(trimmed) {
+        return parsed.display_normalized();
     }
+    trimmed.to_string()
 }
 
 fn image_matches(img: &CriImage, query: &str) -> bool {
-    let q = query.trim();
+    let q = query
+        .trim()
+        .strip_prefix(OCI_LOCAL_SCHEME)
+        .unwrap_or_else(|| query.trim());
     if q.is_empty() {
         return true;
     }

@@ -1,0 +1,643 @@
+//! Real CNI plugin networking (`ADD` / `DEL`) and Linux netns lifecycle for `hanzo-vm` CRI.
+//!
+//! Zero `containerd`, zero `unsafe`. Supports standard CNI `.conflist` and `.conf` configs
+//! in `/etc/cni/net.d` (or `HANZO_CNI_CONF_DIR`) and CNI plugin binaries in `/opt/cni/bin`
+//! (or `HANZO_CNI_BIN_DIR`), piping `prevResult` through chained plugins and executing
+//! reverse-order `DEL` on sandbox stop/remove.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
+
+use crate::cri::types::CriPodSandboxNetworkStatus;
+
+/// Default CNI configuration directory.
+pub const DEFAULT_CNI_CONF_DIR: &str = "/etc/cni/net.d";
+/// Default CNI plugin binary directory.
+pub const DEFAULT_CNI_BIN_DIR: &str = "/opt/cni/bin";
+/// Default Linux named network namespace directory.
+pub const DEFAULT_NETNS_DIR: &str = "/var/run/netns";
+/// Default container network interface name.
+pub const DEFAULT_CNI_IFNAME: &str = "eth0";
+
+/// Parsed CNI network configuration (`.conflist` or single-plugin `.conf`).
+#[derive(Debug, Clone)]
+pub struct CniConfig {
+    pub cni_version: String,
+    pub name: String,
+    pub source_path: PathBuf,
+    pub plugins: Vec<Value>,
+}
+
+/// Managed network namespace handle for a Pod sandbox.
+#[derive(Debug, Clone)]
+pub struct ManagedNetns {
+    pub name: String,
+    pub path: PathBuf,
+    pub managed_by_ip: bool,
+}
+
+impl ManagedNetns {
+    /// True if `path` resides inside a standard host CNI netns directory accepted by `netns.rs`.
+    pub fn is_approved_host_netns(&self) -> bool {
+        let s = self.path.to_string_lossy();
+        s.starts_with("/var/run/netns/")
+            || s.starts_with("/run/netns/")
+            || s.starts_with("/run/cni/")
+            || s.starts_with("/var/run/cni/")
+    }
+}
+
+/// Active CNI attachment stored on a sandbox record for reverse-order `DEL` teardown.
+#[derive(Debug, Clone)]
+pub struct CniAttachment {
+    pub sandbox_id: String,
+    pub pod_name: String,
+    pub pod_namespace: String,
+    pub config: CniConfig,
+    pub netns: ManagedNetns,
+    pub network: CriPodSandboxNetworkStatus,
+    pub last_result: Option<Value>,
+}
+
+/// CNI plugin executor and netns manager.
+#[derive(Debug, Clone)]
+pub struct CniManager {
+    conf_dir: PathBuf,
+    bin_dirs: Vec<PathBuf>,
+    preferred_netns_dir: PathBuf,
+    fallback_netns_dir: PathBuf,
+}
+
+impl CniManager {
+    /// Zero-config CNI manager reading `HANZO_CNI_CONF_DIR` / `HANZO_CNI_BIN_DIR`
+    /// with standard Kubernetes defaults (`/etc/cni/net.d` and `/opt/cni/bin`).
+    pub fn from_env(state_dir: &Path) -> Self {
+        let conf_dir = std::env::var("HANZO_CNI_CONF_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CNI_CONF_DIR));
+        let bin_raw = std::env::var("HANZO_CNI_BIN_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CNI_BIN_DIR.to_string());
+        let bin_dirs = bin_raw
+            .split(':')
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        Self {
+            conf_dir,
+            bin_dirs,
+            preferred_netns_dir: PathBuf::from(DEFAULT_NETNS_DIR),
+            fallback_netns_dir: state_dir.join("netns"),
+        }
+    }
+
+    /// Explicit constructor for deterministic tests and custom deployments.
+    pub fn new(conf_dir: PathBuf, bin_dirs: Vec<PathBuf>, netns_dir: PathBuf) -> Self {
+        Self {
+            conf_dir,
+            bin_dirs,
+            preferred_netns_dir: netns_dir.clone(),
+            fallback_netns_dir: netns_dir,
+        }
+    }
+
+    /// Discover the lexicographically first `.conflist`, `.conf`, or `.json` CNI config.
+    pub fn load_config(&self) -> Result<Option<CniConfig>> {
+        if !self.conf_dir.is_dir() {
+            tracing::debug!(
+                conf_dir = %self.conf_dir.display(),
+                "CNI config dir not present; skipping CNI network setup"
+            );
+            return Ok(None);
+        }
+
+        let mut candidates: Vec<PathBuf> = fs::read_dir(&self.conf_dir)
+            .with_context(|| format!("reading CNI conf dir {}", self.conf_dir.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && matches!(
+                        p.extension().and_then(|e| e.to_str()),
+                        Some("conflist" | "conf" | "json")
+                    )
+            })
+            .collect();
+        candidates.sort();
+
+        let Some(path) = candidates.into_iter().next() else {
+            tracing::debug!(
+                conf_dir = %self.conf_dir.display(),
+                "no CNI .conflist/.conf files found; skipping CNI network setup"
+            );
+            return Ok(None);
+        };
+
+        let raw = fs::read(&path)
+            .with_context(|| format!("reading CNI config {}", path.display()))?;
+        let val: Value = serde_json::from_slice(&raw)
+            .with_context(|| format!("parsing CNI config {}", path.display()))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("CNI config {} must be a JSON object", path.display()))?;
+
+        let cni_version = obj
+            .get("cniVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("1.0.0")
+            .to_string();
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("hanzo-cni")
+            .to_string();
+
+        let plugins = if let Some(arr) = obj.get("plugins").and_then(Value::as_array) {
+            ensure!(
+                !arr.is_empty(),
+                "CNI conflist {} has empty plugins array",
+                path.display()
+            );
+            arr.clone()
+        } else {
+            ensure!(
+                obj.get("type").and_then(Value::as_str).is_some(),
+                "CNI conf {} missing 'type' field",
+                path.display()
+            );
+            vec![val]
+        };
+
+        Ok(Some(CniConfig {
+            cni_version,
+            name,
+            source_path: path,
+            plugins,
+        }))
+    }
+
+    /// Create a dedicated netns and run CNI `ADD` sequentially for all plugins.
+    ///
+    /// Returns `Ok(None)` when `host_network` is true or when no CNI config exists.
+    pub fn setup_sandbox(
+        &self,
+        sandbox_id: &str,
+        pod_name: &str,
+        pod_namespace: &str,
+        host_network: bool,
+    ) -> Result<Option<CniAttachment>> {
+        if host_network {
+            tracing::debug!(sandbox_id, "host_network=true; skipping CNI ADD");
+            return Ok(None);
+        }
+        let Some(config) = self.load_config()? else {
+            return Ok(None);
+        };
+
+        let netns = create_netns(
+            sandbox_id,
+            &self.preferred_netns_dir,
+            &self.fallback_netns_dir,
+        )?;
+        let cni_args = format_cni_args(sandbox_id, pod_name, pod_namespace);
+
+        let mut prev_result: Option<Value> = None;
+        let mut added_count = 0usize;
+
+        for (idx, plugin) in config.plugins.iter().enumerate() {
+            let stdin_payload = build_plugin_stdin(&config, plugin, prev_result.as_ref())?;
+            let plugin_type = plugin_type_name(plugin)?;
+            match self.exec_plugin(
+                "ADD",
+                &plugin_type,
+                sandbox_id,
+                &netns.path,
+                &cni_args,
+                &stdin_payload,
+            ) {
+                Ok(stdout) => {
+                    added_count = idx + 1;
+                    if !stdout.trim().is_empty() {
+                        let parsed: Value = serde_json::from_str(&stdout).with_context(|| {
+                            format!("parsing CNI ADD JSON result from plugin '{plugin_type}'")
+                        })?;
+                        prev_result = Some(parsed);
+                    }
+                }
+                Err(err) => {
+                    for rev_idx in (0..added_count).rev() {
+                        if let Ok(pt) = plugin_type_name(&config.plugins[rev_idx]) {
+                            if let Ok(payload) = build_plugin_stdin(
+                                &config,
+                                &config.plugins[rev_idx],
+                                prev_result.as_ref(),
+                            ) {
+                                let _ = self.exec_plugin(
+                                    "DEL",
+                                    &pt,
+                                    sandbox_id,
+                                    &netns.path,
+                                    &cni_args,
+                                    &payload,
+                                );
+                            }
+                        }
+                    }
+                    remove_netns(&netns);
+                    return Err(err);
+                }
+            }
+        }
+
+        let network = prev_result
+            .as_ref()
+            .map(extract_network_status)
+            .unwrap_or_default();
+
+        Ok(Some(CniAttachment {
+            sandbox_id: sandbox_id.to_string(),
+            pod_name: pod_name.to_string(),
+            pod_namespace: pod_namespace.to_string(),
+            config,
+            netns,
+            network,
+            last_result: prev_result,
+        }))
+    }
+
+    /// Run CNI `DEL` in reverse plugin order and remove the sandbox netns.
+    pub fn teardown_sandbox(&self, attachment: &CniAttachment) -> Result<()> {
+        let cni_args = format_cni_args(
+            &attachment.sandbox_id,
+            &attachment.pod_name,
+            &attachment.pod_namespace,
+        );
+        let mut errors: Vec<String> = Vec::new();
+        for plugin in attachment.config.plugins.iter().rev() {
+            match plugin_type_name(plugin).and_then(|pt| {
+                let payload =
+                    build_plugin_stdin(&attachment.config, plugin, attachment.last_result.as_ref())?;
+                self.exec_plugin(
+                    "DEL",
+                    &pt,
+                    &attachment.sandbox_id,
+                    &attachment.netns.path,
+                    &cni_args,
+                    &payload,
+                )
+            }) {
+                Ok(_) => {}
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        remove_netns(&attachment.netns);
+        if !errors.is_empty() {
+            bail!("CNI DEL errors: {}", errors.join("; "));
+        }
+        Ok(())
+    }
+
+    fn resolve_plugin_bin(&self, plugin_type: &str) -> Result<PathBuf> {
+        ensure!(
+            !plugin_type.is_empty()
+                && !plugin_type.contains('/')
+                && !plugin_type.contains('\\')
+                && !plugin_type.contains(".."),
+            "invalid CNI plugin type '{plugin_type}'"
+        );
+        for dir in &self.bin_dirs {
+            let candidate = dir.join(plugin_type);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        bail!(
+            "CNI plugin '{}' not found in CNI_PATH ({})",
+            plugin_type,
+            self.cni_path_env()
+        );
+    }
+
+    fn cni_path_env(&self) -> String {
+        self.bin_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    fn exec_plugin(
+        &self,
+        command: &str,
+        plugin_type: &str,
+        sandbox_id: &str,
+        netns_path: &Path,
+        cni_args: &str,
+        stdin_json: &[u8],
+    ) -> Result<String> {
+        let bin = self.resolve_plugin_bin(plugin_type)?;
+        let mut child = Command::new(&bin)
+            .env("CNI_COMMAND", command)
+            .env("CNI_CONTAINERID", sandbox_id)
+            .env("CNI_NETNS", netns_path)
+            .env("CNI_IFNAME", DEFAULT_CNI_IFNAME)
+            .env("CNI_PATH", self.cni_path_env())
+            .env("CNI_ARGS", cni_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning CNI plugin {}", bin.display()))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_json)?;
+        }
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("waiting for CNI plugin {}", bin.display()))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            bail!(
+                "CNI plugin '{}' ({command}) exited with {}: stdout='{}' stderr='{}'",
+                plugin_type,
+                output.status,
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+        Ok(stdout)
+    }
+}
+
+fn format_cni_args(sandbox_id: &str, pod_name: &str, pod_namespace: &str) -> String {
+    format!(
+        "IgnoreUnknown=1;K8S_POD_NAME={pod_name};K8S_POD_NAMESPACE={pod_namespace};K8S_POD_INFRA_CONTAINER_ID={sandbox_id}"
+    )
+}
+
+fn plugin_type_name(plugin: &Value) -> Result<String> {
+    plugin
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow::anyhow!("CNI plugin config missing string 'type'"))
+}
+
+fn build_plugin_stdin(
+    config: &CniConfig,
+    plugin: &Value,
+    prev_result: Option<&Value>,
+) -> Result<Vec<u8>> {
+    let mut obj = plugin
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("CNI plugin entry must be a JSON object"))?
+        .clone();
+    obj.entry("cniVersion".to_string())
+        .or_insert_with(|| Value::String(config.cni_version.clone()));
+    obj.entry("name".to_string())
+        .or_insert_with(|| Value::String(config.name.clone()));
+    if let Some(prev) = prev_result {
+        obj.insert("prevResult".to_string(), prev.clone());
+    }
+    Ok(serde_json::to_vec(&Value::Object(obj))?)
+}
+
+/// Extract IPv4/IPv6 Pod IPs from CNI v1.0.0 (`ips[].address`) or v0.3/v0.4 (`ip4.ip`, `ip6.ip`).
+pub fn extract_network_status(result: &Value) -> CriPodSandboxNetworkStatus {
+    let mut ips: Vec<String> = Vec::new();
+    let mut push_ip = |raw: &str| {
+        let addr = raw.split('/').next().unwrap_or(raw).trim();
+        if !addr.is_empty() && !ips.iter().any(|existing| existing == addr) {
+            ips.push(addr.to_string());
+        }
+    };
+
+    if let Some(arr) = result.get("ips").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(addr) = item.get("address").and_then(Value::as_str) {
+                push_ip(addr);
+            }
+        }
+    }
+    if let Some(ip4) = result
+        .get("ip4")
+        .and_then(|v| v.get("ip"))
+        .and_then(Value::as_str)
+    {
+        push_ip(ip4);
+    }
+    if let Some(ip6) = result
+        .get("ip6")
+        .and_then(|v| v.get("ip"))
+        .and_then(Value::as_str)
+    {
+        push_ip(ip6);
+    }
+
+    let ip = ips.first().cloned().unwrap_or_default();
+    let additional_ips = if ips.len() > 1 {
+        ips[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    CriPodSandboxNetworkStatus { ip, additional_ips }
+}
+
+fn sanitize_netns_name(sandbox_id: &str) -> String {
+    let clean: String = sandbox_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        "hanzo-sandbox".to_string()
+    } else {
+        format!("hanzo-{clean}")
+    }
+}
+
+fn create_netns(
+    sandbox_id: &str,
+    preferred_dir: &Path,
+    fallback_dir: &Path,
+) -> Result<ManagedNetns> {
+    let name = sanitize_netns_name(sandbox_id);
+
+    #[cfg(target_os = "linux")]
+    if preferred_dir == Path::new("/var/run/netns") || preferred_dir == Path::new("/run/netns") {
+        let status = Command::new("ip")
+            .args(["netns", "add", &name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            let path = preferred_dir.join(&name);
+            if path.exists() {
+                return Ok(ManagedNetns {
+                    name,
+                    path,
+                    managed_by_ip: true,
+                });
+            }
+        }
+    }
+
+    let target_dir = if preferred_dir == Path::new("/var/run/netns")
+        || preferred_dir == Path::new("/run/netns")
+    {
+        fallback_dir
+    } else {
+        preferred_dir
+    };
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("creating netns dir {}", target_dir.display()))?;
+    let path = target_dir.join(&name);
+    fs::write(&path, b"")
+        .with_context(|| format!("creating netns handle {}", path.display()))?;
+    Ok(ManagedNetns {
+        name,
+        path,
+        managed_by_ip: false,
+    })
+}
+
+fn remove_netns(netns: &ManagedNetns) {
+    #[cfg(target_os = "linux")]
+    if netns.managed_by_ip {
+        let _ = Command::new("ip")
+            .args(["netns", "del", &netns.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if netns.path.exists() {
+        let _ = fs::remove_file(&netns.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn degrades_gracefully_when_cni_conf_dir_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = CniManager::new(
+            tmp.path().join("no-such-cni-dir"),
+            vec![tmp.path().join("bin")],
+            tmp.path().join("netns"),
+        );
+        let att = mgr.setup_sandbox("sb-1", "pod-a", "default", false).unwrap();
+        assert!(att.is_none());
+    }
+
+    #[test]
+    fn skips_cni_when_host_network_true() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conf_dir = tmp.path().join("net.d");
+        fs::create_dir_all(&conf_dir).unwrap();
+        fs::write(
+            conf_dir.join("10-test.conf"),
+            r#"{"cniVersion":"1.0.0","name":"test","type":"missing-plugin"}"#,
+        )
+        .unwrap();
+        let mgr = CniManager::new(
+            conf_dir,
+            vec![tmp.path().join("bin")],
+            tmp.path().join("netns"),
+        );
+        let att = mgr
+            .setup_sandbox("sb-host", "pod-h", "default", true)
+            .unwrap();
+        assert!(att.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executes_chained_cni_add_and_reverse_del_and_parses_v1_ips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conf_dir = tmp.path().join("net.d");
+        let bin_dir = tmp.path().join("bin");
+        let netns_dir = tmp.path().join("netns");
+        let trace_log = tmp.path().join("cni-trace.log");
+        fs::create_dir_all(&conf_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let p1 = bin_dir.join("mock-bridge");
+        fs::write(
+            &p1,
+            format!(
+                "#!/bin/sh\nset -e\ncat > /dev/null\necho \"mock-bridge:$CNI_COMMAND:$CNI_IFNAME\" >> \"{}\"\nif [ \"$CNI_COMMAND\" = \"ADD\" ]; then\n  printf '{{\"cniVersion\":\"1.0.0\",\"ips\":[{{\"address\":\"10.42.0.17/24\",\"gateway\":\"10.42.0.1\"}},{{\"address\":\"fd00::17/64\"}}]}}'\nfi\n",
+                trace_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p1, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let p2 = bin_dir.join("mock-portmap");
+        fs::write(
+            &p2,
+            format!(
+                "#!/bin/sh\nset -e\nBODY=$(cat)\necho \"mock-portmap:$CNI_COMMAND:$CNI_IFNAME\" >> \"{}\"\nif [ \"$CNI_COMMAND\" = \"ADD\" ]; then\n  echo \"$BODY\" | grep -q '\"prevResult\"'\n  printf '{{\"cniVersion\":\"1.0.0\",\"ips\":[{{\"address\":\"10.42.0.17/24\",\"gateway\":\"10.42.0.1\"}},{{\"address\":\"fd00::17/64\"}}]}}'\nfi\n",
+                trace_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p2, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            conf_dir.join("10-hanzo.conflist"),
+            serde_json::to_vec(&serde_json::json!({
+                "cniVersion": "1.0.0",
+                "name": "hanzo-podnet",
+                "plugins": [
+                    { "type": "mock-bridge", "bridge": "cni0" },
+                    { "type": "mock-portmap", "capabilities": { "portMappings": true } }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mgr = CniManager::new(conf_dir, vec![bin_dir], netns_dir);
+        let att = mgr
+            .setup_sandbox("sb-cni-123", "web-0", "default", false)
+            .unwrap()
+            .expect("CNI attachment must be created");
+
+        assert_eq!(att.network.ip, "10.42.0.17");
+        assert_eq!(att.network.additional_ips, vec!["fd00::17"]);
+        assert!(att.netns.path.exists());
+
+        mgr.teardown_sandbox(&att).unwrap();
+        assert!(!att.netns.path.exists(), "netns must be removed on teardown");
+
+        let lines: Vec<String> = fs::read_to_string(&trace_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "mock-bridge:ADD:eth0",
+                "mock-portmap:ADD:eth0",
+                "mock-portmap:DEL:eth0",
+                "mock-bridge:DEL:eth0",
+            ]
+        );
+    }
+}
