@@ -19,13 +19,15 @@ mod wire;
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_ioctls::VmFd;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-use super::devices::{avail_idx, avail_ring_entry, write_used, VirtioBackend, VirtioQueueState};
+use super::devices::{
+    avail_idx, avail_ring_entry, write_used, IrqState, VirtioBackend, VirtioQueueState,
+};
 use inodes::{os, InodeTable};
 use wire::*;
 
@@ -346,7 +348,7 @@ impl VirtioBackend for VirtioFsBackend {
         _mem: &GuestMemoryMmap,
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
-        _interrupt_status: Arc<AtomicU32>,
+        _irq_state: Arc<IrqState>,
     ) {
     }
 
@@ -357,7 +359,8 @@ impl VirtioBackend for VirtioFsBackend {
         mem: &GuestMemoryMmap,
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
-    ) {
+    ) -> bool {
+        let mut completed = false;
         // Both queues (hiprio = 0, request = 1) are handled the same way.
         for q_idx in 0..queues.len() {
             let q = match queues.get_mut(q_idx) {
@@ -381,8 +384,10 @@ impl VirtioBackend for VirtioFsBackend {
                     written,
                 );
                 q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
+                completed = true;
             }
         }
+        completed
     }
 
     fn reset(&mut self) {
