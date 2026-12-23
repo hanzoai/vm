@@ -490,13 +490,13 @@ impl VirtualMachine {
                 let socket = self.run_dir.join(format!("fs-{}.sock", tag));
                 let log = std::fs::File::create(self.run_dir.join(format!("fs-{}.log", tag)))
                     .map_err(|e| VzError::new(format!("virtiofsd log: {}", e)))?;
-                // Default to --cache never to prevent duplicate host/guest page cache
-                // (each virtiofsd daemon otherwise retains multi-GiB shared page-cache RSS).
-                // Operators can still override with HANZO_VM_VIRTIOFS_CACHE=auto|always.
+                // Default to --cache auto: --cache never forces FOPEN_DIRECT_IO which
+                // breaks MAP_SHARED mmap (ENODEV) for guest databases (zapdb/Badger/SQLite).
+                // Operators can override with HANZO_VM_VIRTIOFS_CACHE=never|auto|always.
                 let cache_mode = std::env::var("HANZO_VM_VIRTIOFS_CACHE")
                     .ok()
                     .filter(|v| matches!(v.as_str(), "never" | "auto" | "always"))
-                    .unwrap_or_else(|| "never".to_string());
+                    .unwrap_or_else(|| "auto".to_string());
                 let child = Command::new(&fsd_bin)
                     .arg(format!("--socket-path={}", socket.display()))
                     .arg("--shared-dir")
