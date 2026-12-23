@@ -12,7 +12,7 @@ use crate::cri::types::{
 use crate::oci::{
     OciCpu, OciLinux, OciMemory, OciMount, OciNamespace, OciProcess, OciResources, OciRoot,
     OciSpec, OciUser, CRI_CONTAINER_NAME, CRI_CONTAINER_TYPE, CRI_IMAGE_NAME, CRI_SANDBOX_ID,
-    CRI_SANDBOX_NAME, CRI_SANDBOX_NAMESPACE,
+    CRI_SANDBOX_NAME, CRI_SANDBOX_NAMESPACE, CRI_SANDBOX_UID,
 };
 
 pub(crate) fn is_host_network(config: &CriPodSandboxConfig) -> bool {
@@ -100,6 +100,7 @@ pub(crate) fn build_sandbox_oci_spec(
 
 pub(crate) fn build_container_oci_spec(
     pod_sandbox_id: &str,
+    sandbox_uid: Option<&str>,
     container_name: &str,
     config: &CriContainerConfig,
     image_cfg: Option<&OciImageConfig>,
@@ -107,6 +108,9 @@ pub(crate) fn build_container_oci_spec(
     let mut annotations = config.annotations.clone();
     annotations.insert(CRI_CONTAINER_TYPE.into(), "container".into());
     annotations.insert(CRI_SANDBOX_ID.into(), pod_sandbox_id.into());
+    if let Some(uid) = sandbox_uid.filter(|u| !u.is_empty()) {
+        annotations.insert(CRI_SANDBOX_UID.into(), uid.into());
+    }
     annotations.insert(CRI_CONTAINER_NAME.into(), container_name.into());
     if !config.image.image.is_empty() {
         annotations.insert(CRI_IMAGE_NAME.into(), config.image.image.clone());

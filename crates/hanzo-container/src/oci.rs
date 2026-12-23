@@ -17,6 +17,7 @@ pub const CRI_CONTAINER_TYPE: &str = "io.kubernetes.cri.container-type";
 pub const CRI_SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
 pub const CRI_SANDBOX_NAME: &str = "io.kubernetes.cri.sandbox-name";
 pub const CRI_SANDBOX_NAMESPACE: &str = "io.kubernetes.cri.sandbox-namespace";
+pub const CRI_SANDBOX_UID: &str = "io.kubernetes.cri.sandbox-uid";
 pub const CRI_CONTAINER_NAME: &str = "io.kubernetes.cri.container-name";
 pub const CRI_IMAGE_NAME: &str = "io.kubernetes.cri.image-name";
 
@@ -431,7 +432,7 @@ pub struct TranslatedMounts {
     pub guest_virtual: Vec<GuestVirtualMount>,
 }
 
-/// Translated process configuration ready for `vm-proto` vsock execution.
+/// Translated process configuration ready for `vm-proto` vsock or Linux namespace execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessPlan {
     pub args: Vec<String>,
@@ -442,6 +443,12 @@ pub struct ProcessPlan {
     pub rlimits: Vec<OciRlimit>,
     pub terminal: bool,
     pub seccomp: SeccompMode,
+    /// Unpacked OCI bundle rootfs directory for workload containers (omitted for sandbox pause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs: Option<PathBuf>,
+    /// Validated bind/virtio-fs mounts attached to this workload container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<SharedMount>,
 }
 
 /// Host assets required to instantiate a real `vm::Sandbox`.
@@ -554,7 +561,7 @@ impl VmPlan {
         )?;
 
         // 5. Translate & validate process (args, env, cwd, uid/gid, rlimits, caps, seccomp).
-        let process = translate_process(
+        let mut process = translate_process(
             spec.process.as_ref(),
             spec.linux.as_ref().and_then(|l| l.seccomp.as_ref()),
             role,
@@ -562,7 +569,18 @@ impl VmPlan {
         )?;
 
         // 6. Classify & validate mounts (rootfs, virtio-fs, tmpfs, guest virtual, reject forbidden).
-        let mounts = translate_mounts(bundle_dir, spec.root.as_ref(), &spec.mounts, policy)?;
+        let sandbox_uid = annotations.get(CRI_SANDBOX_UID).map(String::as_str);
+        let mounts = translate_mounts(
+            bundle_dir,
+            spec.root.as_ref(),
+            &spec.mounts,
+            sandbox_uid,
+            policy,
+        )?;
+        if role == ContainerRole::Workload {
+            process.rootfs = Some(mounts.rootfs.path.clone());
+            process.mounts = mounts.virtio_fs.clone();
+        }
 
         // 7. Build CNI network attachment plan for Pod sandboxes.
         let network = if role == ContainerRole::Sandbox {
@@ -890,6 +908,8 @@ fn translate_process(
         rlimits: proc.rlimits,
         terminal: proc.terminal,
         seccomp: seccomp_mode,
+        rootfs: None,
+        mounts: Vec::new(),
     })
 }
 
@@ -897,6 +917,7 @@ fn translate_mounts(
     bundle_dir: &Path,
     root: Option<&OciRoot>,
     mounts: &[OciMount],
+    sandbox_uid: Option<&str>,
     policy: &SecurityPolicy,
 ) -> Result<TranslatedMounts> {
     let rootfs = match root {
@@ -956,7 +977,11 @@ fn translate_mounts(
 
         if is_virtiofs || is_bind {
             if policy.enforce_forbidden_mounts {
-                validate_host_mount_source(&m.source, &policy.allowed_share_roots)?;
+                validate_host_mount_source_for_pod(
+                    &m.source,
+                    &policy.allowed_share_roots,
+                    sandbox_uid,
+                )?;
             }
             // HIP-1146 §R3: mount read-only by default unless `rw` explicitly requested.
             let read_only = is_mount_readonly(&m.options, true);
@@ -975,7 +1000,11 @@ fn translate_mounts(
 
         // Unknown non-bind filesystem types with a host path source must still be validated.
         if m.source.starts_with('/') && policy.enforce_forbidden_mounts {
-            validate_host_mount_source(&m.source, &policy.allowed_share_roots)?;
+            validate_host_mount_source_for_pod(
+                &m.source,
+                &policy.allowed_share_roots,
+                sandbox_uid,
+            )?;
         }
         guest_virtual.push(GuestVirtualMount {
             destination: m.destination.clone(),
@@ -998,6 +1027,14 @@ fn translate_mounts(
 
 /// Validate a host bind/virtio-fs source path against HIP-1146 §R4.3 / §R5.
 pub fn validate_host_mount_source(source: &str, allowed_roots: &[PathBuf]) -> Result<()> {
+    validate_host_mount_source_for_pod(source, allowed_roots, None)
+}
+
+fn validate_host_mount_source_for_pod(
+    source: &str,
+    allowed_roots: &[PathBuf],
+    sandbox_uid: Option<&str>,
+) -> Result<()> {
     ensure!(!source.is_empty(), "host mount source must not be empty");
     ensure!(
         !source.contains('\0'),
@@ -1006,15 +1043,22 @@ pub fn validate_host_mount_source(source: &str, allowed_roots: &[PathBuf]) -> Re
 
     let normalized = normalize_absolute_path(source)?;
 
-    // Also resolve symlinks if the path currently exists on disk (HIP-1146 §R4.3:
-    // reject symlinks/aliases redirecting into a forbidden tree).
-    check_forbidden_path(&normalized)?;
+    // Kubelet mounts pod-scoped projected/secret/configmap/emptyDir volumes, `/etc/hosts`,
+    // and `/dev/termination-log` under `/var/lib/kubelet/pods/<THIS_POD_UID>/...`.
+    // Permit ONLY paths strictly scoped to this container's own Pod UID while continuing
+    // to reject `/var/lib/kubelet` root, PKI, kubeconfig, runtime sockets, and cross-pod paths.
+    let pod_scoped = is_pod_scoped_kubelet_mount(&normalized, sandbox_uid);
+    if !pod_scoped {
+        check_forbidden_path(&normalized)?;
+    }
     if let Ok(canonical) = std::fs::canonicalize(&normalized) {
         let canon_str = canonical.to_string_lossy();
-        check_forbidden_path(&canon_str)?;
+        if !is_pod_scoped_kubelet_mount(&canon_str, sandbox_uid) {
+            check_forbidden_path(&canon_str)?;
+        }
     }
 
-    if !allowed_roots.is_empty() {
+    if !allowed_roots.is_empty() && !pod_scoped {
         let candidate = Path::new(&normalized);
         let permitted = allowed_roots.iter().any(|root| candidate.starts_with(root));
         if !permitted {
@@ -1026,6 +1070,44 @@ pub fn validate_host_mount_source(source: &str, allowed_roots: &[PathBuf]) -> Re
     }
 
     Ok(())
+}
+
+fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> bool {
+    let Some(uid) = sandbox_uid else {
+        return false;
+    };
+    if uid.is_empty()
+        || uid.len() > 128
+        || !uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    for sock in FORBIDDEN_SOCKET_NAMES {
+        if normalized.ends_with(sock) {
+            return false;
+        }
+    }
+    for root_prefix in [
+        "/var/lib/kubelet/pods/",
+        "/var/lib/rancher/k3s/agent/kubelet/pods/",
+    ] {
+        if let Some(after_pods) = normalized.strip_prefix(root_prefix) {
+            if let Some(rest) = after_pods.strip_prefix(uid).and_then(|s| s.strip_prefix('/')) {
+                return rest == "etc-hosts"
+                    || rest == "volumes"
+                    || rest.starts_with("volumes/")
+                    || rest == "volume-subpaths"
+                    || rest.starts_with("volume-subpaths/")
+                    || rest == "containers"
+                    || rest.starts_with("containers/")
+                    || rest == "plugins"
+                    || rest.starts_with("plugins/");
+            }
+        }
+    }
+    false
 }
 
 fn normalize_absolute_path(raw: &str) -> Result<String> {
@@ -1407,5 +1489,47 @@ mod tests {
         assert_eq!(m1.bind(), m2.bind());
         // Verified round-trip through vm-measure JSON
         assert_eq!(Measurement::from_json(&m1.to_json()).unwrap(), m1);
+    }
+
+    #[test]
+    fn allows_pod_scoped_kubelet_mounts_and_rejects_cross_pod() {
+        let uid = Some("47b7d1ef-840c-4736-b593-a679f6d45b8c");
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/kubelet/pods/47b7d1ef-840c-4736-b593-a679f6d45b8c/volumes/kubernetes.io~projected/kube-api-access-tcv44",
+            &[],
+            uid
+        )
+        .is_ok());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/kubelet/pods/47b7d1ef-840c-4736-b593-a679f6d45b8c/etc-hosts",
+            &[],
+            uid
+        )
+        .is_ok());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/kubelet/pods/47b7d1ef-840c-4736-b593-a679f6d45b8c/containers/app/abcd",
+            &[],
+            uid
+        )
+        .is_ok());
+        // Cross-pod, kubelet root, PKI, and sockets MUST remain rejected.
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/kubelet/pods/other-pod-uid/volumes/secret",
+            &[],
+            uid
+        )
+        .is_err());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/kubelet/pki/kubelet.key",
+            &[],
+            uid
+        )
+        .is_err());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/kubelet/pods/47b7d1ef-840c-4736-b593-a679f6d45b8c/volumes/docker.sock",
+            &[],
+            uid
+        )
+        .is_err());
     }
 }
