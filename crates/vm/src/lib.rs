@@ -10,7 +10,7 @@ pub use clone::{clone_file, reflink_file};
 
 pub use private::private_dir;
 pub use sandbox::{
-    command_line, DiskConfig, MountConfig, PortForwardHandle, Sandbox, TapConfig, VmConfigBuilder,
+    command_line, terminate_execs, DiskConfig, MountConfig, PortForwardHandle, Sandbox, TapConfig, VmConfigBuilder,
 };
 pub use vm_proto::{
     frame, ExecRequest, ForwardRequest, ForwardResponse, MountRequest, MountResponse, PortMapping,

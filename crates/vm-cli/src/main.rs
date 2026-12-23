@@ -7,6 +7,7 @@ mod measure;
 mod resize;
 mod stamp;
 mod stdio;
+mod term;
 mod zt;
 
 use std::process;
@@ -28,6 +29,9 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    term::raise_nofile(cli.nofile);
+    #[cfg(target_os = "linux")]
+    term::handle_sigterm(std::time::Duration::from_secs(cli.term_grace));
 
     match cli.command {
         Commands::Capabilities => {

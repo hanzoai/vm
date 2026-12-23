@@ -122,6 +122,15 @@ pub(crate) struct VmArgs {
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+
+    /// Open-file limit for this process and its virtiofsd children
+    /// (default: raise the soft limit to the hard limit)
+    #[arg(long, global = true, value_name = "N")]
+    pub nofile: Option<u64>,
+
+    /// Seconds guest commands get to exit after SIGTERM before hanzo-vm exits
+    #[arg(long, global = true, value_name = "SECS", default_value_t = 15)]
+    pub term_grace: u64,
 }
 
 #[derive(clap::Subcommand)]

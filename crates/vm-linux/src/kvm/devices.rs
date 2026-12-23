@@ -330,26 +330,37 @@ impl IrqState {
     }
 
     pub fn raise(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
-        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = *bits;
-        *bits |= mask;
-        if prev == 0 {
-            let _ = vm_fd.set_irq_line(irq, true);
-        }
+        self.raise_with(mask, |level| {
+            let _ = vm_fd.set_irq_line(irq, level);
+        });
     }
 
     pub fn ack(&self, vm_fd: &VmFd, irq: u32, mask: u32) {
-        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
-        *bits &= !mask;
-        if *bits == 0 {
-            let _ = vm_fd.set_irq_line(irq, false);
-        }
+        self.ack_with(mask, |level| {
+            let _ = vm_fd.set_irq_line(irq, level);
+        });
     }
 
     pub fn clear(&self, vm_fd: &VmFd, irq: u32) {
         let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
         *bits = 0;
         let _ = vm_fd.set_irq_line(irq, false);
+    }
+
+    /// Set `mask` and drive the line high, under the same lock as `ack_with`,
+    /// so the line is never low while a status bit is set.
+    fn raise_with(&self, mask: u32, line: impl FnOnce(bool)) {
+        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
+        *bits |= mask;
+        line(true);
+    }
+
+    fn ack_with(&self, mask: u32, line: impl FnOnce(bool)) {
+        let mut bits = self.bits.lock().unwrap_or_else(|e| e.into_inner());
+        *bits &= !mask;
+        if *bits == 0 {
+            line(false);
+        }
     }
 }
 
@@ -515,6 +526,11 @@ impl MmioDevice for VirtioMmioDevice {
                 if val == 0 {
                     self.backend.reset();
                     self.activated = false;
+                    for q in self.queues.iter_mut() {
+                        *q = VirtioQueueState::new(q.max_size);
+                    }
+                    self.queue_sel = 0;
+                    self.drv_features = 0;
                     self.irq_state.clear(&self.vm_fd, self.irq);
                 }
                 if !self.activated
@@ -1324,6 +1340,7 @@ fn net_rx_loop(
         .read_obj::<u16>(GuestAddress(rx_q.used_addr + 2))
         .unwrap_or(0);
     let mut buf = vec![0u8; 65535];
+    let mut err_logged = false;
 
     while running.load(Ordering::Acquire) {
         let mut pfds = [
@@ -1342,16 +1359,33 @@ fn net_rx_loop(
         if ret <= 0 {
             continue;
         }
-        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            break;
+        match rx_poll_action(pfds[0].revents) {
+            RxPoll::Read => {}
+            RxPoll::Idle => continue, // shutdown eventfd woke us
+            RxPoll::Backoff => {
+                // A TAP reports POLLERR/POLLHUP while its carrier is down; the
+                // link comes back, so wait instead of leaving the guest deaf.
+                if !err_logged {
+                    eprintln!("virtio-net: rx fd {fd} revents {:#x}; retrying", pfds[0].revents);
+                    err_logged = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            RxPoll::Closed => {
+                eprintln!("virtio-net: rx fd {fd} closed (POLLNVAL); rx stopped");
+                break;
+            }
         }
-        if pfds[0].revents & libc::POLLIN == 0 {
-            continue; // shutdown eventfd woke us
-        }
+        err_logged = false;
 
         let mut delivered = 0usize;
         let mut overflowed = false;
         while delivered < NET_RX_BATCH_MAX && running.load(Ordering::Acquire) {
+            if avail_idx(&mem, rx_q.avail_addr) == last_avail {
+                overflowed = true;
+                break;
+            }
             let n = if is_tap {
                 unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) }
             } else {
@@ -1376,9 +1410,37 @@ fn net_rx_loop(
             }
         }
 
-        if delivered > 0 || overflowed {
+        // Raise only for new used entries: an IRQ with nothing used reads as
+        // IRQ_NONE in the guest, and enough of those make note_interrupt()
+        // disable the line for good.
+        if delivered > 0 {
             irq_state.raise(&vm_fd, irq, 1);
         }
+        if overflowed && delivered == 0 {
+            // Guest ring is full: the frame stays in the TAP queue until the
+            // guest posts buffers. Yield instead of spinning on POLLIN.
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RxPoll {
+    Read,
+    Idle,
+    Backoff,
+    Closed,
+}
+
+fn rx_poll_action(revents: libc::c_short) -> RxPoll {
+    if revents & libc::POLLNVAL != 0 {
+        RxPoll::Closed
+    } else if revents & libc::POLLIN != 0 {
+        RxPoll::Read
+    } else if revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+        RxPoll::Backoff
+    } else {
+        RxPoll::Idle
     }
 }
 
@@ -1786,6 +1848,7 @@ mod tests {
     fn deliver_rx_frame_returns_oversized_descriptor_without_stalling() {
         let mem = test_mem(0x10000);
         let q = VirtioQueueState {
+            max_size: NET_QUEUE_MAX_SIZE,
             size: 4,
             ready: true,
             desc_addr: 0x1000,
@@ -1829,6 +1892,7 @@ mod tests {
         );
         let mem = test_mem(0x40000);
         let mut tx_q = VirtioQueueState {
+            max_size: NET_QUEUE_MAX_SIZE,
             size: 16,
             ready: true,
             desc_addr: 0x1000,
@@ -1837,6 +1901,7 @@ mod tests {
             last_avail_idx: 0,
         };
         let rx_q = VirtioQueueState {
+            max_size: NET_QUEUE_MAX_SIZE,
             size: 16,
             ready: true,
             desc_addr: 0x5000,
@@ -1954,6 +2019,7 @@ mod tests {
 
         // Optimized: reusable scratch Vec + drain_tx_queue (zero per-packet allocs)
         let mut tx_q = VirtioQueueState {
+            max_size: NET_QUEUE_MAX_SIZE,
             size: qsize,
             ready: true,
             desc_addr: tx_desc,
@@ -1976,6 +2042,7 @@ mod tests {
 
         // RX chained scatter + batch delivery (1400B payload + 12B hdr)
         let rx_q = VirtioQueueState {
+            max_size: NET_QUEUE_MAX_SIZE,
             size: qsize,
             ready: true,
             desc_addr: 0x9000,
@@ -2024,5 +2091,80 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    #[test]
+    fn irq_line_is_never_low_while_a_bit_is_set() {
+        // A device thread raises while the vCPU acks; with the old unlocked
+        // fetch_or/fetch_and the ack could lower the line after a raise and
+        // strand the guest. Under the lock the line tracks `bits != 0`.
+        use std::sync::atomic::AtomicBool;
+        let state = Arc::new(IrqState::new());
+        let line = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let raiser = {
+            let (state, line, stop) = (state.clone(), line.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for _ in 0..200_000 {
+                    state.raise_with(1, |l| line.store(l, Ordering::SeqCst));
+                }
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        while !stop.load(Ordering::SeqCst) {
+            state.ack_with(1, |l| line.store(l, Ordering::SeqCst));
+            let bits = state.bits.lock().unwrap();
+            assert_eq!(*bits != 0, line.load(Ordering::SeqCst), "line out of step with status");
+        }
+        raiser.join().unwrap();
+        let bits = *state.bits.lock().unwrap();
+        assert_eq!(bits != 0, line.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn used_ring_entries_are_visible_before_used_idx() {
+        // One thread publishes used entries like the device; another polls
+        // used->idx like the guest and must find every entry it is told of.
+        // The reader hands slots back so the writer never laps it.
+        use std::sync::atomic::AtomicU32;
+        let mem = test_mem(0x10000);
+        let used = 0x2000u64;
+        let qsize = 256u16;
+        let n: u32 = 200_000;
+        let consumed = Arc::new(AtomicU32::new(0));
+        let writer = {
+            let (mem, consumed) = (mem.clone(), consumed.clone());
+            std::thread::spawn(move || {
+                for i in 0..n {
+                    while i.wrapping_sub(consumed.load(Ordering::Acquire)) >= qsize as u32 {
+                        std::hint::spin_loop();
+                    }
+                    write_used(&mem, used, qsize, i as u16, i, i ^ 0x5a5a);
+                }
+            })
+        };
+        let mut seen = 0u32;
+        while seen < n {
+            let idx = avail_idx(&mem, used); // idx at +2, then an acquire fence
+            while (seen as u16) != idx {
+                let off = 4 + (seen as u16 % qsize) as u64 * 8;
+                let id: u32 = mem.read_obj(GuestAddress(used + off)).unwrap();
+                let len: u32 = mem.read_obj(GuestAddress(used + off + 4)).unwrap();
+                assert_eq!((id, len), (seen, seen ^ 0x5a5a), "stale used entry at {seen}");
+                seen += 1;
+                consumed.store(seen, Ordering::Release);
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn rx_poll_backs_off_on_error_and_stops_only_when_closed() {
+        assert_eq!(rx_poll_action(libc::POLLIN), RxPoll::Read);
+        assert_eq!(rx_poll_action(libc::POLLIN | libc::POLLERR), RxPoll::Read);
+        assert_eq!(rx_poll_action(libc::POLLERR), RxPoll::Backoff);
+        assert_eq!(rx_poll_action(libc::POLLHUP), RxPoll::Backoff);
+        assert_eq!(rx_poll_action(libc::POLLNVAL), RxPoll::Closed);
+        assert_eq!(rx_poll_action(0), RxPoll::Idle);
     }
 }

@@ -701,11 +701,21 @@ impl Sandbox {
             cwd: None,
         };
         frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
+        let tracked = track_exec(writer.try_clone()?);
+        let result = Self::read_exec_output(&mut reader, stdout, stderr);
+        untrack_exec(tracked);
+        result
+    }
 
+    fn read_exec_output(
+        reader: &mut TcpStream,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Result<i32> {
         let mut exit_code = 0;
 
         loop {
-            match frame::read_frame(&mut reader).context("reading vsock response")? {
+            match frame::read_frame(reader).context("reading vsock response")? {
                 Some((frame::STDOUT, payload)) => {
                     stdout.write_all(&payload)?;
                 }
@@ -1035,6 +1045,7 @@ impl Sandbox {
             cwd: cwd.map(|s| s.to_string()),
         };
         frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
+        track_exec(writer);
 
         Ok(stream)
     }
@@ -1076,6 +1087,7 @@ impl Sandbox {
             cwd: cwd.map(|s| s.to_string()),
         };
         frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
+        track_exec(writer);
 
         Ok(stream)
     }
@@ -1433,4 +1445,37 @@ fn relay(a: TcpStream, b: TcpStream) {
     });
     let _ = t1.join();
     let _ = t2.join();
+}
+
+/// Guest commands that may still be running, so a host SIGTERM can be passed
+/// on to them. Bounded: a stream whose command ended only costs one descriptor
+/// until it falls off the end.
+static EXECS: Mutex<Vec<(u64, TcpStream)>> = Mutex::new(Vec::new());
+const EXECS_MAX: usize = 64;
+
+fn track_exec(stream: TcpStream) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut execs = EXECS.lock().unwrap_or_else(|e| e.into_inner());
+    if execs.len() >= EXECS_MAX {
+        execs.remove(0);
+    }
+    execs.push((id, stream));
+    id
+}
+
+fn untrack_exec(id: u64) {
+    EXECS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(i, _)| *i != id);
+}
+
+/// Send KILL to every running guest command: the guest agent SIGTERMs the
+/// command's process group, which shuts down and reports its exit as usual.
+/// Returns how many commands were told.
+pub fn terminate_execs() -> usize {
+    let mut execs = EXECS.lock().unwrap_or_else(|e| e.into_inner());
+    execs.retain_mut(|(_, s)| frame::write_frame(s, frame::KILL, &[]).is_ok());
+    execs.len()
 }
