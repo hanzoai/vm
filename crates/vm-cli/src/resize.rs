@@ -44,31 +44,6 @@ pub(crate) fn parse_size_mb(raw: &str) -> std::result::Result<u64, String> {
     Ok(mb)
 }
 
-/// Same as [`parse_size_mb`], but permits `"0"` / `"0MiB"` / `"0GiB"` (used by
-/// `--balloon-size` where `0` enables free-page reporting without withholding boot RAM).
-pub(crate) fn parse_size_mb_or_zero(raw: &str) -> std::result::Result<u64, String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err("size cannot be empty".into());
-    }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '_')
-        .unwrap_or(s.len());
-    let num_part = s[..split].replace('_', "");
-    let unit_part = s[split..].trim().to_ascii_lowercase();
-    if !num_part.is_empty()
-        && (unit_part.is_empty()
-            || matches!(
-                unit_part.as_str(),
-                "m" | "mb" | "mib" | "g" | "gb" | "gib" | "t" | "tb" | "tib"
-            ))
-        && num_part.parse::<f64>().is_ok_and(|v| v == 0.0)
-    {
-        return Ok(0);
-    }
-    parse_size_mb(raw)
-}
-
 fn parse_scaled_u64(num_part: &str, factor: u64, raw: &str) -> std::result::Result<u64, String> {
     if !num_part.contains('.') {
         let n: u64 = num_part
@@ -205,13 +180,6 @@ mod tests {
         assert!(parse_size_mb("0GiB").is_err());
         assert!(parse_size_mb("16KiB").is_err());
         assert!(parse_size_mb("-4GiB").is_err());
-
-        assert_eq!(parse_size_mb_or_zero("0").unwrap(), 0);
-        assert_eq!(parse_size_mb_or_zero("0MiB").unwrap(), 0);
-        assert_eq!(parse_size_mb_or_zero("0GiB").unwrap(), 0);
-        assert_eq!(parse_size_mb_or_zero("512MiB").unwrap(), 512);
-        assert!(parse_size_mb_or_zero("0KiB").is_err());
-        assert!(parse_size_mb_or_zero("-1GiB").is_err());
     }
 
     #[test]

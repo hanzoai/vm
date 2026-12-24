@@ -10,8 +10,8 @@ pub use clone::{clone_file, reflink_file};
 
 pub use private::private_dir;
 pub use sandbox::{
-    balloon_enabled_by_env, command_line, BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode,
-    MountConfig, PortForwardHandle, Sandbox, TapConfig, VmConfigBuilder,
+    command_line, BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,
+    PortForwardHandle, Sandbox, TapConfig, VmConfigBuilder,
 };
 pub use vm_proto::{
     frame, ExecRequest, ForwardRequest, ForwardResponse, MountRequest, MountResponse, PortMapping,

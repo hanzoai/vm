@@ -53,7 +53,7 @@ pub fn command_line(verbose: bool, console: bool) -> String {
 
 /// Per-mount `virtiofsd --cache` policy.
 ///
-/// Default is `None` (deferring to `HANZO_VM_VIRTIOFS_CACHE`, then `Auto`),
+/// Default is `None` (`Auto`),
 /// preserving commit `3efeaf2`: `--cache never` forces `FOPEN_DIRECT_IO` which
 /// breaks `MAP_SHARED` mmap (`ENODEV`) for guest databases (zapdb/Badger/SQLite).
 /// Mounts that do not require `MAP_SHARED` mmap can opt into `Never` (`:nocache`
@@ -129,29 +129,6 @@ impl Default for BalloonConfig {
     }
 }
 
-/// Parse `HANZO_VM_BALLOON` value: defaults to enabled (`true`); disabled when set to
-/// `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive).
-pub(crate) fn parse_balloon_env(val: Option<&str>) -> bool {
-    match val.map(str::trim) {
-        Some(v)
-            if v.eq_ignore_ascii_case("0")
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no") =>
-        {
-            false
-        }
-        _ => true,
-    }
-}
-
-/// Returns whether virtio-balloon is enabled by the `HANZO_VM_BALLOON` environment
-/// variable (default: `true`; set `HANZO_VM_BALLOON=0` to opt out).
-pub fn balloon_enabled_by_env() -> bool {
-    let val = std::env::var("HANZO_VM_BALLOON").ok();
-    parse_balloon_env(val.as_deref())
-}
-
 /// Native host L2 TAP interface attachment for a microVM NIC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TapConfig {
@@ -183,11 +160,6 @@ pub struct VmConfigBuilder {
 
 impl VmConfigBuilder {
     pub(crate) fn new() -> Self {
-        let balloon = if balloon_enabled_by_env() {
-            Some(BalloonConfig::default())
-        } else {
-            None
-        };
         VmConfigBuilder {
             kernel: None,
             rootfs: None,
@@ -197,7 +169,7 @@ impl VmConfigBuilder {
             cpus: 2,
             nested_virt: false,
             memory_mb: 2048,
-            balloon,
+            balloon: Some(BalloonConfig::default()),
             console: true,
             verbose: false,
             network_fd: None,
@@ -264,8 +236,7 @@ impl VmConfigBuilder {
         self
     }
 
-    /// Enable or disable the virtio-balloon memory device (default: enabled unless
-    /// `HANZO_VM_BALLOON=0`).
+    /// Enable or disable the virtio-balloon memory device (always enabled by default).
     pub fn balloon(mut self, enabled: bool) -> Self {
         self.balloon = if enabled {
             Some(BalloonConfig::default())
@@ -1566,22 +1537,6 @@ fn relay(a: TcpStream, b: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn balloon_env_defaults_enabled_and_honors_opt_out_values() {
-        assert!(parse_balloon_env(None));
-        assert!(parse_balloon_env(Some("")));
-        assert!(parse_balloon_env(Some("1")));
-        assert!(parse_balloon_env(Some("true")));
-        assert!(parse_balloon_env(Some("on")));
-
-        assert!(!parse_balloon_env(Some("0")));
-        assert!(!parse_balloon_env(Some("false")));
-        assert!(!parse_balloon_env(Some("FALSE")));
-        assert!(!parse_balloon_env(Some("off")));
-        assert!(!parse_balloon_env(Some("no")));
-        assert!(!parse_balloon_env(Some(" 0 ")));
-    }
 
     #[test]
     fn balloon_config_defaults_enable_free_page_reporting_and_deflate_on_oom() {

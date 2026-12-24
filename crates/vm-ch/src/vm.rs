@@ -171,18 +171,16 @@ fn virtiofsd_nofile_limit() -> u64 {
 
 /// Resolve the `virtiofsd --cache` mode for one mount.
 ///
-/// Precedence:
-/// 1. Explicit per-mount override (`--mount HOST:GUEST:...:nocache|cache=...`)
-/// 2. Global `HANZO_VM_VIRTIOFS_CACHE=never|auto|always` environment variable
-/// 3. Default `"auto"` (commit `3efeaf2`: `--cache never` forces
-///    `FOPEN_DIRECT_IO` which breaks `MAP_SHARED` mmap with `ENODEV` for guest
-///    databases like zapdb/Badger/SQLite).
-fn resolve_virtiofs_cache_mode(per_mount: Option<&str>, env_override: Option<&str>) -> String {
-    per_mount
-        .filter(|v| matches!(*v, "never" | "auto" | "always"))
-        .or_else(|| env_override.filter(|v| matches!(*v, "never" | "auto" | "always")))
-        .unwrap_or("auto")
-        .to_string()
+/// Uses explicit per-mount override (`--mount HOST:GUEST:...:nocache|cache=...`),
+/// defaulting to `"auto"` (commit `3efeaf2`: `--cache never` forces
+/// `FOPEN_DIRECT_IO` which breaks `MAP_SHARED` mmap with `ENODEV` for guest
+/// databases like zapdb/Badger/SQLite).
+fn resolve_virtiofs_cache_mode(per_mount: Option<&str>) -> &'static str {
+    match per_mount {
+        Some("never") => "never",
+        Some("always") => "always",
+        _ => "auto",
+    }
 }
 
 /// Build the `virtiofsd` launch command for one shared directory.
@@ -563,7 +561,6 @@ impl VirtualMachine {
         if !self.config.mounts.is_empty() {
             let fsd_bin = find_binary("virtiofsd")
                 .ok_or_else(|| VzError::new("virtiofsd not found on PATH or in ~/.local/bin"))?;
-            let env_cache = std::env::var("HANZO_VM_VIRTIOFS_CACHE").ok();
             let sandbox_mode = std::env::var("HANZO_VM_VIRTIOFS_SANDBOX")
                 .ok()
                 .filter(|v| matches!(v.as_str(), "none" | "namespace" | "chroot"))
@@ -573,13 +570,12 @@ impl VirtualMachine {
                 let socket = self.run_dir.join(format!("fs-{}.sock", mount.tag));
                 let log = std::fs::File::create(self.run_dir.join(format!("fs-{}.log", mount.tag)))
                     .map_err(|e| VzError::new(format!("virtiofsd log: {}", e)))?;
-                let cache_mode =
-                    resolve_virtiofs_cache_mode(mount.cache_mode.as_deref(), env_cache.as_deref());
+                let cache_mode = resolve_virtiofs_cache_mode(mount.cache_mode.as_deref());
                 let child = virtiofsd_command(
                     &fsd_bin,
                     &socket,
                     &mount.host_path,
-                    &cache_mode,
+                    cache_mode,
                     &sandbox_mode,
                     nofile_limit,
                 )
@@ -1436,22 +1432,11 @@ mod tests {
     #[test]
     fn virtiofs_cache_mode_preserves_auto_default_and_honors_per_mount_override() {
         // Safe default (commit 3efeaf2): MAP_SHARED mmap requires --cache auto
-        assert_eq!(resolve_virtiofs_cache_mode(None, None), "auto");
-        // Global env override retained
-        assert_eq!(resolve_virtiofs_cache_mode(None, Some("never")), "never");
-        assert_eq!(resolve_virtiofs_cache_mode(None, Some("always")), "always");
-        // Invalid env override falls back to safe default "auto"
-        assert_eq!(resolve_virtiofs_cache_mode(None, Some("bogus")), "auto");
-        // Per-mount override wins over both default and global env
-        assert_eq!(resolve_virtiofs_cache_mode(Some("never"), None), "never");
-        assert_eq!(
-            resolve_virtiofs_cache_mode(Some("auto"), Some("never")),
-            "auto"
-        );
-        assert_eq!(
-            resolve_virtiofs_cache_mode(Some("always"), Some("never")),
-            "always"
-        );
+        assert_eq!(resolve_virtiofs_cache_mode(None), "auto");
+        assert_eq!(resolve_virtiofs_cache_mode(Some("bogus")), "auto");
+        assert_eq!(resolve_virtiofs_cache_mode(Some("never")), "never");
+        assert_eq!(resolve_virtiofs_cache_mode(Some("auto")), "auto");
+        assert_eq!(resolve_virtiofs_cache_mode(Some("always")), "always");
     }
 
     #[test]

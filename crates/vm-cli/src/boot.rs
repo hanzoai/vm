@@ -26,7 +26,7 @@ pub(crate) fn clone_file(src: &str, dst: &str) -> Result<()> {
 pub(crate) use vm::clone_file;
 
 use vm::{
-    balloon_enabled_by_env, BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,
+    BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,
     PortMapping, Sandbox, TapConfig,
 };
 
@@ -145,26 +145,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
-    let balloon_enabled = !vm.no_balloon && balloon_enabled_by_env() && cfg.balloon.unwrap_or(true);
-    let balloon = if balloon_enabled {
-        let balloon_size_mb = vm.balloon_size.or(cfg.balloon_size).unwrap_or(0);
-        if balloon_size_mb >= memory {
-            bail!(
-                "--balloon-size ({}MB) must be smaller than --memory ({}MB)",
-                balloon_size_mb,
-                memory
-            );
-        }
-        Some(BalloonConfig {
-            size_bytes: balloon_size_mb
-                .checked_mul(MIB)
-                .context("--balloon-size overflows byte size")?,
-            deflate_on_oom: true,
-            free_page_reporting: true,
-        })
-    } else {
-        None
-    };
+    let balloon = Some(BalloonConfig::default());
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
     let no_copy_rootfs = vm.no_copy_rootfs;
     let allow_net = vm.allow_net || cfg.allow_net.unwrap_or(false);
@@ -1042,7 +1023,7 @@ fn disk_backend(indexed: bool, storage: &str, persist: bool, archive: bool) -> R
 ///
 /// Accepts `HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]` (options may
 /// be separated by `:` or `,` in any order). Defaults to `ro` and `cache_mode: None`
-/// (which defers to `HANZO_VM_VIRTIOFS_CACHE`, then `auto` so guest `MAP_SHARED`
+/// (which defaults to `auto` so guest `MAP_SHARED`
 /// mmap continues to work safely).
 fn parse_mount_parts(host: &str, guest: &str, opts: Option<&str>) -> Result<MountConfig> {
     if !guest.starts_with('/') {
@@ -1833,7 +1814,7 @@ mod tests {
             vm
         };
 
-        // Default: enabled with size=0, deflate_on_oom=true, free_page_reporting=true
+        // Always enabled unconditionally: size=0, deflate_on_oom=true, free_page_reporting=true
         let p_default = plan(&parse_vm(&[]), &Config::default(), None).unwrap();
         assert_eq!(
             p_default.balloon,
@@ -1843,37 +1824,6 @@ mod tests {
                 free_page_reporting: true,
             })
         );
-
-        // Opt-out via --no-balloon
-        let p_off = plan(&parse_vm(&["--no-balloon"]), &Config::default(), None).unwrap();
-        assert_eq!(p_off.balloon, None);
-
-        // Opt-out via vm.json config
-        let cfg_off = Config {
-            balloon: Some(false),
-            ..Default::default()
-        };
-        let p_cfg_off = plan(&parse_vm(&[]), &cfg_off, None).unwrap();
-        assert_eq!(p_cfg_off.balloon, None);
-
-        // Custom --balloon-size
-        let p_sized = plan(
-            &parse_vm(&["--balloon-size", "512MiB"]),
-            &Config::default(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(p_sized.balloon.as_ref().unwrap().size_bytes, 512 * MIB);
-
-        // --balloon-size >= --memory is rejected
-        let err = plan(
-            &parse_vm(&["--balloon-size", "2GiB"]),
-            &Config::default(),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(err.to_string().contains("--balloon-size"), "{err}");
     }
 
     #[test]
