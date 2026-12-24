@@ -434,14 +434,17 @@ fn prepare_vm_in_dir(
             if verbose {
                 eprintln!("hanzo-vm: creating working copy...");
             }
-            if persist {
+            let pre_resize_len = std::fs::metadata(&plan.source_rootfs)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let needs_warm = if persist {
                 // Stage into a sibling temp file, extend to target size, then rename
                 // atomically so a crashed or interrupted creation never leaves a
                 // truncated persistent disk or orphaned `.guest-auth` sidecar.
                 let mut staging = format!("{}.tmp.{}", work_rootfs, std::process::id());
                 let _ = std::fs::remove_file(&staging);
-                let init_res = (|| -> Result<()> {
-                    clone_rootfs(&plan.source_rootfs, &mut staging, false, target)?;
+                let init_res = (|| -> Result<bool> {
+                    let warm = clone_rootfs(&plan.source_rootfs, &mut staging, false, target)?;
                     let f = std::fs::OpenOptions::new().write(true).open(&staging)?;
                     let current = f.metadata()?.len();
                     require_capacity(target, current)?;
@@ -453,27 +456,26 @@ fn prepare_vm_in_dir(
                         format!("failed to move staged persistent disk into {work_rootfs}")
                     })?;
                     stamp::grant(&work_rootfs)?;
-                    Ok(())
+                    Ok(warm)
                 })();
-                if let Err(e) = init_res {
-                    let _ = std::fs::remove_file(&staging);
-                    return Err(e);
-                }
+                let warm = match init_res {
+                    Ok(warm) => warm,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&staging);
+                        return Err(e);
+                    }
+                };
                 skip_resize = true;
+                warm
             } else {
-                clone_rootfs(&plan.source_rootfs, &mut work_rootfs, true, target)?;
+                clone_rootfs(&plan.source_rootfs, &mut work_rootfs, true, target)?
+            };
+            if needs_warm && pre_resize_len > 0 {
+                let warm_path = work_rootfs.clone();
+                std::thread::spawn(move || {
+                    let _ = warm_data_extents(&warm_path, pre_resize_len);
+                });
             }
-            // The clone is a fresh vnode: its pages are cold even when the source
-            // is cached, and the guest's root mount pays for that in disk reads.
-            // Warm it sequentially while the VM is being configured and started.
-            let warm_path = work_rootfs.clone();
-            std::thread::spawn(move || {
-                if let Ok(f) = std::fs::File::open(&warm_path) {
-                    let mut reader = std::io::BufReader::with_capacity(1 << 20, f);
-                    let mut sink = std::io::sink();
-                    let _ = std::io::copy(&mut reader, &mut sink);
-                }
-            });
         }
     } else {
         // Create a minimal placeholder so the VM builder doesn't fail
@@ -591,38 +593,98 @@ fn try_ephemeral_cow(
     Ok(false)
 }
 
-/// Clone the base image to the working copy. macOS: APFS clonefile,
-/// always free. (`&mut String` matches the Linux variant, which may point
-/// the working copy at tmpfs.)
 #[cfg(target_os = "macos")]
 #[allow(clippy::ptr_arg)]
-fn clone_rootfs(source: &str, work_rootfs: &mut String, _discard: bool, _bytes: u64) -> Result<()> {
-    clone_file(source, work_rootfs)
+fn clone_rootfs(source: &str, work_rootfs: &mut String, _discard: bool, _bytes: u64) -> Result<bool> {
+    clone_file(source, work_rootfs)?;
+    Ok(true)
 }
 
-/// Clone the base image to the working copy. Reflink when the filesystem
-/// offers it (XFS/btrfs). Otherwise a throwaway disk goes to tmpfs when it
-/// fits: the sparse copy runs at page-cache speed, nothing is ever written
-/// back to storage, and teardown frees pages instead of evicting hundreds
-/// of MB of freshly written ext4 extents — on ext4 data dirs this is the
-/// difference between a steady 0.4 s boot and multi-second writeback
-/// stalls. Disks that are read back after the VM stops (checkpoint
-/// creation, stdio mode) stay in the instance dir.
 #[cfg(target_os = "linux")]
-fn clone_rootfs(source: &str, work_rootfs: &mut String, discard: bool, bytes: u64) -> Result<()> {
+fn clone_rootfs(source: &str, work_rootfs: &mut String, discard: bool, bytes: u64) -> Result<bool> {
     if vm::reflink_file(source, work_rootfs).is_ok() {
-        return Ok(());
+        return Ok(true);
     }
     if discard {
         if let Some(path) = tmpfs_work_path(bytes) {
             if clone_file(source, &path).is_ok() {
                 *work_rootfs = path;
-                return Ok(());
+                return Ok(false);
             }
             let _ = std::fs::remove_file(&path);
         }
     }
-    clone_file(source, work_rootfs)
+    clone_file(source, work_rootfs)?;
+    Ok(false)
+}
+
+fn warm_data_extents(path: &str, max_bytes: u64) -> std::io::Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(path)?;
+    let limit = file.metadata()?.len().min(max_bytes);
+    if limit == 0 {
+        return Ok(0);
+    }
+
+    let fd = file.as_raw_fd();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off: u64 = 0;
+    let mut warmed: u64 = 0;
+
+    while off < limit {
+        let data = unsafe { libc::lseek(fd, off as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return warm_range(fd, off, limit, &mut buf).map(|n| warmed + n);
+        }
+        let data = data as u64;
+        if data >= limit {
+            break;
+        }
+        let hole = unsafe { libc::lseek(fd, data as libc::off_t, libc::SEEK_HOLE) };
+        let end = if hole < 0 {
+            limit
+        } else {
+            (hole as u64).min(limit)
+        };
+        warmed += warm_range(fd, data, end, &mut buf)?;
+        off = end;
+    }
+
+    Ok(warmed)
+}
+
+fn warm_range(fd: std::os::fd::RawFd, start: u64, end: u64, buf: &mut [u8]) -> std::io::Result<u64> {
+    let mut pos = start;
+    let mut warmed = 0u64;
+    while pos < end {
+        let want = ((end - pos) as usize).min(buf.len());
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                want,
+                pos as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        pos += n as u64;
+        warmed += n as u64;
+    }
+    Ok(warmed)
 }
 
 /// Where this user's throwaway disks live on tmpfs. /dev/shm is shared by
@@ -1931,5 +1993,28 @@ mod tests {
         assert!(err.contains("hanzo-vm-guest-auth/2"), "{err}");
         assert!(err.contains(vm_proto::auth::GUEST_AUTH), "{err}");
         assert!(err.contains("ZAP1"), "{err}");
+    }
+
+    #[test]
+    fn warm_data_extents_skips_sparse_holes_and_extended_tail() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("sparse.ext4");
+        let mut f = std::fs::File::create(&img).unwrap();
+        f.write_all(&vec![0xAB; 4096]).unwrap();
+        let pre_resize_len = 8 * 1024 * 1024;
+        f.set_len(64 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let warmed = warm_data_extents(img.to_str().unwrap(), pre_resize_len).unwrap();
+        assert!(
+            warmed >= 4096,
+            "expected data extent to be warmed, got {warmed}"
+        );
+        assert!(
+            warmed <= 1024 * 1024,
+            "warm_data_extents read sparse holes or extended tail: {warmed} bytes"
+        );
     }
 }

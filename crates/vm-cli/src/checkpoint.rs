@@ -77,7 +77,7 @@ pub(crate) fn create(
         index_path
     } else {
         let ext4_path = format!("{}/{}.ext4", checkpoints_dir, name);
-        boot::clone_file(&prepared.work_rootfs, &ext4_path)?;
+        save_ext4_checkpoint(&prepared.work_rootfs, &ext4_path)?;
         ext4_path
     };
     // The source was stamped to get this far, and the checkpoint holds its guest.
@@ -195,6 +195,17 @@ pub(crate) fn delete(name: &str) -> Result<()> {
 
     eprintln!("hanzo-vm: checkpoint '{}' deleted", name);
     Ok(())
+}
+
+fn save_ext4_checkpoint(src: &str, dst: &str) -> Result<()> {
+    if std::fs::symlink_metadata(dst).is_ok() {
+        bail!("checkpoint file already exists at {}", dst);
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => boot::clone_file(src, dst),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to move {} -> {}", src, dst))),
+    }
 }
 
 /// Check if a checkpoint exists in either format.
@@ -404,4 +415,52 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn save_ext4_checkpoint_moves_in_place_same_fs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("work.ext4");
+        let dst = dir.path().join("saved.ext4");
+
+        let mut f = std::fs::File::create(&src).unwrap();
+        f.write_all(b"header").unwrap();
+        f.set_len(32 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let src_meta = std::fs::metadata(&src).unwrap();
+        let src_ino = src_meta.ino();
+        let src_blocks = src_meta.blocks();
+        save_ext4_checkpoint(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+
+        assert!(!src.exists());
+        let dst_meta = std::fs::metadata(&dst).unwrap();
+        assert_eq!(dst_meta.ino(), src_ino);
+        assert_eq!(dst_meta.len(), 32 * 1024 * 1024);
+        assert_eq!(dst_meta.blocks(), src_blocks);
+        assert!(dst_meta.blocks() * 512 < 1024 * 1024);
+    }
+
+    #[test]
+    fn save_ext4_checkpoint_refuses_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("work.ext4");
+        let dst = dir.path().join("existing.ext4");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+
+        assert!(save_ext4_checkpoint(src.to_str().unwrap(), dst.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        assert!(src.exists());
+
+        let dangling = dir.path().join("dangling.ext4");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(save_ext4_checkpoint(src.to_str().unwrap(), dangling.to_str().unwrap()).is_err());
+        assert!(src.exists());
+    }
 }

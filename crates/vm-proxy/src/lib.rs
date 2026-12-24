@@ -74,26 +74,25 @@ pub fn create_socketpair() -> anyhow::Result<(RawFd, RawFd)> {
         ));
     }
 
-    let host_fd = fds[1];
-
-    // Apple recommends SO_RCVBUF >= 2x SO_SNDBUF for VZFileHandleNetworkDeviceAttachment
     unsafe {
         let sndbuf: libc::c_int = 1024 * 1024;
         let rcvbuf: libc::c_int = 4 * 1024 * 1024;
-        libc::setsockopt(
-            host_fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &sndbuf as *const _ as _,
-            std::mem::size_of::<libc::c_int>() as _,
-        );
-        libc::setsockopt(
-            host_fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &rcvbuf as *const _ as _,
-            std::mem::size_of::<libc::c_int>() as _,
-        );
+        for fd in fds {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &sndbuf as *const _ as _,
+                std::mem::size_of::<libc::c_int>() as _,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const _ as _,
+                std::mem::size_of::<libc::c_int>() as _,
+            );
+        }
     }
 
     Ok((fds[0], fds[1]))

@@ -19,8 +19,8 @@ use crate::device::VZDevice;
 /// Gateway MAC address (locally administered).
 const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
 
-const TCP_RX_BUF_SIZE: usize = 65536;
-const TCP_TX_BUF_SIZE: usize = 65536;
+const TCP_RX_BUF_SIZE: usize = 262144;
+const TCP_TX_BUF_SIZE: usize = 262144;
 
 /// A new TCP connection from the guest, ready to be proxied.
 pub struct TcpConnection {
@@ -147,9 +147,11 @@ impl NetworkStack {
     /// Run the poll loop. Blocks the current thread.
     pub fn run(&mut self) {
         loop {
-            self.process_commands();
+            if !self.process_commands() {
+                break;
+            }
+            self.drain_pending_sends();
 
-            // Drain all available frames and inspect for TCP SYN
             self.device.drain_recv();
             self.inspect_pending_frames();
 
@@ -157,47 +159,48 @@ impl NetworkStack {
                 .poll(Self::now(), &mut self.device, &mut self.sockets);
 
             self.poll_tcp_sockets();
-            self.drain_pending_sends();
+            if self.drain_pending_sends() {
+                self.iface
+                    .poll(Self::now(), &mut self.device, &mut self.sockets);
+            }
             self.poll_dns_socket();
 
-            let delay = self
-                .iface
-                .poll_delay(Self::now(), &self.sockets)
-                .map(|d| {
-                    let micros = d.total_micros();
-                    if micros == 0 {
-                        std::time::Duration::from_millis(1)
-                    } else {
-                        std::time::Duration::from_micros(micros.min(50_000))
-                    }
-                })
-                .unwrap_or(std::time::Duration::from_millis(1));
+            if self.device.has_pending() {
+                continue;
+            }
 
-            std::thread::sleep(delay);
+            let Some(timeout_ms) = next_wait_ms(self.iface.poll_delay(Self::now(), &self.sockets))
+            else {
+                continue;
+            };
+
+            if !self.device.wait_readable(timeout_ms) {
+                break;
+            }
         }
     }
 
-    fn process_commands(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.try_recv() {
+    fn process_commands(&mut self) -> bool {
+        loop {
+            let cmd = match self.cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::error::TryRecvError::Empty) => return true,
+                Err(mpsc::error::TryRecvError::Disconnected) => return false,
+            };
             match cmd {
                 StackCommand::Send { id, payload } => {
-                    // Ignore sends for connections already removed by poll_tcp_sockets
                     if !self.connections.contains_key(&id.0) {
                         continue;
                     }
                     self.pending_send.entry(id.0).or_default().extend(&payload);
                 }
                 StackCommand::Close { id } => {
-                    // Connection may have already been cleaned up by poll_tcp_sockets
                     if !self.connections.contains_key(&id.0) {
                         self.pending_send.remove(&id.0);
                         self.closing.remove(&id.0);
                         continue;
                     }
-                    // Defer close until pending_send is drained so we don't
-                    // drop data that hasn't been pushed to smoltcp yet.
                     if self.pending_send.get(&id.0).is_none_or(|p| p.is_empty()) {
-                        // Nothing pending — close immediately
                         let socket = self.sockets.get_mut::<TcpSocket>(id.0);
                         socket.close();
                         self.connections.remove(&id.0);
@@ -278,10 +281,10 @@ impl NetworkStack {
         Some((ipv4.dst_addr(), tcp.dst_port()))
     }
 
-    fn drain_pending_sends(&mut self) {
+    fn drain_pending_sends(&mut self) -> bool {
+        let mut progressed = false;
         let handles: Vec<SocketHandle> = self.pending_send.keys().copied().collect();
         for handle in handles {
-            // Socket may have been removed by poll_tcp_sockets — discard stale entry
             if !self.connections.contains_key(&handle) && !self.closing.contains(&handle) {
                 self.pending_send.remove(&handle);
                 continue;
@@ -289,7 +292,6 @@ impl NetworkStack {
             let socket = self.sockets.get_mut::<TcpSocket>(handle);
             let mut drained_empty = false;
             if let Some(pending) = self.pending_send.get_mut(&handle) {
-                // Loop to drain both slices of the VecDeque ring buffer
                 while !pending.is_empty() && socket.can_send() {
                     let (a, _) = pending.as_slices();
                     if a.is_empty() {
@@ -299,6 +301,7 @@ impl NetworkStack {
                         Ok(0) => break,
                         Ok(n) => {
                             pending.drain(..n);
+                            progressed = true;
                         }
                         Err(e) => {
                             warn!("failed to send to guest: {e}");
@@ -309,15 +312,15 @@ impl NetworkStack {
                 }
                 drained_empty = pending.is_empty();
             }
-            // If this socket was waiting to close and all data is now flushed,
-            // initiate the TCP close (FIN).
             if drained_empty && self.closing.remove(&handle) {
                 let socket = self.sockets.get_mut::<TcpSocket>(handle);
                 socket.close();
                 self.connections.remove(&handle);
                 self.pending_send.remove(&handle);
+                progressed = true;
             }
         }
+        progressed
     }
 
     fn poll_tcp_sockets(&mut self) {
@@ -407,5 +410,132 @@ impl NetworkStack {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
         Instant::from_micros(ts.as_micros() as i64)
+    }
+}
+
+fn next_wait_ms(delay: Option<smoltcp::time::Duration>) -> Option<i32> {
+    match delay {
+        Some(d) if d.total_micros() == 0 => None,
+        _ => Some(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_wait_ms_skips_wait_when_zero_and_caps_active_timer() {
+        assert_eq!(next_wait_ms(Some(smoltcp::time::Duration::ZERO)), None);
+        assert_eq!(
+            next_wait_ms(Some(smoltcp::time::Duration::from_millis(200))),
+            Some(1)
+        );
+        assert_eq!(next_wait_ms(None), Some(1));
+    }
+
+    #[test]
+    fn stack_streams_multi_window_download_without_timer_stalls() {
+        let (guest_fd, host_fd) = crate::create_socketpair().unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let cidr = GuestCidr::default();
+        let stack_cidr = cidr.clone();
+
+        let stack_thread = std::thread::spawn(move || {
+            let mut stack = NetworkStack::new(host_fd, stack_cidr, event_tx, cmd_rx);
+            stack.run();
+        });
+
+        let mut guest_dev = VZDevice::new(guest_fd);
+        let guest_mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        let guest_ip = cidr.guest_ip();
+        let remote_ip = Ipv4Address::new(93, 184, 216, 34);
+        let mut guest_iface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(guest_mac)),
+            &mut guest_dev,
+            NetworkStack::now(),
+        );
+        guest_iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::Ipv4(guest_ip), cidr.prefix_len()))
+                .unwrap();
+        });
+        guest_iface
+            .routes_mut()
+            .add_default_ipv4_route(cidr.gateway_ip())
+            .unwrap();
+
+        let mut guest_sockets = SocketSet::new(vec![]);
+        let mut client = TcpSocket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]),
+        );
+        client
+            .connect(
+                guest_iface.context(),
+                (IpAddress::Ipv4(remote_ip), 80),
+                49152,
+            )
+            .unwrap();
+        let client_handle = guest_sockets.add(client);
+
+        const TOTAL: usize = 2 * 1024 * 1024;
+        let payload = vec![0x42u8; TOTAL];
+        let mut sent = false;
+        let mut received = 0usize;
+        let mut recv_buf = vec![0u8; 65536];
+        let start = std::time::Instant::now();
+
+        while received < TOTAL && start.elapsed() < std::time::Duration::from_secs(5) {
+            guest_dev.drain_recv();
+            guest_iface.poll(NetworkStack::now(), &mut guest_dev, &mut guest_sockets);
+
+            if !sent {
+                while let Ok(ev) = event_rx.try_recv() {
+                    if let StackEvent::NewConnection(conn) = ev {
+                        for chunk in payload.chunks(65536) {
+                            cmd_tx
+                                .send(StackCommand::Send {
+                                    id: conn.id,
+                                    payload: chunk.to_vec(),
+                                })
+                                .unwrap();
+                        }
+                        sent = true;
+                    }
+                }
+            }
+
+            let sock = guest_sockets.get_mut::<TcpSocket>(client_handle);
+            while sock.can_recv() {
+                match sock.recv_slice(&mut recv_buf) {
+                    Ok(n) if n > 0 => received += n,
+                    _ => break,
+                }
+            }
+
+            guest_iface.poll(NetworkStack::now(), &mut guest_dev, &mut guest_sockets);
+            if !guest_dev.has_pending() {
+                let _ = guest_dev.wait_readable(1);
+            }
+        }
+
+        let elapsed = start.elapsed();
+        assert_eq!(received, TOTAL, "did not receive full payload in {:?}", elapsed);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "2 MiB download took {:?} — proxy poll loop is still stalling",
+            elapsed
+        );
+
+        unsafe {
+            libc::close(guest_fd);
+        }
+        drop(cmd_tx);
+        let _ = stack_thread.join();
+        unsafe {
+            libc::close(host_fd);
+        }
     }
 }

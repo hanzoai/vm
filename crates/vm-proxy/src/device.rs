@@ -74,6 +74,30 @@ impl VZDevice {
     pub fn pending_frames(&self) -> impl Iterator<Item = &[u8]> {
         self.pending_rx.iter().map(|v| v.as_slice())
     }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending_rx.is_empty()
+    }
+
+    pub fn wait_readable(&self, timeout_ms: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return err.kind() == std::io::ErrorKind::Interrupted;
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return false;
+        }
+        if pfd.revents & libc::POLLHUP != 0 && pfd.revents & libc::POLLIN == 0 {
+            return false;
+        }
+        true
+    }
 }
 
 pub struct VZRxToken {
@@ -201,5 +225,30 @@ mod tests {
     fn is_icmp_ignores_short_frames() {
         assert!(!VZDevice::is_icmp(&[]));
         assert!(!VZDevice::is_icmp(&[0u8; 23])); // too short to read proto field
+    }
+
+    #[test]
+    fn wait_readable_wakes_immediately_on_incoming_frame() {
+        let (vm_fd, host_fd) = crate::create_socketpair().unwrap();
+        let device = VZDevice::new(host_fd);
+        let payload = [0u8; 64];
+        let sent = unsafe {
+            libc::send(
+                vm_fd,
+                payload.as_ptr() as *const libc::c_void,
+                payload.len(),
+                0,
+            )
+        };
+        assert_eq!(sent, payload.len() as isize);
+
+        let t0 = std::time::Instant::now();
+        assert!(device.wait_readable(50));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(20));
+
+        unsafe {
+            libc::close(vm_fd);
+            libc::close(host_fd);
+        }
     }
 }

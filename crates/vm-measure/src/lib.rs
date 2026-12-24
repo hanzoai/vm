@@ -404,15 +404,113 @@ impl Cache {
     }
 }
 
-/// SHA-384 of a file's bytes, read a megabyte at a time.
+/// SHA-384 of a file's bytes, skipping sparse holes via SEEK_DATA/SEEK_HOLE on Unix.
+#[cfg(unix)]
 pub fn digest_file(path: &Path) -> Result<Digest> {
-    let file =
+    use std::os::fd::AsRawFd;
+
+    let mut file =
         std::fs::File::open(path).with_context(|| format!("measuring {}", path.display()))?;
-    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let len = file
+        .metadata()
+        .with_context(|| format!("measuring {}", path.display()))?
+        .len();
+    let fd = file.as_raw_fd();
+    let mut hasher = Sha384::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut pos: u64 = 0;
+
+    while pos < len {
+        let data = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                hash_zeros(&mut hasher, len - pos);
+                break;
+            }
+            return digest_file_sequential(&mut file, pos, &mut hasher, &mut buf, path);
+        }
+        let data = (data as u64).min(len);
+        if data > pos {
+            hash_zeros(&mut hasher, data - pos);
+            pos = data;
+        }
+        let hole = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_HOLE) };
+        let end = if hole < 0 {
+            len
+        } else {
+            (hole as u64).min(len)
+        };
+        while pos < end {
+            let want = ((end - pos) as usize).min(buf.len());
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    want,
+                    pos as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).with_context(|| format!("reading {}", path.display()));
+            }
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n as usize]);
+            pos += n as u64;
+        }
+    }
+
+    Ok(Digest(hasher.finalize().into()))
+}
+
+#[cfg(unix)]
+fn hash_zeros(hasher: &mut Sha384, mut count: u64) {
+    static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    while count > 0 {
+        let n = (count as usize).min(ZEROS.len());
+        hasher.update(&ZEROS[..n]);
+        count -= n as u64;
+    }
+}
+
+#[cfg(unix)]
+fn digest_file_sequential(
+    file: &mut std::fs::File,
+    pos: u64,
+    hasher: &mut Sha384,
+    buf: &mut [u8],
+    path: &Path,
+) -> Result<Digest> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(pos))
+        .with_context(|| format!("seeking {}", path.display()))?;
+    loop {
+        let n = file
+            .read(buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Digest(hasher.clone().finalize().into()))
+}
+
+/// SHA-384 of a file's bytes, read a megabyte at a time.
+#[cfg(not(unix))]
+pub fn digest_file(path: &Path) -> Result<Digest> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("measuring {}", path.display()))?;
     let mut hasher = Sha384::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = reader
+        let n = file
             .read(&mut buf)
             .with_context(|| format!("reading {}", path.display()))?;
         if n == 0 {
@@ -599,6 +697,31 @@ mod tests {
         let bytes: Vec<u8> = (0..(2 * (1 << 20) + 7)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(digest_file(&path).unwrap(), Digest::of(&bytes));
+    }
+
+    #[test]
+    fn sparse_file_digest_matches_exact_bytes() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let mixed = dir.path().join("mixed.ext4");
+        let mut f = std::fs::File::create(&mixed).unwrap();
+        f.seek(SeekFrom::Start(2 * 1024 * 1024)).unwrap();
+        f.write_all(b"middle-chunk").unwrap();
+        f.seek(SeekFrom::Start(6 * 1024 * 1024 + 13)).unwrap();
+        f.write_all(&vec![0x5A; 131_072]).unwrap();
+        f.set_len(10 * 1024 * 1024 + 37).unwrap();
+        drop(f);
+        let raw = std::fs::read(&mixed).unwrap();
+        assert_eq!(digest_file(&mixed).unwrap(), Digest::of(&raw));
+
+        let all_zeros = dir.path().join("zeros.ext4");
+        let f = std::fs::File::create(&all_zeros).unwrap();
+        f.set_len(4 * 1024 * 1024 + 19).unwrap();
+        drop(f);
+        let raw_zeros = std::fs::read(&all_zeros).unwrap();
+        assert_eq!(digest_file(&all_zeros).unwrap(), Digest::of(&raw_zeros));
     }
 
     /// The cache answers from the file's identity, and recomputes when the
