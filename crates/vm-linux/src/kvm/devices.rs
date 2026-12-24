@@ -819,12 +819,6 @@ fn configure_tap_offloads(
     }
 }
 
-fn vhost_net_enabled() -> bool {
-    std::env::var("HANZO_VM_VHOST_NET")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
-}
-
 /// Return a 4-byte little-endian window of a 6-byte MAC starting at `offset`
 /// so byte-wise `ioread8` / halfword / word reads all observe the full MAC.
 fn mac_config_window(mac: &[u8; 6], offset: u64) -> u32 {
@@ -1024,9 +1018,6 @@ struct VhostNetState {
 
 impl VhostNetState {
     fn try_open() -> Option<Self> {
-        if !vhost_net_enabled() {
-            return None;
-        }
         Self::open_device("/dev/vhost-net").ok()
     }
 

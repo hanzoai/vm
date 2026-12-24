@@ -184,16 +184,13 @@ fn resolve_virtiofs_cache_mode(per_mount: Option<&str>) -> &'static str {
 }
 
 /// Build the `virtiofsd` launch command for one shared directory.
-/// Defaults to `--sandbox none` so rootless hosts (e.g. `evo` or Ubuntu hosts
-/// with `apparmor_restrict_unprivileged_userns=1`) never fail on user-namespace
-/// setup; operators on privileged hosts can opt in via
-/// `HANZO_VM_VIRTIOFS_SANDBOX=namespace|chroot|none`.
+/// Always uses `--sandbox none` so rootless hosts (e.g. `evo` or Ubuntu hosts
+/// with `apparmor_restrict_unprivileged_userns=1`) work out of the box.
 fn virtiofsd_command(
     fsd_bin: &Path,
     socket: &Path,
     host_path: &str,
     cache_mode: &str,
-    sandbox_mode: &str,
     nofile_limit: u64,
 ) -> Command {
     let mut cmd = Command::new(fsd_bin);
@@ -203,7 +200,7 @@ fn virtiofsd_command(
         .arg("--cache")
         .arg(cache_mode)
         .arg("--sandbox")
-        .arg(sandbox_mode)
+        .arg("none")
         .arg("--rlimit-nofile")
         .arg(nofile_limit.to_string());
     cmd
@@ -561,10 +558,6 @@ impl VirtualMachine {
         if !self.config.mounts.is_empty() {
             let fsd_bin = find_binary("virtiofsd")
                 .ok_or_else(|| VzError::new("virtiofsd not found on PATH or in ~/.local/bin"))?;
-            let sandbox_mode = std::env::var("HANZO_VM_VIRTIOFS_SANDBOX")
-                .ok()
-                .filter(|v| matches!(v.as_str(), "none" | "namespace" | "chroot"))
-                .unwrap_or_else(|| "none".to_string());
             let nofile_limit = virtiofsd_nofile_limit();
             for mount in &self.config.mounts {
                 let socket = self.run_dir.join(format!("fs-{}.sock", mount.tag));
@@ -576,7 +569,6 @@ impl VirtualMachine {
                     &socket,
                     &mount.host_path,
                     cache_mode,
-                    &sandbox_mode,
                     nofile_limit,
                 )
                 .stdin(Stdio::null())
@@ -1087,7 +1079,6 @@ mod tests {
             Path::new("/run/x/fs-data.sock"),
             "/var/lib/data",
             "auto",
-            "none",
             500_000,
         );
         let args: Vec<_> = cmd.get_args().collect();

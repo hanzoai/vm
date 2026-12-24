@@ -12,11 +12,7 @@ pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 8;
 pub const MAX_UPLOAD_CONCURRENCY: usize = 64;
 
 pub fn configured_upload_concurrency() -> usize {
-    std::env::var("HANZO_VM_S3_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, MAX_UPLOAD_CONCURRENCY))
-        .unwrap_or(DEFAULT_UPLOAD_CONCURRENCY)
+    DEFAULT_UPLOAD_CONCURRENCY
 }
 
 /// Trait for content-addressable chunk storage backends.
