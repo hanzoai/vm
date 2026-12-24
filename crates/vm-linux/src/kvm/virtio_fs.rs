@@ -406,6 +406,22 @@ impl VirtioFsBackend {
             None => return 0,
         };
 
+        // FUSE_FORGET and FUSE_BATCH_FORGET are one-way notifications: Linux's
+        // virtiofs driver queues them with zero writable descriptors (no reply
+        // buffer). Dispatch them before reserving FuseOutHeader or every guest
+        // forget is silently dropped and InodeTable / deleted O_PATH FDs leak.
+        match hdr.opcode {
+            FUSE_FORGET => {
+                self.op_forget(hdr.nodeid, &mut reader);
+                return 0;
+            }
+            FUSE_BATCH_FORGET => {
+                self.op_batch_forget(&mut reader);
+                return 0;
+            }
+            _ => {}
+        }
+
         // Reserve space for the response header; it's rewritten at the end.
         let placeholder = FuseOutHeader::default();
         if !writer.write_struct(&placeholder) {
@@ -415,14 +431,6 @@ impl VirtioFsBackend {
         let done = match hdr.opcode {
             FUSE_INIT => self.op_init(&mut reader, &mut writer),
             FUSE_DESTROY | FUSE_ACCESS | FUSE_FLUSH => Ok(0),
-            FUSE_FORGET => {
-                self.op_forget(hdr.nodeid, &mut reader);
-                return 0; // no reply
-            }
-            FUSE_BATCH_FORGET => {
-                self.op_batch_forget(&mut reader);
-                return 0;
-            }
             FUSE_LOOKUP => self.op_lookup(hdr.nodeid, &mut reader, &mut writer),
             FUSE_GETATTR => self.op_getattr(hdr.nodeid, &mut reader, &mut writer),
             FUSE_SETATTR => self.op_setattr(hdr.nodeid, &mut reader, &mut writer),

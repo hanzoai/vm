@@ -151,22 +151,37 @@ fn hold_snapshot_cid(config: &serde_json::Value) -> Result<Option<GuestCid>> {
 /// Target `RLIMIT_NOFILE` passed to `virtiofsd --rlimit-nofile`: bounded by
 /// this process's hard limit (and 1_048_576) so unprivileged `virtiofsd` raises
 /// its soft limit to the full allowed ceiling without hitting `EPERM`.
-fn virtiofsd_nofile_limit() -> u64 {
+fn clamp_virtiofsd_nofile_limit(hard_limit: u64, nr_open: Option<u64>) -> u64 {
     const TARGET_NOFILE: u64 = 1_048_576;
+    let ceiling = match nr_open {
+        Some(n) if n > 0 => n.min(TARGET_NOFILE),
+        _ => TARGET_NOFILE,
+    };
+    if hard_limit == 0 {
+        65_536.min(ceiling)
+    } else {
+        hard_limit.min(ceiling)
+    }
+}
+
+fn virtiofsd_nofile_limit() -> u64 {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        return 65_536;
-    }
-    if lim.rlim_max == libc::RLIM_INFINITY {
-        TARGET_NOFILE
-    } else if lim.rlim_cur > TARGET_NOFILE {
-        lim.rlim_cur
+    let hard = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        if lim.rlim_max == libc::RLIM_INFINITY {
+            u64::MAX
+        } else {
+            lim.rlim_max as u64
+        }
     } else {
-        lim.rlim_max.min(TARGET_NOFILE)
-    }
+        0
+    };
+    let nr_open = std::fs::read_to_string("/proc/sys/fs/nr_open")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    clamp_virtiofsd_nofile_limit(hard, nr_open)
 }
 
 /// Resolve the `virtiofsd --cache` mode for one mount.
@@ -179,13 +194,18 @@ fn resolve_virtiofs_cache_mode(per_mount: Option<&str>) -> &'static str {
     match per_mount {
         Some("never") => "never",
         Some("always") => "always",
+        Some("metadata") => "metadata",
         _ => "auto",
     }
 }
 
 /// Build the `virtiofsd` launch command for one shared directory.
 /// Always uses `--sandbox none` so rootless hosts (e.g. `evo` or Ubuntu hosts
-/// with `apparmor_restrict_unprivileged_userns=1`) work out of the box.
+/// with `apparmor_restrict_unprivileged_userns=1`) work out of the box,
+/// `--inode-file-handles=prefer` to avoid pinning host `O_PATH` FDs,
+/// `--no-readdirplus` to prevent multi-million-file directory scans from
+/// bloating `virtiofsd`'s private inode map (`RssAnon`), `--log-level warn`,
+/// and `MALLOC_ARENA_MAX=2` to bound glibc per-thread heap arenas.
 fn virtiofsd_command(
     fsd_bin: &Path,
     socket: &Path,
@@ -201,8 +221,15 @@ fn virtiofsd_command(
         .arg(cache_mode)
         .arg("--sandbox")
         .arg("none")
+        .arg("--inode-file-handles=prefer")
+        .arg("--no-readdirplus")
+        .arg("--log-level")
+        .arg("warn")
         .arg("--rlimit-nofile")
         .arg(nofile_limit.to_string());
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        cmd.env("MALLOC_ARENA_MAX", "2");
+    }
     cmd
 }
 
@@ -1092,11 +1119,23 @@ mod tests {
                 "auto",
                 "--sandbox",
                 "none",
+                "--inode-file-handles=prefer",
+                "--no-readdirplus",
+                "--log-level",
+                "warn",
                 "--rlimit-nofile",
                 "500000",
             ]
         );
         assert!(virtiofsd_nofile_limit() >= 1024);
+    }
+
+    #[test]
+    fn virtiofsd_nofile_clamp_and_cache_modes() {
+        assert_eq!(resolve_virtiofs_cache_mode(Some("metadata")), "metadata");
+        assert_eq!(clamp_virtiofsd_nofile_limit(u64::MAX, Some(524_288)), 524_288);
+        assert_eq!(clamp_virtiofsd_nofile_limit(4_194_304, Some(4_194_304)), 1_048_576);
+        assert_eq!(clamp_virtiofsd_nofile_limit(65_536, Some(1_048_576)), 65_536);
     }
 
     #[test]
