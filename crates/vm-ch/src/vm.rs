@@ -191,7 +191,8 @@ fn virtiofsd_command(
         .arg("--sandbox")
         .arg(sandbox_mode)
         .arg("--rlimit-nofile")
-        .arg(nofile_limit.to_string());
+        .arg(nofile_limit.to_string())
+        .arg("--inode-file-handles=prefer");
     cmd
 }
 
@@ -1078,6 +1079,7 @@ mod tests {
                 "none",
                 "--rlimit-nofile",
                 "500000",
+                "--inode-file-handles=prefer",
             ]
         );
         assert!(virtiofsd_nofile_limit() >= 1024);
