@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -938,6 +938,55 @@ impl VirtualMachine {
         Ok(unsafe { TcpStream::from_raw_fd(stream.into_raw_fd()) })
     }
 
+    /// Register a host-side listener for guest→host vsock connections on `port`.
+    /// Cloud Hypervisor's hybrid vsock connects to `<vsock_socket>_<port>` whenever
+    /// the guest dials `(VMADDR_CID_HOST=2, port)`.
+    pub fn listen_on_vsock_port(&self, port: u32) -> Result<VsockListener> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listen_path = format!("{}_{}", self.vsock_socket, port);
+        remove_stale_socket(&listen_path);
+        let listener = UnixListener::bind(&listen_path).map_err(|e| {
+            VzError::new(format!("bind hybrid vsock listener {}: {}", listen_path, e))
+        })?;
+        let _ = std::fs::set_permissions(&listen_path, std::fs::Permissions::from_mode(0o600));
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| VzError::new(format!("vsock listener nonblocking: {}", e)))?;
+
+        let (tx, rx) = crossbeam_channel::unbounded::<TcpStream>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+
+        let thread = std::thread::Builder::new()
+            .name(format!("hanzo-vsock-listen-{port}"))
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((unix_stream, _)) => {
+                            let _ = unix_stream.set_nonblocking(false);
+                            let tcp = unsafe { TcpStream::from_raw_fd(unix_stream.into_raw_fd()) };
+                            if tx.send(tcp).is_err() {
+                                break;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| VzError::new(format!("spawn vsock listener thread: {}", e)))?;
+
+        Ok(VsockListener {
+            rx,
+            stop,
+            socket_path: listen_path,
+            thread: Some(thread),
+        })
+    }
+
     pub fn state(&self) -> VmState {
         if self.running.load(Ordering::Acquire) {
             if self.paused.load(Ordering::Acquire) {
@@ -948,6 +997,30 @@ impl VirtualMachine {
         } else {
             VmState::Stopped
         }
+    }
+}
+
+/// Active host-side hybrid vsock listener for guest→host connections.
+pub struct VsockListener {
+    rx: Receiver<TcpStream>,
+    stop: Arc<AtomicBool>,
+    socket_path: String,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VsockListener {
+    pub fn incoming(&self) -> &Receiver<TcpStream> {
+        &self.rx
+    }
+}
+
+impl Drop for VsockListener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        remove_stale_socket(&self.socket_path);
     }
 }
 

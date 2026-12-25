@@ -5,13 +5,14 @@ use std::os::unix::io::FromRawFd;
 use block2::RcBlock;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, AnyThread};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_foundation::{
     NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSString,
 };
 use objc2_virtualization::{
-    VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtualMachine, VZVirtualMachineState,
+    VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketListener,
+    VZVirtioSocketListenerDelegate, VZVirtualMachine, VZVirtualMachineState,
 };
 
 use crate::configuration::VirtualMachineConfiguration;
@@ -105,6 +106,86 @@ impl VirtualMachineStateObserver {
     fn new() -> Retained<Self> {
         let this = Self::alloc().set_ivars(());
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+struct VsockDelegateIvars {
+    tx: Sender<TcpStream>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "HanzoVsockListenerDelegate"]
+    #[ivars = VsockDelegateIvars]
+    struct VsockListenerDelegate;
+
+    unsafe impl NSObjectProtocol for VsockListenerDelegate {}
+
+    unsafe impl VZVirtioSocketListenerDelegate for VsockListenerDelegate {
+        #[unsafe(method(listener:shouldAcceptNewConnection:fromSocketDevice:))]
+        fn listener_should_accept_new_connection(
+            &self,
+            _listener: &VZVirtioSocketListener,
+            connection: &VZVirtioSocketConnection,
+            _socket_device: &VZVirtioSocketDevice,
+        ) -> bool {
+            let fd = unsafe { connection.fileDescriptor() };
+            if fd < 0 {
+                false
+            } else {
+                let duped = unsafe { libc::dup(fd) };
+                if duped < 0 {
+                    false
+                } else {
+                    let stream = unsafe { TcpStream::from_raw_fd(duped) };
+                    self.ivars().tx.send(stream).is_ok()
+                }
+            }
+        }
+    }
+);
+
+impl VsockListenerDelegate {
+    fn new(tx: Sender<TcpStream>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(VsockDelegateIvars { tx });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Active host-side vsock listener registered on a `VZVirtioSocketDevice`.
+/// Removes the listener from the VM when dropped.
+pub struct VsockListener {
+    port: u32,
+    rx: Receiver<TcpStream>,
+    machine: ThreadSafe<Retained<VZVirtualMachine>>,
+    queue: Queue,
+    _listener: ThreadSafe<Retained<VZVirtioSocketListener>>,
+    _delegate: ThreadSafe<Retained<VsockListenerDelegate>>,
+}
+
+impl VsockListener {
+    /// Channel delivering accepted guest→host vsock connections.
+    pub fn incoming(&self) -> &Receiver<TcpStream> {
+        &self.rx
+    }
+}
+
+impl Drop for VsockListener {
+    fn drop(&mut self) {
+        let port = self.port;
+        let machine = ThreadSafe(self.machine.0.clone());
+        let block = RcBlock::new(move || {
+            let devices = unsafe { machine.socketDevices() };
+            if !devices.is_empty() {
+                let device_obj = devices.objectAtIndex(0);
+                let device: &VZVirtioSocketDevice =
+                    unsafe { &*(&*device_obj as *const _ as *const VZVirtioSocketDevice) };
+                unsafe {
+                    device.removeSocketListenerForPort(port);
+                }
+            }
+        });
+        self.queue.exec_block_sync(&block);
     }
 }
 
@@ -299,6 +380,42 @@ impl VirtualMachine {
 
         rx.recv()
             .map_err(|_| VzError::new("vsock connection channel closed"))?
+    }
+
+    /// Register a host-side listener for guest→host vsock connections on `port`.
+    pub fn listen_on_vsock_port(&self, port: u32) -> Result<VsockListener> {
+        let (tx, rx) = crossbeam_channel::unbounded::<TcpStream>();
+        let delegate = ThreadSafe(VsockListenerDelegate::new(tx));
+        let listener = ThreadSafe(unsafe { VZVirtioSocketListener::new() });
+        unsafe {
+            listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate.0)));
+        }
+
+        let machine = ThreadSafe(self.ctx.machine.0.clone());
+        let listener_reg = ThreadSafe(listener.0.clone());
+        let registered = self.queue.exec_sync(move || {
+            let devices = unsafe { machine.socketDevices() };
+            if devices.is_empty() {
+                return Err(VzError::new("No socket devices found on the VM"));
+            }
+            let device_obj = devices.objectAtIndex(0);
+            let device: &VZVirtioSocketDevice =
+                unsafe { &*(&*device_obj as *const _ as *const VZVirtioSocketDevice) };
+            unsafe {
+                device.setSocketListener_forPort(&listener_reg, port);
+            }
+            Ok(())
+        });
+        registered?;
+
+        Ok(VsockListener {
+            port,
+            rx,
+            machine: ThreadSafe(self.ctx.machine.0.clone()),
+            queue: self.queue.clone(),
+            _listener: listener,
+            _delegate: delegate,
+        })
     }
 
     pub fn state(&self) -> VmState {

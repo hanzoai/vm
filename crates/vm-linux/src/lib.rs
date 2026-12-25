@@ -28,7 +28,7 @@ pub use storage::{
     DiskImageAttachment, DiskImageCachingMode, DiskImageSynchronizationMode, NbdAttachment,
     StorageAttachment, StorageDevice, VirtioBlockDevice,
 };
-pub use vm::{VirtualMachine, VmState};
+pub use vm::{VirtualMachine, VmState, VsockListener};
 
 /// Kernel console device name for this backend (PL011 UART).
 pub const CONSOLE_DEVICE: &str = "ttyAMA0";

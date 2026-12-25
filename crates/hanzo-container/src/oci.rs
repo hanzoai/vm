@@ -1541,4 +1541,58 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn rejects_untrusted_host_dev_gpu_mounts_and_devices_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let strict = SecurityPolicy::hip1146_strict();
+
+        // Arbitrary host /dev bind mounts (including GPU/VFIO/DRI nodes) are refused fail-closed.
+        for dev_path in [
+            "/dev",
+            "/dev/nvidia0",
+            "/dev/nvidiactl",
+            "/dev/kfd",
+            "/dev/dri/renderD128",
+            "/dev/vfio/12",
+        ] {
+            let mut spec = sample_sandbox_spec();
+            spec.mounts.push(OciMount {
+                destination: dev_path.to_string(),
+                mount_type: "bind".to_string(),
+                source: dev_path.to_string(),
+                options: vec!["rbind".to_string(), "ro".to_string()],
+            });
+            let raw = serde_json::to_vec(&spec).unwrap();
+            let err = VmPlan::from_oci_spec("sb-dev-mount", tmp.path(), &spec, &raw, &strict)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("forbidden host mount path"),
+                "expected '{dev_path}' bind mount rejection, got: {err}"
+            );
+        }
+
+        // Direct OCI linux.devices passthrough is also refused fail-closed by default.
+        let mut dev_spec = sample_sandbox_spec();
+        dev_spec.linux.as_mut().unwrap().devices.push(OciDevice {
+            path: "/dev/nvidia0".to_string(),
+            dev_type: "c".to_string(),
+            major: 195,
+            minor: 0,
+        });
+        let raw = serde_json::to_vec(&dev_spec).unwrap();
+        let err = VmPlan::from_oci_spec("sb-dev-node", tmp.path(), &dev_spec, &raw, &strict)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("host device passthrough is forbidden"), "{err}");
+
+        // Explicit opt-out permits host devices when the operator consciously allows it.
+        let mut opted_in = strict;
+        opted_in.deny_host_devices = false;
+        assert!(
+            VmPlan::from_oci_spec("sb-dev-node-optin", tmp.path(), &dev_spec, &raw, &opted_in)
+                .is_ok()
+        );
+    }
 }

@@ -16,6 +16,15 @@ pub mod auth;
 /// The vsock address each guest holds, one allocator for every backend.
 pub mod cid;
 
+/// OS-native GPU acceleration modes, host capabilities, and bridge protocol constants.
+pub mod gpu;
+
+pub use gpu::{
+    validate_loopback_endpoint, GpuMode, GpuPlan, HostGpuCapability, DEFAULT_GPU_BRIDGE_HOST_PORT,
+    DEFAULT_GPU_HOST_ENDPOINT, GUEST_ENV_GPU_BACKEND, GUEST_ENV_GPU_BRIDGE,
+    GUEST_ENV_GPU_BRIDGE_HTTP, GUEST_ENV_HYPERVISOR, VSOCK_PORT_GPU_BRIDGE,
+};
+
 // --- Exec protocol ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

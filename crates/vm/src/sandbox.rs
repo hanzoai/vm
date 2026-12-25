@@ -12,6 +12,7 @@ use crossbeam_channel::Receiver;
 use crate::backend::network::FileHandleNetworkAttachment;
 use crate::backend::terminal;
 use crate::backend::*;
+use crate::gpu::{detect_host_gpu_capability, resolve_gpu_plan, GpuBridgeHandle, GpuMode, GpuPlan};
 
 use vm_proto::auth::{self, Token};
 use vm_proto::frame::{self, BinCodec};
@@ -156,6 +157,9 @@ pub struct VmConfigBuilder {
     nbd_uri: Option<String>,
     mounts: Vec<MountConfig>,
     sync_disk: bool,
+    gpu_mode: GpuMode,
+    gpu_bridge_port: Option<u16>,
+    gpu_plan: Option<GpuPlan>,
 }
 
 impl VmConfigBuilder {
@@ -178,6 +182,9 @@ impl VmConfigBuilder {
             nbd_uri: None,
             mounts: Vec::new(),
             sync_disk: true,
+            gpu_mode: GpuMode::None,
+            gpu_bridge_port: None,
+            gpu_plan: None,
         }
     }
 
@@ -294,9 +301,47 @@ impl VmConfigBuilder {
         self
     }
 
+    /// Select OS-native GPU acceleration mode (default: `GpuMode::None`).
+    pub fn gpu_mode(mut self, mode: GpuMode) -> Self {
+        self.gpu_mode = mode;
+        self
+    }
+
+    /// Override the host loopback port for the GPU vsock bridge (strictly `127.0.0.1:<port>`).
+    pub fn gpu_bridge_port(mut self, port: u16) -> Self {
+        self.gpu_bridge_port = Some(port);
+        self
+    }
+
+    /// Supply a pre-resolved, validated [`GpuPlan`] directly.
+    pub fn gpu_plan(mut self, plan: GpuPlan) -> Self {
+        self.gpu_plan = Some(plan);
+        self
+    }
+
     pub fn build(self) -> Result<Sandbox> {
         let kernel_path = self.kernel.context("kernel path is required")?;
         let rootfs_path = self.rootfs.context("rootfs path is required")?;
+
+        // Fail closed on unavailable GPU modes or invalid bridge ports before touching hypervisor resources.
+        let gpu_plan = match self.gpu_plan {
+            Some(plan) => match self.gpu_bridge_port {
+                Some(port) => plan
+                    .with_host_bridge_port(port)
+                    .map_err(|e| anyhow::anyhow!(e))?,
+                None => plan,
+            },
+            None => {
+                let cap = detect_host_gpu_capability();
+                let mut plan = resolve_gpu_plan(self.gpu_mode, &cap)?;
+                if let Some(port) = self.gpu_bridge_port {
+                    plan = plan
+                        .with_host_bridge_port(port)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                }
+                plan
+            }
+        };
 
         if !VirtualMachine::supported() {
             bail!("Virtualization is not supported on this machine");
@@ -481,6 +526,8 @@ impl VmConfigBuilder {
             token,
             mounts: Mutex::new(mount_requests),
             _console: shown,
+            gpu_plan,
+            gpu_bridge: Mutex::new(None),
         })
     }
 }
@@ -579,6 +626,10 @@ pub struct Sandbox {
     /// This run's secret. It lives in this process and in the guest, nowhere else.
     token: Token,
     mounts: Mutex<Vec<MountRequest>>,
+    /// Resolved OS-native GPU plan for this sandbox.
+    gpu_plan: GpuPlan,
+    /// Active host-side vsock→loopback GPU bridge handle, if enabled.
+    gpu_bridge: Mutex<Option<GpuBridgeHandle>>,
 }
 
 impl Sandbox {
@@ -612,6 +663,11 @@ impl Sandbox {
                 token,
                 mounts: Mutex::new(Vec::new()),
                 _console: None,
+                gpu_plan: GpuPlan::disabled(
+                    detect_host_gpu_capability().hypervisor,
+                    GpuMode::None,
+                ),
+                gpu_bridge: Mutex::new(None),
             };
             // The snapshot's token is on disk and in every copy of it; this
             // run gets its own before anything else is asked of the guest.
@@ -640,13 +696,43 @@ impl Sandbox {
         Ok(())
     }
 
+    pub fn gpu_plan(&self) -> &GpuPlan {
+        &self.gpu_plan
+    }
+
+    /// Guest environment variables for this sandbox's resolved GPU plan.
+    pub fn gpu_env(&self, http_gateway_ip: Option<std::net::Ipv4Addr>) -> HashMap<String, String> {
+        self.gpu_plan.guest_env(http_gateway_ip)
+    }
+
+    fn merged_env(&self, caller_env: &HashMap<String, String>) -> HashMap<String, String> {
+        let mut merged = self.gpu_plan.guest_env(None);
+        for (k, v) in caller_env {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+    }
+
     pub fn start(&self) -> Result<()> {
         self.vm
             .start()
-            .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))
+            .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
+        if self.gpu_plan.uses_vsock_bridge() {
+            match GpuBridgeHandle::start(&self.vm, &self.gpu_plan) {
+                Ok(handle) => {
+                    *self.gpu_bridge.lock().unwrap() = Some(handle);
+                }
+                Err(e) => {
+                    let _ = self.vm.stop();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
+        self.gpu_bridge.lock().unwrap().take();
         self.vm
             .stop()
             .map_err(|e| anyhow::anyhow!("Failed to stop VM: {}", e))
@@ -793,7 +879,7 @@ impl Sandbox {
 
         let req = ExecRequest {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
-            env: env.clone(),
+            env: self.merged_env(env),
             tty: None,
             rows: None,
             cols: None,
@@ -1127,7 +1213,7 @@ impl Sandbox {
 
         let req = ExecRequest {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
-            env: env.clone(),
+            env: self.merged_env(env),
             tty: None,
             rows: None,
             cols: None,
@@ -1168,7 +1254,7 @@ impl Sandbox {
 
         let req = ExecRequest {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
-            env: env.clone(),
+            env: self.merged_env(env),
             tty: Some(true),
             rows: Some(rows),
             cols: Some(cols),
@@ -1215,7 +1301,7 @@ impl Sandbox {
         // Send ExecRequest with tty=true
         let req = ExecRequest {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
-            env: env.clone(),
+            env: self.merged_env(env),
             tty: Some(true),
             rows: Some(rows),
             cols: Some(cols),

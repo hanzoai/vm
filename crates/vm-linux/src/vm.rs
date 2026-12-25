@@ -286,6 +286,117 @@ impl VirtualMachine {
         Ok(unsafe { TcpStream::from_raw_fd(sock) })
     }
 
+    /// Register a host-side AF_VSOCK listener for guest→host connections on `port`.
+    /// Only connections originating from this VM's exclusive `guest_cid` are accepted.
+    pub fn listen_on_vsock_port(&self, port: u32) -> Result<VsockListener> {
+        const VMADDR_CID_HOST: u32 = 2;
+        let expected_cid = {
+            let vm = self.vm.lock().unwrap();
+            let vm = vm.as_ref().map_err(Clone::clone)?;
+            vm.vsock
+                .as_ref()
+                .map(|v| v.cid())
+                .ok_or_else(|| VzError::new("guest vsock device is not configured"))?
+        };
+
+        let sock = unsafe { libc::socket(layout::AF_VSOCK, libc::SOCK_STREAM, 0) };
+        if sock < 0 {
+            return Err(VzError::new(format!(
+                "failed to create AF_VSOCK listener socket: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let addr = libc::sockaddr_vm {
+            svm_family: layout::AF_VSOCK as libc::sa_family_t,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: VMADDR_CID_HOST,
+            svm_zero: [0u8; 4],
+        };
+        if unsafe {
+            libc::bind(
+                sock,
+                &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(sock) };
+            return Err(VzError::new(format!(
+                "failed to bind AF_VSOCK port {}: {}",
+                port, err
+            )));
+        }
+
+        if unsafe { libc::listen(sock, 64) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(sock) };
+            return Err(VzError::new(format!(
+                "failed to listen on AF_VSOCK port {}: {}",
+                port, err
+            )));
+        }
+
+        let (tx, rx) = crossbeam_channel::unbounded::<TcpStream>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+
+        let thread = std::thread::Builder::new()
+            .name(format!("hanzo-vsock-listen-{port}"))
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let mut pfd = libc::pollfd {
+                        fd: sock,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if ready <= 0 {
+                        continue;
+                    }
+                    let mut peer = libc::sockaddr_vm {
+                        svm_family: 0,
+                        svm_reserved1: 0,
+                        svm_port: 0,
+                        svm_cid: 0,
+                        svm_zero: [0u8; 4],
+                    };
+                    let mut peer_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+                    let client_fd = unsafe {
+                        libc::accept(
+                            sock,
+                            &mut peer as *mut libc::sockaddr_vm as *mut libc::sockaddr,
+                            &mut peer_len,
+                        )
+                    };
+                    if client_fd < 0 {
+                        continue;
+                    }
+                    if peer.svm_cid != expected_cid {
+                        unsafe { libc::close(client_fd) };
+                        continue;
+                    }
+                    let stream = unsafe { TcpStream::from_raw_fd(client_fd) };
+                    if tx.send(stream).is_err() {
+                        break;
+                    }
+                }
+                unsafe { libc::close(sock) };
+            })
+            .map_err(|e| {
+                unsafe { libc::close(sock) };
+                VzError::new(format!("spawn AF_VSOCK listener thread: {}", e))
+            })?;
+
+        Ok(VsockListener {
+            rx,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
     pub fn state(&self) -> VmState {
         if self.vm.lock().unwrap().is_err() {
             return VmState::Error;
@@ -298,6 +409,28 @@ impl VirtualMachine {
             }
         } else {
             VmState::Stopped
+        }
+    }
+}
+
+/// Active host-side AF_VSOCK listener scoped to one guest's CID.
+pub struct VsockListener {
+    rx: Receiver<TcpStream>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VsockListener {
+    pub fn incoming(&self) -> &Receiver<TcpStream> {
+        &self.rx
+    }
+}
+
+impl Drop for VsockListener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
         }
     }
 }

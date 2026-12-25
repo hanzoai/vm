@@ -352,8 +352,13 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
     )?);
     sandbox.start()?;
 
-    // Inject CA cert and secret placeholders when MITM is needed
-    let secret_env: HashMap<String, String> = if let Some(ref handle) = proxy_handle {
+    // Inject GPU bridge env vars and (when MITM is needed) CA cert + secret placeholders
+    let gateway_ip = prepared
+        .proxy_config
+        .as_ref()
+        .map(|p| p.guest_cidr.gateway_ip());
+    let mut secret_env = prepared.gpu_plan.guest_env(gateway_ip);
+    if let Some(ref handle) = proxy_handle {
         if !handle.placeholders.is_empty() {
             sandbox.write_file(
                 "/usr/local/share/ca-certificates/vm-proxy.crt",
@@ -365,10 +370,8 @@ pub(crate) fn run_stdio(prepared: &PreparedVm, launch: &vm_measure::Log) -> Resu
                 &mut io::sink(),
             )?;
         }
-        handle.placeholders.clone()
-    } else {
-        HashMap::new()
-    };
+        secret_env.extend(handle.placeholders.clone());
+    }
 
     let _fwd = if !prepared.forwards.is_empty() {
         Some(sandbox.start_port_forwarding(&prepared.forwards)?)

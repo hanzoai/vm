@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -70,6 +69,7 @@ pub(crate) struct Plan {
     pub proxy_config: Option<vm_proxy::config::ProxyConfig>,
     pub net_tap: Option<TapConfig>,
     pub zt_plan: Option<ZtPlan>,
+    pub gpu_plan: vm::GpuPlan,
     pub verbose: bool,
     pub forwards: Vec<PortMapping>,
     pub mounts: Vec<MountConfig>,
@@ -159,9 +159,32 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         ),
         None => None,
     };
-    let (proxy_config, zt_plan) = build_network_plan(vm, cfg, allow_net)?;
+
+    let gpu_mode = vm.gpu.or(cfg.gpu).unwrap_or(vm::GpuMode::None);
+    let gpu_bridge_port = vm.gpu_bridge_port.or(cfg.gpu_bridge_port);
+    let gpu_cap = vm::detect_host_gpu_capability();
+    let mut gpu_plan = vm::resolve_gpu_plan(gpu_mode, &gpu_cap)?;
+    if let Some(port) = gpu_bridge_port {
+        gpu_plan = gpu_plan
+            .with_host_bridge_port(port)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+
+    let (mut proxy_config, zt_plan) = build_network_plan(vm, cfg, allow_net)?;
     if net_tap.is_some() && proxy_config.is_some() {
         bail!("--net-tap cannot be combined with --allow-net or --zt");
+    }
+    if gpu_plan.uses_vsock_bridge() {
+        if let (Some(ref mut proxy), Some(host_port)) =
+            (&mut proxy_config, gpu_plan.host_bridge_port())
+        {
+            if !proxy.expose_host.iter().any(|m| m.guest_port == host_port) {
+                proxy.expose_host.push(vm_proxy::config::ExposeHostMapping {
+                    host_port,
+                    guest_port: host_port,
+                });
+            }
+        }
     }
 
     // Merge secondary disks: CLI flags + config file
@@ -315,6 +338,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         proxy_config,
         net_tap,
         zt_plan,
+        gpu_plan,
         verbose,
         forwards,
         mounts,
@@ -768,6 +792,8 @@ pub(crate) fn build_sandbox(
         builder = builder.mount(m.clone());
     }
 
+    builder = builder.gpu_plan(prepared.gpu_plan.clone());
+
     builder.build()
 }
 
@@ -880,8 +906,12 @@ pub(crate) fn run_command(prepared: &PreparedVm, command: &[String]) -> Result<R
         None
     };
 
-    // Inject CA cert and secret placeholders when MITM is needed
-    let mut env = HashMap::new();
+    // Inject GPU bridge env vars and (when MITM is needed) CA cert + secret placeholders
+    let gateway_ip = prepared
+        .proxy_config
+        .as_ref()
+        .map(|p| p.guest_cidr.gateway_ip());
+    let mut env = prepared.gpu_plan.guest_env(gateway_ip);
     if let Some(ref handle) = proxy_handle {
         if !handle.placeholders.is_empty() {
             sandbox.write_file(
@@ -2016,5 +2046,129 @@ mod tests {
             warmed <= 1024 * 1024,
             "warm_data_extents read sparse holes or extended tail: {warmed} bytes"
         );
+    }
+
+    #[test]
+    fn gpu_plan_wiring_exposes_loopback_bridge_and_fails_closed() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("Image");
+        let root = dir.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"synthetic kernel").unwrap();
+        std::fs::write(&root, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        stamp::grant(root.to_str().unwrap()).unwrap();
+
+        // --gpu none disables GPU and leaves guest env empty
+        let parsed_none = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--disk-size",
+            "4",
+            "--gpu",
+            "none",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm: vm_none, .. } = parsed_none.command else {
+            panic!("expected Run");
+        };
+        let p_none = plan(&vm_none, &Config::default(), None).unwrap();
+        assert!(!p_none.gpu_plan.is_enabled());
+        assert!(p_none.gpu_plan.guest_env(None).is_empty());
+
+        // --gpu auto + --gpu-bridge-port + --allow-net wires host loopback expose_host when bridge active
+        let parsed_auto = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--disk-size",
+            "4",
+            "--allow-net",
+            "--gpu",
+            "auto",
+            "--gpu-bridge-port",
+            "4690",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm: vm_auto, .. } = parsed_auto.command else {
+            panic!("expected Run");
+        };
+        let p_auto = plan(&vm_auto, &Config::default(), None).unwrap();
+        if p_auto.gpu_plan.uses_vsock_bridge() {
+            assert_eq!(p_auto.gpu_plan.host_bridge_port(), Some(4690));
+            let proxy = p_auto.proxy_config.as_ref().expect("proxy enabled");
+            assert!(proxy
+                .expose_host
+                .iter()
+                .any(|m| m.host_port == 4690 && m.guest_port == 4690));
+            let env = p_auto
+                .gpu_plan
+                .guest_env(Some(proxy.guest_cidr.gateway_ip()));
+            assert_eq!(
+                env.get(vm::GUEST_ENV_GPU_BRIDGE).map(String::as_str),
+                Some("vsock://2:3691")
+            );
+            assert_eq!(
+                env.get(vm::GUEST_ENV_GPU_BRIDGE_HTTP).map(String::as_str),
+                Some("http://100.64.250.1:4690")
+            );
+        }
+
+        // Port 0 is rejected fail-closed
+        let parsed_zero = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--disk-size",
+            "4",
+            "--gpu",
+            "auto",
+            "--gpu-bridge-port",
+            "0",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm: vm_zero, .. } = parsed_zero.command else {
+            panic!("expected Run");
+        };
+        assert!(plan(&vm_zero, &Config::default(), None).is_err());
+
+        // On macOS, --gpu vfio MUST fail closed
+        #[cfg(target_os = "macos")]
+        {
+            let parsed_vfio = crate::cli::Cli::try_parse_from([
+                "hanzo-vm",
+                "run",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--rootfs",
+                root.to_str().unwrap(),
+                "--disk-size",
+                "4",
+                "--gpu",
+                "vfio",
+                "true",
+            ])
+            .unwrap();
+            let crate::cli::Commands::Run { vm: vm_vfio, .. } = parsed_vfio.command else {
+                panic!("expected Run");
+            };
+            let err = plan(&vm_vfio, &Config::default(), None)
+                .err()
+                .expect("vfio on macOS must fail closed")
+                .to_string();
+            assert!(err.contains("vfio"), "{err}");
+        }
     }
 }

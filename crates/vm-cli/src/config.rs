@@ -25,6 +25,10 @@ pub(crate) struct Config {
     pub expose_host: Option<Vec<String>>,
     /// Zero Trust dark-network configuration (hanzozt).
     pub zero_trust: Option<ZeroTrustEntry>,
+    /// Native OS GPU acceleration mode (`auto`, `none`, `metal`, `cuda`, `rocm`, `vulkan`, `wgpu`, `vfio`).
+    pub gpu: Option<vm::GpuMode>,
+    /// Host loopback port for the GPU vsock bridge (strictly `127.0.0.1`, default `3690`).
+    pub gpu_bridge_port: Option<u16>,
     /// Directory holding this config, used as the working directory for
     /// secret provider commands. Set on load, never deserialized.
     #[serde(skip)]
@@ -154,6 +158,9 @@ impl Config {
                     crate::zt::parse_zt_service_spec(spec)?;
                 }
             }
+        }
+        if self.gpu_bridge_port == Some(0) {
+            bail!("gpu_bridge_port must be greater than zero");
         }
         Ok(())
     }
@@ -362,5 +369,15 @@ mod tests {
 
         let err = rejection(r#"{"zero_trust":{"enabled":true,"services":["bad:0"]}}"#);
         assert!(err.contains("port must be greater than zero"), "{err}");
+    }
+
+    #[test]
+    fn parses_and_validates_gpu_config() {
+        let cfg = config_from(r#"{"gpu":"auto","gpu_bridge_port":4690}"#).unwrap();
+        assert_eq!(cfg.gpu, Some(vm::GpuMode::Auto));
+        assert_eq!(cfg.gpu_bridge_port, Some(4690));
+
+        let err = rejection(r#"{"gpu":"auto","gpu_bridge_port":0}"#);
+        assert!(err.contains("gpu_bridge_port"), "{err}");
     }
 }

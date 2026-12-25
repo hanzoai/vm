@@ -78,8 +78,29 @@ fn main() -> Result<()> {
                     "exclusive_guest_cid": exclusive_guest_cid,
                     "guest_auth": true,
                     "guest_image": vm_proto::auth::GUEST_AUTH,
+                    "gpu": vm::detect_host_gpu_capability(),
                 })
             );
+        }
+        Commands::GpuInfo { json } => {
+            let cap = vm::detect_host_gpu_capability();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cap)?);
+            } else {
+                println!("Hypervisor:           {}", cap.hypervisor);
+                println!("GPU backend:          {}", cap.backend);
+                if !cap.available_backends.is_empty() {
+                    println!("Available backends:   {}", cap.available_backends.join(", "));
+                }
+                println!("Bridge mode:          {}", cap.bridge_mode);
+                println!("Host bridge endpoint: {}", cap.default_host_endpoint);
+                println!("Guest vsock bridge:   vsock://2:{}", cap.vsock_port);
+                if cap.vfio_devices.is_empty() {
+                    println!("VFIO-PCI available:   no");
+                } else {
+                    println!("VFIO-PCI available:   yes ({})", cap.vfio_devices.join(", "));
+                }
+            }
         }
         Commands::Run {
             vm,

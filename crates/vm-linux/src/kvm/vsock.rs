@@ -27,7 +27,7 @@ impl GuestVsock {
         })
     }
 
-    pub(super) fn cid(&self) -> u32 {
+    pub(crate) fn cid(&self) -> u32 {
         self.cid
     }
 

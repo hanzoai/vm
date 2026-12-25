@@ -2,12 +2,21 @@
 
 #[cfg(target_os = "linux")]
 mod clone;
+pub mod gpu;
 mod private;
 mod sandbox;
 
 #[cfg(target_os = "linux")]
 pub use clone::{clone_file, reflink_file};
 
+pub use gpu::{
+    detect_host_gpu_capability, detect_linux_capability, detect_macos_capability,
+    detect_windows_capability, has_dri_render_nodes, resolve_gpu_plan, scan_vfio_devices,
+    validate_loopback_endpoint, GpuBridgeHandle, GpuMode, GpuPlan, HostGpuCapability,
+    LinuxGpuProbe, LoopbackBridge, WindowsGpuProbe, DEFAULT_GPU_BRIDGE_HOST_PORT,
+    DEFAULT_GPU_HOST_ENDPOINT, GUEST_ENV_GPU_BACKEND, GUEST_ENV_GPU_BRIDGE,
+    GUEST_ENV_GPU_BRIDGE_HTTP, GUEST_ENV_HYPERVISOR, VSOCK_PORT_GPU_BRIDGE,
+};
 pub use private::private_dir;
 pub use sandbox::{
     command_line, BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,

@@ -8,7 +8,10 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
 // Re-exports
-pub use vm::{default_data_dir, MountConfig, VmState};
+pub use vm::{
+    default_data_dir, detect_host_gpu_capability, resolve_gpu_plan, GpuMode, GpuPlan,
+    HostGpuCapability, MountConfig, VmState,
+};
 pub use vm_proto::{DirEntry, ReadDirResponse, StatResponse, WatchEvent};
 pub use vm_proxy::config::{
     allocate_zt_vip, ExposeHostMapping, NetworkConfig, ProxyConfig, SecretConfig, ZeroTrustConfig,
@@ -105,6 +108,10 @@ pub struct SandboxConfig {
     /// Default environment variables for all commands.
     /// Merged with proxy placeholders; caller extra_env overrides both.
     pub env: HashMap<String, String>,
+    /// Native OS GPU acceleration mode (default: `GpuMode::None`).
+    pub gpu_mode: GpuMode,
+    /// Optional host loopback port override for the GPU vsock bridge (strictly `127.0.0.1`).
+    pub gpu_bridge_port: Option<u16>,
 }
 
 impl Default for SandboxConfig {
@@ -124,6 +131,8 @@ impl Default for SandboxConfig {
             from: None,
             storage: StorageMode::default(),
             env: HashMap::new(),
+            gpu_mode: GpuMode::None,
+            gpu_bridge_port: None,
         }
     }
 }
@@ -971,7 +980,12 @@ fn boot_vm(config: SandboxConfig) -> Result<BootedVm> {
         .rootfs(&work_rootfs)
         .cpus(config.cpus)
         .memory_mb(config.memory_mb)
-        .console(false); // No serial console in SDK mode
+        .console(false) // No serial console in SDK mode
+        .gpu_mode(config.gpu_mode);
+
+    if let Some(port) = config.gpu_bridge_port {
+        builder = builder.gpu_bridge_port(port);
+    }
 
     if let Some(fd) = vm_fd {
         builder = builder.network_fd(fd);

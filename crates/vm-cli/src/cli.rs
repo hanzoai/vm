@@ -123,6 +123,14 @@ pub(crate) struct VmArgs {
     #[arg(long)]
     pub config: Option<String>,
 
+    /// Native OS GPU acceleration mode (auto, none, metal, cuda, rocm, vulkan, wgpu, vfio)
+    #[arg(long = "gpu", value_name = "MODE")]
+    pub gpu: Option<vm::GpuMode>,
+
+    /// Host loopback port for the GPU vsock bridge (strictly 127.0.0.1, default: 3690)
+    #[arg(long = "gpu-bridge-port", value_name = "PORT")]
+    pub gpu_bridge_port: Option<u16>,
+
     /// Show verbose output (kernel boot, init messages)
     #[arg(short = 'v', long)]
     pub verbose: bool,
@@ -139,6 +147,13 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     /// Print backend capabilities as JSON without opening a VM or loading a config
     Capabilities,
+
+    /// Print detected native OS GPU backend, hypervisor, bridge mode, and VFIO availability
+    GpuInfo {
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Boot a VM and run a command inside it
     Run {
@@ -574,5 +589,78 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn cli_parses_gpu_flags_and_gpu_info_subcommand() {
+        for (raw, expected) in [
+            ("auto", vm::GpuMode::Auto),
+            ("metal", vm::GpuMode::Metal),
+            ("none", vm::GpuMode::None),
+            ("cuda", vm::GpuMode::Cuda),
+            ("rocm", vm::GpuMode::Rocm),
+            ("vulkan", vm::GpuMode::Vulkan),
+            ("wgpu", vm::GpuMode::Wgpu),
+            ("vfio", vm::GpuMode::Vfio),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "hanzo-vm",
+                "run",
+                "--gpu",
+                raw,
+                "--gpu-bridge-port",
+                "4690",
+                "true",
+            ])
+            .expect("gpu flag parses");
+            match parsed.command {
+                Commands::Run { vm, .. } => {
+                    assert_eq!(vm.gpu, Some(expected));
+                    assert_eq!(vm.gpu_bridge_port, Some(4690));
+                }
+                _ => panic!("expected Run"),
+            }
+        }
+
+        // Invalid GPU mode rejected at CLI parse time
+        assert!(Cli::try_parse_from(["hanzo-vm", "run", "--gpu", "opencl", "true"]).is_err());
+
+        // Checkpoint create also inherits --gpu and --gpu-bridge-port via VmArgs
+        let create = Cli::try_parse_from([
+            "hanzo-vm",
+            "checkpoint",
+            "create",
+            "gpu-base",
+            "--gpu",
+            "auto",
+            "--gpu-bridge-port",
+            "3690",
+            "true",
+        ])
+        .expect("checkpoint create with --gpu parses");
+        match create.command {
+            Commands::Checkpoint {
+                action: CheckpointCommands::Create { name, vm, .. },
+            } => {
+                assert_eq!(name, "gpu-base");
+                assert_eq!(vm.gpu, Some(vm::GpuMode::Auto));
+                assert_eq!(vm.gpu_bridge_port, Some(3690));
+            }
+            _ => panic!("expected Checkpoint Create"),
+        }
+
+        // gpu-info subcommand (plain and --json)
+        assert!(matches!(
+            Cli::try_parse_from(["hanzo-vm", "gpu-info"])
+                .unwrap()
+                .command,
+            Commands::GpuInfo { json: false }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hanzo-vm", "gpu-info", "--json"])
+                .unwrap()
+                .command,
+            Commands::GpuInfo { json: true }
+        ));
     }
 }
