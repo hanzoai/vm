@@ -304,3 +304,7 @@ CONFIG_NET_SCH_FIFO=y
 CONFIG_NET_SCH_FQ=y
 CONFIG_NET_SCH_FQ_CODEL=y
 CONFIG_NET_SCH_MULTIQ=y
+
+# The host's clock, which the guest keeps its own on (/dev/ptp0).
+CONFIG_PTP_1588_CLOCK=y
+CONFIG_PTP_1588_CLOCK_KVM=y
