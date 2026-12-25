@@ -2012,6 +2012,11 @@ mod guest {
         // Runs off the critical path so the vsock listener opens sooner.
         std::thread::spawn(grow_rootfs);
 
+        // Keep the clock on the host's for as long as the guest runs.
+        std::thread::spawn(|| {
+            vm_guest::clock::keep(&std::sync::atomic::AtomicBool::new(false))
+        });
+
         // Set hostname and make localhost + hostname resolvable
         let hostname = b"hanzo-vm\0";
         unsafe {
