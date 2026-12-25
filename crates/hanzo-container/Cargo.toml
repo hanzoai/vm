@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-container"
-version = "2.2.3"
+version = "2.2.4"
 edition = "2021"
 description = "Native Hanzo microVM container runtime for Kubernetes and containerd (RuntimeClass: kvm)"
 license = "Apache-2.0"
@@ -15,10 +15,10 @@ name = "hanzo-container"
 path = "src/main.rs"
 
 [dependencies]
-vm-core = { version = "2.2.3", path = "../vm" }
-vm-proto = { version = "2.2.3", path = "../vm-proto" }
-vm-measure = { version = "2.2.3", path = "../vm-measure" }
-vm-store = { version = "2.2.3", path = "../vm-store" }
+vm-core = { version = "2.2.4", path = "../vm" }
+vm-proto = { version = "2.2.4", path = "../vm-proto" }
+vm-measure = { version = "2.2.4", path = "../vm-measure" }
+vm-store = { version = "2.2.4", path = "../vm-store" }
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"

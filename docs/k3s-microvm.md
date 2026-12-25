@@ -50,7 +50,7 @@ Confirm indirect selects in resolved `.config` on the next kernel build before c
 
 ## Host / Guest Ports, Network & Runtime Prerequisites
 
-Observed on `dgx` (`10.0.0.19`, `k3s v1.35.5+k3s1`, `zt v1.7.4`, `containerd://2.2.3-k3s1`):
+Observed on `dgx` (`10.0.0.19`, `k3s v1.35.5+k3s1`, `zt v1.7.4`, `containerd://2.2.4-k3s1`):
 
 | Component | Port / Path | Location |
 | :--- | :--- | :--- |
