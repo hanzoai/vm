@@ -655,7 +655,7 @@ mod tests {
         let mut a = Log::default();
         a.bytes(
             "manifest",
-            "/var/lib/rancher/k3s/server/manifests/cloud.yaml",
+            "/var/lib/hanzo/k3s/server/manifests/cloud.yaml",
             b"kind: Deployment",
         );
         let mut b = Log::default();
