@@ -1,6 +1,8 @@
 //! Keeps a guest's `CLOCK_REALTIME` on its host's, read through the KVM PTP
-//! clock. It corrects by frequency only, at most [`LIMIT`] ppm, so the clock
-//! never steps and never runs backwards.
+//! clock. [`keep`] corrects by frequency only, at most [`LIMIT`] ppm, so the
+//! clock never steps and never runs backwards under anything that reads it.
+//! [`set_at_boot`] is the one step, for the guest's init before it starts
+//! anything.
 
 /// The most the kernel corrects a clock's rate, in parts per million.
 const LIMIT: f64 = 500.0;
@@ -69,15 +71,41 @@ impl Servo {
     }
 }
 
+/// Step the clock onto the host's, once per `done`. `offset` reads guest minus
+/// host in seconds, `None` without a host clock; `step` moves the clock by the
+/// seconds it is given. Returns what it moved by. A clock already in step is
+/// left alone.
+#[cfg(any(target_os = "linux", test))]
+fn step_once(
+    done: &std::sync::atomic::AtomicBool,
+    offset: impl FnOnce() -> Option<f64>,
+    step: impl FnOnce(f64) -> std::io::Result<()>,
+) -> Option<std::io::Result<f64>> {
+    if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let by = -offset()?;
+    (by.abs() > IN_STEP).then(|| step(by).map(|()| by))
+}
+
 #[cfg(target_os = "linux")]
-pub use linux::keep;
+pub use linux::{keep, set_at_boot};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Servo, IN_STEP, OUT_OF_STEP, REST};
+    use super::{step_once, Servo, IN_STEP, OUT_OF_STEP, REST};
     use std::fs::File;
     use std::os::fd::{AsRawFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// One line, in one write: the init logs to the same console.
+    macro_rules! log {
+        ($($arg:tt)*) => {{
+            use std::io::Write;
+            let line = format!("clock: {}\n", format_args!($($arg)*));
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }};
+    }
 
     const DEVICE: &str = "/dev/ptp0";
     const NAME: &str = "/sys/class/ptp/ptp0/clock_name";
@@ -140,6 +168,40 @@ mod linux {
             })
     }
 
+    /// The host's clock, if this machine is a KVM guest that has one. A
+    /// network card's PTP clock keeps another timescale.
+    fn host() -> Option<File> {
+        std::fs::read_to_string(NAME)
+            .is_ok_and(|n| n.starts_with("KVM"))
+            .then(|| File::open(DEVICE).ok())
+            .flatten()
+    }
+
+    fn step(by: f64) -> std::io::Result<()> {
+        let ns = now(libc::CLOCK_REALTIME).ok_or_else(std::io::Error::last_os_error)?
+            + (by * 1e9) as i128;
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        ts.tv_sec = (ns.div_euclid(1_000_000_000)) as _;
+        ts.tv_nsec = (ns.rem_euclid(1_000_000_000)) as _;
+        match unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// Set the clock to the host's by a step. Only for the guest's init, before
+    /// anything that could see time move is running. Without a host clock it
+    /// does nothing, and a second call does nothing.
+    pub fn set_at_boot() {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let offset = || Some(read(host()?.as_raw_fd())?.offset);
+        match step_once(&DONE, offset, step) {
+            Some(Ok(by)) => log!("stepped {by:+.6} s to the host's at boot"),
+            Some(Err(e)) => log!("cannot set at boot: {e}"),
+            None => {}
+        }
+    }
+
     /// The correction the kernel is running, ppm, and its status bits.
     fn kernel() -> (f64, libc::c_int) {
         let mut tx: libc::timex = unsafe { std::mem::zeroed() };
@@ -167,10 +229,8 @@ mod linux {
     /// drift alone. A guest with no host clock to read is left as it is.
     /// False when the clock may not be adjusted.
     pub fn keep(stop: &AtomicBool) -> bool {
-        // A network card's PTP clock keeps another timescale.
-        let kvm = std::fs::read_to_string(NAME).is_ok_and(|n| n.starts_with("KVM"));
-        let Some(device) = kvm.then(|| File::open(DEVICE).ok()).flatten() else {
-            eprintln!("clock: no KVM clock at {DEVICE}");
+        let Some(device) = host() else {
+            log!("no KVM clock at {DEVICE}");
             return true;
         };
         let mut servo = Servo::new(kernel().0);
@@ -184,32 +244,32 @@ mod linux {
                     let (freq, next) = servo.sample(at, offset);
                     wait = next;
                     if let Err(e) = correct(freq, offset.abs() + r.error) {
-                        eprintln!("clock: cannot adjust: {e}");
+                        log!("cannot adjust: {e}");
                         return false;
                     }
                     if !started {
-                        eprintln!("clock: keeping to {DEVICE}, offset {offset:+.6} s");
+                        log!("keeping to {DEVICE}, offset {offset:+.6} s");
                         started = true;
                     }
                     blind = false;
                     if offset.abs() > 10.0 && !far {
-                        eprintln!("clock: {offset:+.1} s off; slewing at {freq:+.0} ppm");
+                        log!("{offset:+.1} s off; slewing at {freq:+.0} ppm");
                         far = true;
                     }
                     if !in_step && offset.abs() < IN_STEP {
-                        eprintln!(
-                            "clock: in step, offset {:+.3} ms, drift {:+.1} ppm",
+                        log!(
+                            "in step, offset {:+.3} ms, drift {:+.1} ppm",
                             offset * 1e3,
                             servo.drift()
                         );
                         in_step = true;
                     } else if in_step && offset.abs() > OUT_OF_STEP {
-                        eprintln!("clock: out of step, offset {:+.3} ms", offset * 1e3);
+                        log!("out of step, offset {:+.3} ms", offset * 1e3);
                         in_step = false;
                     }
                 }
                 _ if !blind => {
-                    eprintln!("clock: cannot read {DEVICE}; no longer in step");
+                    log!("cannot read {DEVICE}; no longer in step");
                     (blind, in_step) = (true, false);
                     // Do not leave a slew running unwatched.
                     let _ = correct(-servo.drift(), 16.0);
@@ -283,6 +343,28 @@ mod tests {
             self.run(seconds, true, |_, o| worst = worst.max(o.abs()));
             worst
         }
+    }
+
+    #[test]
+    fn the_boot_step_is_taken_once_and_only_with_a_host_clock() {
+        use std::sync::atomic::AtomicBool;
+        let moved = std::cell::RefCell::new(Vec::new());
+        let step = |by| {
+            moved.borrow_mut().push(by);
+            Ok(())
+        };
+        let ran = |done: &AtomicBool, offset: Option<f64>| {
+            step_once(done, || offset, step).map(Result::unwrap)
+        };
+        // No KVM clock, and in step already: nothing moves.
+        assert_eq!(ran(&AtomicBool::new(false), None), None);
+        assert_eq!(ran(&AtomicBool::new(false), Some(0.0009)), None);
+        assert!(moved.borrow().is_empty());
+        // Ahead by 0.4 s: back by 0.4 s, and never again.
+        let done = AtomicBool::new(false);
+        assert_eq!(ran(&done, Some(0.4)), Some(-0.4));
+        assert_eq!(ran(&done, Some(0.4)), None);
+        assert_eq!(*moved.borrow(), [-0.4]);
     }
 
     #[test]

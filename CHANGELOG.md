@@ -5,6 +5,8 @@
 - The guest keeps its clock on the host's through the KVM PTP clock, by
   frequency only: at most 500 ppm, never a step. `clock` is the same keeper as
   a program of its own, for guests that are already running.
+- The guest's init steps the clock onto the host's once, before it starts
+  anything, when the two differ by more than 1 ms.
 - `vm-linux`: a file in a shared directory stays itself after it is renamed,
   linked, replaced or deleted while open. Before, a guest could read or write a
   different file than the one it had opened by name. Links, pipes, sockets and

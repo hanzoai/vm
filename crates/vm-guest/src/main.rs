@@ -1997,6 +1997,10 @@ mod guest {
         ensure_stdio();
         stage("filesystems mounted");
 
+        // Before anything runs that could see time move: the one step onto the
+        // host's clock. The boot RTC is only good to a second.
+        vm_guest::clock::set_at_boot();
+
         match std::fs::read_to_string("/proc/cmdline")
             .ok()
             .and_then(|cmdline| auth::from_cmdline(&cmdline))
@@ -2013,9 +2017,7 @@ mod guest {
         std::thread::spawn(grow_rootfs);
 
         // Keep the clock on the host's for as long as the guest runs.
-        std::thread::spawn(|| {
-            vm_guest::clock::keep(&std::sync::atomic::AtomicBool::new(false))
-        });
+        std::thread::spawn(|| vm_guest::clock::keep(&std::sync::atomic::AtomicBool::new(false)));
 
         // Set hostname and make localhost + hostname resolvable
         let hostname = b"hanzo-vm\0";
@@ -2166,5 +2168,29 @@ fn main() {
     {
         eprintln!("vm-guest is a Linux-only binary meant to run inside a VM");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod order {
+    /// The boot step is in `run` once, ahead of everything that starts a
+    /// thread or a process or listens.
+    #[test]
+    fn the_clock_is_set_before_anything_starts() {
+        let source = include_str!("main.rs");
+        let run = &source[source.find("pub fn run() -> ! {").unwrap()..];
+        let run = &run[..run.find("\n    }\n").unwrap()];
+        let call = concat!("clock::", "set_at_boot()");
+        assert_eq!(source.matches(call).count(), 1);
+        let set = run.find(call).unwrap();
+        for starts in [
+            "thread::spawn",
+            "Command::",
+            "ensure_machine_id()",
+            "setup_networking()",
+            "create_vsock_listener(",
+        ] {
+            assert!(run.find(starts).is_none_or(|at| set < at), "{starts}");
+        }
     }
 }
