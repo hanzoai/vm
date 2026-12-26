@@ -184,6 +184,34 @@ fn virtiofsd_nofile_limit() -> u64 {
     clamp_virtiofsd_nofile_limit(hard, nr_open)
 }
 
+/// The user and group workloads in a guest run as. Files of whoever runs the VM
+/// appear under these ids, so a database finds its own files no matter which
+/// host account owns them.
+const GUEST_OWNER: u32 = 1000;
+
+/// The translation for shared files of host user `uid`:`gid`, or none when the
+/// ids already agree or root serves every owner as it is.
+fn share_owner(uid: u32, gid: u32) -> Option<[String; 4]> {
+    if uid == 0 || (uid == GUEST_OWNER && gid == GUEST_OWNER) {
+        return None;
+    }
+    Some([
+        "--translate-uid".to_string(),
+        format!("map:{GUEST_OWNER}:{uid}:1"),
+        "--translate-gid".to_string(),
+        format!("map:{GUEST_OWNER}:{gid}:1"),
+    ])
+}
+
+/// Whether this `virtiofsd` translates owners itself (1.13 and newer).
+fn translates_owners(fsd_bin: &Path) -> bool {
+    Command::new(fsd_bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--translate-uid"))
+}
+
 /// Resolve the `virtiofsd --cache` mode for one mount.
 ///
 /// Uses explicit per-mount override (`--mount HOST:GUEST:...:nocache|cache=...`),
@@ -212,6 +240,7 @@ fn virtiofsd_command(
     host_path: &str,
     cache_mode: &str,
     nofile_limit: u64,
+    owner: Option<&[String; 4]>,
 ) -> Command {
     let mut cmd = Command::new(fsd_bin);
     cmd.arg(format!("--socket-path={}", socket.display()))
@@ -226,7 +255,8 @@ fn virtiofsd_command(
         .arg("--log-level")
         .arg("warn")
         .arg("--rlimit-nofile")
-        .arg(nofile_limit.to_string());
+        .arg(nofile_limit.to_string())
+        .args(owner.into_iter().flatten());
     if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
         cmd.env("MALLOC_ARENA_MAX", "2");
     }
@@ -367,7 +397,9 @@ fn find_binary(name: &str) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    None
+    // Where distributions put helpers that are not commands, `virtiofsd` among them.
+    let candidate = Path::new("/usr/libexec").join(name);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Duplicate a raw fd; None if the fd is invalid.
@@ -586,6 +618,15 @@ impl VirtualMachine {
             let fsd_bin = find_binary("virtiofsd")
                 .ok_or_else(|| VzError::new("virtiofsd not found on PATH or in ~/.local/bin"))?;
             let nofile_limit = virtiofsd_nofile_limit();
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            let mut owner = share_owner(uid, gid);
+            if owner.is_some() && !translates_owners(&fsd_bin) {
+                eprintln!(
+                    "hanzo-vm: {} is older than 1.13: shared files keep owner {uid}:{gid} in the guest",
+                    fsd_bin.display()
+                );
+                owner = None;
+            }
             for mount in &self.config.mounts {
                 let socket = self.run_dir.join(format!("fs-{}.sock", mount.tag));
                 let log = std::fs::File::create(self.run_dir.join(format!("fs-{}.log", mount.tag)))
@@ -597,6 +638,7 @@ impl VirtualMachine {
                     &mount.host_path,
                     cache_mode,
                     nofile_limit,
+                    owner.as_ref(),
                 )
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1180,6 +1222,7 @@ mod tests {
             "/var/lib/data",
             "auto",
             500_000,
+            None,
         );
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(
@@ -1201,6 +1244,33 @@ mod tests {
             ]
         );
         assert!(virtiofsd_nofile_limit() >= 1024);
+    }
+
+    #[test]
+    fn a_guest_sees_the_files_of_whoever_runs_the_vm_as_its_own() {
+        assert_eq!(share_owner(1000, 1000), None);
+        assert_eq!(share_owner(0, 0), None);
+        let owner = share_owner(996, 980).unwrap();
+        let cmd = virtiofsd_command(
+            Path::new("/usr/libexec/virtiofsd"),
+            Path::new("/run/x/fs-data.sock"),
+            "/var/lib/data",
+            "auto",
+            500_000,
+            Some(&owner),
+        );
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args[args.len() - 4..],
+            [
+                "--translate-uid",
+                "map:1000:996:1",
+                "--translate-gid",
+                "map:1000:980:1"
+            ]
+        );
+        // The group alone may differ.
+        assert_eq!(share_owner(1000, 985).unwrap()[1], "map:1000:1000:1");
     }
 
     #[test]

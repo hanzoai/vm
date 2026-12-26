@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `vm-ch`: a VM started by a user other than root or 1000 shows the files of its
+  shared directories as 1000:1000, the ids workloads run as. `virtiofsd` 1.13 or
+  newer translates them itself, so the user needs no privilege and no namespace.
+  `virtiofsd` is also found in `/usr/libexec`, where distributions install it.
 - The guest keeps its clock on the host's through the KVM PTP clock, by
   frequency only: at most 500 ppm, never a step. `clock` is the same keeper as
   a program of its own, for guests that are already running.
