@@ -184,22 +184,15 @@ fn virtiofsd_nofile_limit() -> u64 {
     clamp_virtiofsd_nofile_limit(hard, nr_open)
 }
 
-/// The user and group workloads in a guest run as. Files of whoever runs the VM
-/// appear under these ids, so a database finds its own files no matter which
-/// host account owns them.
-const GUEST_OWNER: u32 = 1000;
-
-/// The translation for shared files of host user `uid`:`gid`, or none when the
-/// ids already agree or root serves every owner as it is.
+/// The `virtiofsd` arguments that show the files of host user `uid`:`gid` as the
+/// guest's own ([`vm_proto::owner`]), or none when no translation is needed.
 fn share_owner(uid: u32, gid: u32) -> Option<[String; 4]> {
-    if uid == 0 || (uid == GUEST_OWNER && gid == GUEST_OWNER) {
-        return None;
-    }
+    let owner = vm_proto::owner::Owner::of(uid, gid)?;
     Some([
         "--translate-uid".to_string(),
-        format!("map:{GUEST_OWNER}:{uid}:1"),
+        owner.uid.to_string(),
         "--translate-gid".to_string(),
-        format!("map:{GUEST_OWNER}:{gid}:1"),
+        owner.gid.to_string(),
     ])
 }
 

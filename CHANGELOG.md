@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `vm-linux`: the native KVM backend's own virtio-fs device translates owners as
+  `vm-ch` has `virtiofsd` do: a VM started by a user other than root or 1000
+  shows that user's files as 1000:1000, and a chown to 1000 in the guest is a
+  chown to that user on the host. Other ids pass through. Both backends take the
+  rule from `vm_proto::owner`.
+
 - `vm-ch`: a VM started by a user other than root or 1000 shows the files of its
   shared directories as 1000:1000, the ids workloads run as. `virtiofsd` 1.13 or
   newer translates them itself, so the user needs no privilege and no namespace.

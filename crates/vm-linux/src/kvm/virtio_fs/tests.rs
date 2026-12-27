@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_proto::owner::{Owner, Range};
 
 use super::inodes::ROOT;
 use super::wire::*;
@@ -50,13 +51,21 @@ impl Guest {
     }
 
     fn with(read_only: bool) -> Self {
+        Self::make(read_only, Owner::default())
+    }
+
+    fn owned(owner: Owner) -> Self {
+        Self::make(false, owner)
+    }
+
+    fn make(read_only: bool, owner: Owner) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("virtio-fs-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Guest {
             mem: GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap(),
-            fs: VirtioFsBackend::new("t", dir.to_str().unwrap(), read_only).unwrap(),
+            fs: VirtioFsBackend::new("t", dir.to_str().unwrap(), read_only, owner).unwrap(),
             dir,
         }
     }
@@ -831,4 +840,136 @@ fn forget_and_batch_forget_reap_inodes_and_deleted_fds_without_reply_span() {
     g.notify(FUSE_BATCH_FORGET, 0, &body);
     assert_eq!(g.known(), 1);
     assert_eq!(g.held_fds(), 0);
+}
+
+/// The user running the test, as the host user running the VM.
+fn me() -> (u32, u32) {
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// A share whose host user is seen in the guest as `guest`:`guest`.
+fn owned_by(guest: u32) -> Guest {
+    let (uid, gid) = me();
+    let one = |host| Range {
+        guest,
+        host,
+        count: 1,
+    };
+    Guest::owned(Owner {
+        uid: one(uid),
+        gid: one(gid),
+    })
+}
+
+fn setattr_owner(g: &Guest, id: u64, valid: u32, uid: u32, gid: u32) -> Reply<()> {
+    let req = FuseSetattrIn {
+        valid,
+        uid,
+        gid,
+        ..Default::default()
+    };
+    g.call(FUSE_SETATTR, id, &bytes(&req)).map(drop)
+}
+
+/// The owners READDIRPLUS reports for the entries of `dir`, `.` and `..` aside.
+fn owners_listed(g: &Guest, dir: u64) -> Vec<(u32, u32)> {
+    let fh = parse::<FuseOpenOut>(&g.call(FUSE_OPENDIR, dir, &[0; 8]).unwrap()).fh;
+    let req = FuseReadIn {
+        fh,
+        size: 4096,
+        ..Default::default()
+    };
+    let out = g.call(FUSE_READDIRPLUS, dir, &bytes(&req)).unwrap();
+    let (mut owners, mut pos) = (Vec::new(), 0);
+    while pos < out.len() {
+        let e: FuseEntryOut = parse(&out[pos..]);
+        let at = pos + std::mem::size_of::<FuseEntryOut>();
+        let d: FuseDirent = parse(&out[at..]);
+        if e.nodeid != 0 {
+            owners.push((e.attr.uid, e.attr.gid));
+        }
+        pos = at + std::mem::size_of::<FuseDirent>() + (d.namelen as usize).next_multiple_of(8);
+    }
+    g.release(fh);
+    owners
+}
+
+#[test]
+fn the_guest_sees_the_files_of_whoever_runs_the_vm_as_its_own() {
+    let g = owned_by(4242);
+    let d = g.mkdir(ROOT, "d").unwrap();
+    let f = g.create(d, "f", "x").unwrap();
+    std::fs::write(g.dir.join("d/h"), "host").unwrap();
+    let h = g.lookup(d, "h").unwrap();
+    for id in [ROOT, d, f, h] {
+        let a = g.getattr(id).unwrap();
+        assert_eq!((a.uid, a.gid), (4242, 4242));
+    }
+    let e = g.entry(FUSE_LOOKUP, d, &cstr("f")).unwrap();
+    assert_eq!((e.attr.uid, e.attr.gid), (4242, 4242));
+    let l = g.entry(
+        FUSE_LINK,
+        d,
+        &[bytes(&FuseLinkIn { oldnodeid: f }), cstr("l")].concat(),
+    );
+    assert_eq!(l.map(|e| (e.attr.uid, e.attr.gid)), Ok((4242, 4242)));
+    assert_eq!(owners_listed(&g, d), [(4242, 4242); 3]);
+}
+
+#[test]
+fn a_chown_to_the_guest_owner_is_the_host_user() {
+    let (uid, gid) = me();
+    let g = owned_by(4242);
+    let id = g.create(ROOT, "pgdata", "x").unwrap();
+    // Passed on as it is, 4242 would be refused to a user and given to root.
+    setattr_owner(&g, id, FATTR_UID | FATTR_GID, 4242, 4242).unwrap();
+    setattr_owner(&g, id, FATTR_GID, 0, 4242).unwrap();
+    let host = std::fs::metadata(g.dir.join("pgdata")).unwrap();
+    assert_eq!((host.uid(), host.gid()), (uid, gid));
+    let a = g.getattr(id).unwrap();
+    assert_eq!((a.uid, a.gid), (4242, 4242));
+}
+
+#[test]
+fn ids_outside_the_map_are_themselves() {
+    let (uid, gid) = me();
+    let away = |host: u32| Range {
+        guest: 4242,
+        host: host.wrapping_add(1),
+        count: 1,
+    };
+    let g = Guest::owned(Owner {
+        uid: away(uid),
+        gid: away(gid),
+    });
+    let id = g.create(ROOT, "f", "x").unwrap();
+    let a = g.getattr(id).unwrap();
+    assert_eq!((a.uid, a.gid), (uid, gid));
+    setattr_owner(&g, id, FATTR_UID | FATTR_GID, uid, gid).unwrap();
+    if uid != 0 {
+        // Guest 4243 is outside the range, so it reaches the host as 4243.
+        assert_eq!(setattr_owner(&g, id, FATTR_UID, 4243, 0), Err(libc::EPERM));
+    }
+}
+
+#[test]
+fn a_range_maps_each_id_by_its_offset() {
+    let (uid, gid) = me();
+    // The host user sits inside a range of three, two above its start when it can.
+    let range = |host: u32| Range {
+        guest: 7000,
+        host: host.saturating_sub(2),
+        count: 3,
+    };
+    let g = Guest::owned(Owner {
+        uid: range(uid),
+        gid: range(gid),
+    });
+    let want = (7000 + uid - range(uid).host, 7000 + gid - range(gid).host);
+    let id = g.create(ROOT, "f", "x").unwrap();
+    let a = g.getattr(id).unwrap();
+    assert_eq!((a.uid, a.gid), want);
+    setattr_owner(&g, id, FATTR_UID | FATTR_GID, want.0, want.1).unwrap();
+    let host = std::fs::metadata(g.dir.join("f")).unwrap();
+    assert_eq!((host.uid(), host.gid()), (uid, gid));
 }

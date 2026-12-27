@@ -196,14 +196,19 @@ impl KvmVm {
             None
         };
 
-        // Virtio-fs mounts (one device per mount)
+        // Virtio-fs mounts (one device per mount). The files of whoever runs the
+        // VM are the guest's own, as with virtiofsd under vm-ch.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let owner = vm_proto::owner::Owner::of(uid, gid).unwrap_or_default();
         for (tag, host_path, read_only) in &config.mounts {
-            let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only).map_err(|e| {
-                VzError::new(format!(
-                    "failed to set up virtio-fs for tag '{}': {}",
-                    tag, e
-                ))
-            })?;
+            let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only, owner).map_err(
+                |e| {
+                    VzError::new(format!(
+                        "failed to set up virtio-fs for tag '{}': {}",
+                        tag, e
+                    ))
+                },
+            )?;
             let spi = VIRTIO_SPI_BASE + virtio_idx;
             let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
             bus.add(

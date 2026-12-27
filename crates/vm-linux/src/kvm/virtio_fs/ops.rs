@@ -6,6 +6,8 @@ use std::io::{Error, Result};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
+use vm_proto::owner::Owner;
+
 use super::inodes::{at, check, handle_path, os, own, reopen, InodeTable};
 use super::wire::*;
 use super::{RequestReader, ResponseWriter, VirtioFsBackend};
@@ -43,7 +45,7 @@ fn give_bytes(writer: &mut ResponseWriter, bytes: &[u8]) -> Result<u32> {
     Ok(bytes.len() as u32)
 }
 
-fn attr(meta: &Metadata) -> FuseAttr {
+fn attr(meta: &Metadata, owner: Owner) -> FuseAttr {
     FuseAttr {
         ino: meta.ino(),
         size: meta.size(),
@@ -56,15 +58,15 @@ fn attr(meta: &Metadata) -> FuseAttr {
         ctimensec: meta.ctime_nsec() as u32,
         mode: meta.mode(),
         nlink: meta.nlink() as u32,
-        uid: meta.uid(),
-        gid: meta.gid(),
+        uid: owner.uid.to_guest(meta.uid()),
+        gid: owner.gid.to_guest(meta.gid()),
         rdev: meta.rdev() as u32,
         blksize: meta.blksize() as u32,
         padding: 0,
     }
 }
 
-fn entry(nodeid: u64, meta: &Metadata) -> FuseEntryOut {
+fn entry(nodeid: u64, meta: &Metadata, owner: Owner) -> FuseEntryOut {
     FuseEntryOut {
         nodeid,
         generation: 0,
@@ -72,16 +74,16 @@ fn entry(nodeid: u64, meta: &Metadata) -> FuseEntryOut {
         attr_valid: 1,
         entry_valid_nsec: 0,
         attr_valid_nsec: 0,
-        attr: attr(meta),
+        attr: attr(meta, owner),
     }
 }
 
-fn attr_out(meta: &Metadata) -> FuseAttrOut {
+fn attr_out(meta: &Metadata, owner: Owner) -> FuseAttrOut {
     FuseAttrOut {
         attr_valid: 1,
         attr_valid_nsec: 0,
         dummy: 0,
-        attr: attr(meta),
+        attr: attr(meta, owner),
     }
 }
 
@@ -100,10 +102,11 @@ fn give_entry(
     dir: &File,
     name: &CStr,
     writer: &mut ResponseWriter,
+    owner: Owner,
 ) -> Result<u32> {
     let meta = at(dir, name)?.metadata()?;
     let id = inodes.intern(parent, name, &meta);
-    give(writer, &entry(id, &meta)).inspect_err(|_| inodes.forget(id, 1))
+    give(writer, &entry(id, &meta, owner)).inspect_err(|_| inodes.forget(id, 1))
 }
 
 /// Open the regular file behind an `O_PATH` handle. The guest opens pipes, sockets and
@@ -191,7 +194,7 @@ impl VirtioFsBackend {
         let name = take_name(reader)?;
         let mut inodes = self.inodes.lock().unwrap();
         let dir = inodes.node(parent)?;
-        give_entry(&mut inodes, parent, &dir, &name, writer)
+        give_entry(&mut inodes, parent, &dir, &name, writer, self.owner)
     }
 
     pub(super) fn op_getattr(
@@ -203,11 +206,11 @@ impl VirtioFsBackend {
         let req: FuseGetattrIn = take(reader)?;
         if req.getattr_flags & FUSE_GETATTR_FH != 0 {
             if let Some(file) = self.fhs.lock().unwrap().get(req.fh) {
-                return give(writer, &attr_out(&file.metadata()?));
+                return give(writer, &attr_out(&file.metadata()?, self.owner));
             }
         }
         let node = self.inodes.lock().unwrap().node(nodeid)?;
-        give(writer, &attr_out(&node.metadata()?))
+        give(writer, &attr_out(&node.metadata()?, self.owner))
     }
 
     pub(super) fn op_setattr(
@@ -225,10 +228,18 @@ impl VirtioFsBackend {
 
         // Setting what is already set succeeds, also for a file whose owner the
         // host would not let us act for. The owner comes first: changing it
-        // clears the set-user-ID bit.
+        // clears the set-user-ID bit. The guest names its ids, the host is asked for its own.
         let now = node.metadata()?;
-        let uid = if has(FATTR_UID) { req.uid } else { now.uid() };
-        let gid = if has(FATTR_GID) { req.gid } else { now.gid() };
+        let uid = if has(FATTR_UID) {
+            self.owner.uid.to_host(req.uid)
+        } else {
+            now.uid()
+        };
+        let gid = if has(FATTR_GID) {
+            self.owner.gid.to_host(req.gid)
+        } else {
+            now.gid()
+        };
         if (uid, gid) != (now.uid(), now.gid()) {
             check(unsafe {
                 libc::fchownat(
@@ -270,7 +281,7 @@ impl VirtioFsBackend {
             ];
             check(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) })?;
         }
-        give(writer, &attr_out(&node.metadata()?))
+        give(writer, &attr_out(&node.metadata()?, self.owner))
     }
 
     pub(super) fn op_readlink(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
@@ -374,7 +385,7 @@ impl VirtioFsBackend {
         inodes.writable()?;
         let dir = inodes.node(parent)?;
         check(call(dir.as_raw_fd()))?;
-        give_entry(&mut inodes, parent, &dir, name, writer)
+        give_entry(&mut inodes, parent, &dir, name, writer, self.owner)
     }
 
     pub(super) fn op_unlink(
@@ -482,7 +493,7 @@ impl VirtioFsBackend {
                     _ => at(dir, name).and_then(|f| f.metadata()).ok(),
                 };
                 let out = found.map_or_else(FuseEntryOut::default, |meta| {
-                    entry(inodes.intern(nodeid, name, &meta), &meta)
+                    entry(inodes.intern(nodeid, name, &meta), &meta, self.owner)
                 });
                 give(writer, &out)?;
             }
@@ -550,7 +561,7 @@ impl VirtioFsBackend {
         let meta = file.metadata()?;
         let id = inodes.intern(parent, &name, &meta);
         let fh = self.fhs.lock().unwrap().insert(file);
-        Ok(give(writer, &entry(id, &meta))? + give(writer, &open_out(fh))?)
+        Ok(give(writer, &entry(id, &meta, self.owner))? + give(writer, &open_out(fh))?)
     }
 
     pub(super) fn op_read(
