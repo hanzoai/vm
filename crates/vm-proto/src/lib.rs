@@ -16,6 +16,9 @@ pub mod auth;
 /// The vsock address each guest holds, one allocator for every backend.
 pub mod cid;
 
+/// Who owns a shared file in the guest: one id translation for every backend.
+pub mod owner;
+
 // --- Exec protocol ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

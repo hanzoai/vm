@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use kvm_ioctls::VmFd;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_proto::owner::Owner;
 
 use super::devices::{
     avail_idx, avail_ring_entry, write_used, IrqState, VirtioBackend, VirtioQueueState,
@@ -289,16 +290,19 @@ pub struct VirtioFsBackend {
     tag: String,
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
+    /// Guest ids to host ids and back, the same as `virtiofsd --translate-uid/gid`.
+    owner: Owner,
 }
 
 impl VirtioFsBackend {
-    pub fn new(tag: &str, host_path: &str, read_only: bool) -> std::io::Result<Self> {
+    pub fn new(tag: &str, host_path: &str, read_only: bool, owner: Owner) -> std::io::Result<Self> {
         let canon = std::fs::canonicalize(host_path)?;
         let inodes = InodeTable::new(&canon, read_only)?;
         Ok(VirtioFsBackend {
             tag: tag.to_string(),
             inodes: Arc::new(Mutex::new(inodes)),
             fhs: Arc::new(Mutex::new(FhTable::new())),
+            owner,
         })
     }
 }
