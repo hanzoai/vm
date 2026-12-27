@@ -14,7 +14,7 @@ pub mod types;
 
 pub use cni::{CniAttachment, CniConfig, CniManager, ManagedNetns};
 pub use images::{normalize_image_ref, ImageStore, OCI_LOCAL_SCHEME};
-pub use layers::{copy_rootfs_dir, unpack_oci_layer};
+pub use layers::{cleanup_bundle_rootfs, copy_rootfs_dir, materialize_rootfs, unpack_oci_layer};
 pub use oci::{
     current_oci_arch, parse_image_ref, pull_oci_image, OciImageConfig, OciImageRef, PulledOciImage,
 };
@@ -77,6 +77,7 @@ struct CriContainerRecord {
     mounts: Vec<CriMount>,
     log_path: String,
     bundle_dir: PathBuf,
+    overlay_dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -348,19 +349,19 @@ impl CriService {
             };
             let att = sb.cni_attachment.take();
             let bundle = sb.bundle_dir.clone();
-            let children: Vec<(String, PathBuf)> = st
+            let children: Vec<(String, PathBuf, Option<PathBuf>)> = st
                 .containers
                 .values()
                 .filter(|c| c.pod_sandbox_id == pod_sandbox_id)
-                .map(|c| (c.id.clone(), c.bundle_dir.clone()))
+                .map(|c| (c.id.clone(), c.bundle_dir.clone(), c.overlay_dir.clone()))
                 .collect();
             (children, bundle, att)
         };
 
-        for (cid, bundle) in &child_ids {
+        for (cid, bundle, overlay_dir) in &child_ids {
             let _ = self.runtime.kill(cid, "", 9, true);
             let _ = self.runtime.delete(cid, "");
-            let _ = std::fs::remove_dir_all(bundle);
+            cleanup_bundle_rootfs(bundle, overlay_dir.as_deref());
         }
         let _ = self.runtime.kill(pod_sandbox_id, "", 9, true);
         let _ = self.runtime.delete(pod_sandbox_id, "");
@@ -373,7 +374,7 @@ impl CriService {
         }
 
         let mut st = self.state.lock().unwrap();
-        for (cid, _) in &child_ids {
+        for (cid, _, _) in &child_ids {
             st.containers.remove(cid);
         }
         st.sandboxes.remove(pod_sandbox_id);
@@ -547,12 +548,17 @@ impl CriService {
         );
         write_oci_bundle(&bundle_dir, &spec)?;
 
-        if let Some(src_rootfs) = image_rootfs {
-            if let Err(err) = copy_rootfs_dir(&src_rootfs, &bundle_dir.join("rootfs")) {
-                let _ = std::fs::remove_dir_all(&bundle_dir);
-                return Err(err);
+        let overlay_dir = if let Some(src_rootfs) = image_rootfs {
+            match materialize_rootfs(&src_rootfs, &bundle_dir.join("rootfs"), &container_id) {
+                Ok(ovl) => ovl,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&bundle_dir);
+                    return Err(err);
+                }
             }
-        }
+        } else {
+            None
+        };
 
         if let Err(err) = self.runtime.create(CreateParams {
             id: container_id.clone(),
@@ -568,7 +574,7 @@ impl CriService {
             restore_checkpoint_path: None,
             sealing_key: None,
         }) {
-            let _ = std::fs::remove_dir_all(&bundle_dir);
+            cleanup_bundle_rootfs(&bundle_dir, overlay_dir.as_deref());
             return Err(err);
         }
 
@@ -590,6 +596,7 @@ impl CriService {
             mounts: config.mounts,
             log_path: full_log_path,
             bundle_dir,
+            overlay_dir,
         };
         self.state
             .lock()
@@ -668,16 +675,16 @@ impl CriService {
 
     pub fn remove_container(&self, container_id: &str) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
-        let bundle = {
+        let (bundle, overlay_dir) = {
             let st = self.state.lock().unwrap();
             let Some(c) = st.containers.get(container_id) else {
                 return Ok(TaskRpcResult::Empty);
             };
-            c.bundle_dir.clone()
+            (c.bundle_dir.clone(), c.overlay_dir.clone())
         };
         let _ = self.runtime.kill(container_id, "", 9, true);
         let _ = self.runtime.delete(container_id, "");
-        let _ = std::fs::remove_dir_all(&bundle);
+        cleanup_bundle_rootfs(&bundle, overlay_dir.as_deref());
         self.state.lock().unwrap().containers.remove(container_id);
         Ok(TaskRpcResult::Empty)
     }

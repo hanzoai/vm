@@ -566,6 +566,38 @@ fn create_netns(
             }
             Ok(_) => {}
         }
+        match Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                &name,
+                "sh",
+                "-c",
+                "printf '0\\n' > /proc/sys/net/ipv4/ip_unprivileged_port_start",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(sys_out) if !sys_out.status.success() => {
+                let stderr = String::from_utf8_lossy(&sys_out.stderr);
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    netns = %name,
+                    stderr = %stderr.trim(),
+                    "failed to set net.ipv4.ip_unprivileged_port_start=0 in sandbox netns"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    netns = %name,
+                    error = %err,
+                    "failed to configure ip_unprivileged_port_start in sandbox netns"
+                );
+            }
+            Ok(_) => {}
+        }
         return Ok(ManagedNetns {
             name,
             path,

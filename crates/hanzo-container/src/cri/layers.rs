@@ -352,6 +352,99 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Materialize a container rootfs at `dest` from an unpacked image `src`.
+/// Prefers Linux `overlayfs` (`lowerdir=src`, `upperdir`/`workdir` on local ext4 under
+/// `HANZO_OVERLAY_DIR` or `/var/lib/hanzo-vm-overlay`) for instant `<5ms` container creation,
+/// falling back cleanly to `copy_rootfs_dir` when overlayfs is unavailable or fails to mount.
+pub fn materialize_rootfs(
+    src: &Path,
+    dest: &Path,
+    container_id: &str,
+) -> Result<Option<PathBuf>> {
+    fs::create_dir_all(dest)
+        .with_context(|| format!("creating container rootfs {}", dest.display()))?;
+    set_dir_0755(dest);
+    if !src.exists() {
+        return Ok(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let overlay_base = std::env::var_os("HANZO_OVERLAY_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/hanzo-vm-overlay"));
+        let src_s = src.to_string_lossy();
+        let base_s = overlay_base.to_string_lossy();
+        if !src_s.contains(',')
+            && !src_s.contains(':')
+            && !base_s.contains(',')
+            && !base_s.contains(':')
+        {
+            let ovl_dir = overlay_base.join(container_id);
+            let upper = ovl_dir.join("upper");
+            let work = ovl_dir.join("work");
+            if fs::create_dir_all(&upper).is_ok() && fs::create_dir_all(&work).is_ok() {
+                set_dir_0755(&overlay_base);
+                set_dir_0755(&ovl_dir);
+                set_dir_0755(&upper);
+                set_dir_0755(&work);
+                let opts = format!(
+                    "lowerdir={},upperdir={},workdir={}",
+                    src.display(),
+                    upper.display(),
+                    work.display()
+                );
+                match Command::new("mount")
+                    .args(["-t", "overlay", "overlay", "-o", &opts])
+                    .arg(dest)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                {
+                    Ok(out) if out.status.success() => return Ok(Some(ovl_dir)),
+                    Ok(out) => {
+                        tracing::debug!(
+                            container_id = %container_id,
+                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                            "overlayfs mount failed; falling back to copy_rootfs_dir"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            container_id = %container_id,
+                            error = %err,
+                            "spawning mount -t overlay failed; falling back to copy_rootfs_dir"
+                        );
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&ovl_dir);
+        }
+    }
+
+    let _ = container_id;
+    copy_rootfs_dir(src, dest)?;
+    Ok(None)
+}
+
+/// Unmount any overlayfs backing `bundle_dir/rootfs`, delete `overlay_dir`, and remove `bundle_dir`.
+pub fn cleanup_bundle_rootfs(bundle_dir: &Path, overlay_dir: Option<&Path>) {
+    if let Some(ovl) = overlay_dir {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("umount")
+                .args(["-l"])
+                .arg(bundle_dir.join("rootfs"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = fs::remove_dir_all(ovl);
+    }
+    let _ = fs::remove_dir_all(bundle_dir);
+}
+
 fn sanitize_tar_rel_path(raw: &Path) -> Result<Option<PathBuf>> {
     let mut clean = PathBuf::new();
     for comp in raw.components() {
@@ -476,5 +569,28 @@ mod tests {
             let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o7777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    #[test]
+    fn materialize_rootfs_falls_back_cleanly_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let bundle = tmp.path().join("bundle");
+        let dst = bundle.join("rootfs");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("hello.txt"), b"overlay-fallback-ok").unwrap();
+
+        // Force fallback path via a path containing ',' (invalid in overlay mount options).
+        let bad_ovl = tmp.path().join("ovl,bad");
+        std::env::set_var("HANZO_OVERLAY_DIR", &bad_ovl);
+        let ovl = materialize_rootfs(&src, &dst, "ctr-test-1").unwrap();
+        std::env::remove_var("HANZO_OVERLAY_DIR");
+        assert!(ovl.is_none());
+        assert_eq!(
+            fs::read_to_string(dst.join("hello.txt")).unwrap(),
+            "overlay-fallback-ok"
+        );
+        cleanup_bundle_rootfs(&bundle, ovl.as_deref());
+        assert!(!bundle.exists());
     }
 }
