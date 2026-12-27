@@ -131,6 +131,14 @@ fi
 UNSHARE_BIN="$(command -v unshare)"
 CHROOT_BIN="$(command -v chroot || true)"
 export PATH="$CTR_PATH"
+if [ -z "$HC_BIN" ] || [ ! -x "$HC_BIN" ]; then
+  for _cand in "${HANZO_CONTAINER_BIN:-}" /run/hanzo-bin/hanzo-container /opt/hanzo-stage3/bin-zap/hanzo-container; do
+    if [ -n "$_cand" ] && [ -x "$_cand" ]; then
+      HC_BIN="$_cand"
+      break
+    fi
+  done
+fi
 if [ -n "$HC_BIN" ] && [ -x "$HC_BIN" ]; then
   exec "$HC_BIN" __chroot-exec "$ROOTFS" "$CWD" "$UID_VAL" "$GID_VAL" "$EXTRA_GIDS" -- "$@"
 fi
@@ -149,6 +157,25 @@ fn is_hanzo_container_exe(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("hanzo-container"))
+}
+
+fn resolve_hc_bin_from(current_exe: Option<PathBuf>, env_bin: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = current_exe {
+        let s = p.to_string_lossy();
+        let cand = match s.strip_suffix(" (deleted)") {
+            Some(stripped) => PathBuf::from(stripped),
+            None => p,
+        };
+        if is_hanzo_container_exe(&cand) && cand.is_file() {
+            return cand;
+        }
+    }
+    if let Some(cand) = env_bin {
+        if is_hanzo_container_exe(&cand) && cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::new()
 }
 
 fn now_unix_ns() -> u64 {
@@ -550,10 +577,10 @@ impl MicroVmInstance for LinuxSandboxInstance {
         };
 
         let (uid_arg, gid_arg, groups_arg) = format_user_spec(&process.user);
-        let hc_bin = std::env::current_exe()
-            .ok()
-            .filter(|p| is_hanzo_container_exe(p))
-            .unwrap_or_default();
+        let hc_bin = resolve_hc_bin_from(
+            std::env::current_exe().ok(),
+            std::env::var_os("HANZO_CONTAINER_BIN").map(PathBuf::from),
+        );
         cmd.args([
             "--mount",
             "--pid",
@@ -876,5 +903,24 @@ mod tests {
         assert!(is_hanzo_container_exe(Path::new("/opt/hanzo-stage3/bin-zap/hanzo-container-amd64")));
         assert!(is_hanzo_container_exe(Path::new("/opt/hanzo-stage3/bin-zap/hanzo-container-arm64")));
         assert!(!is_hanzo_container_exe(Path::new("/tmp/target/deps/hanzo_container-abc123")));
+    }
+
+    #[test]
+    fn resolves_hc_bin_stripping_deleted_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("hanzo-container-amd64");
+        fs::write(&bin, b"ok").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+
+        assert_eq!(resolve_hc_bin_from(Some(bin.clone()), None), bin);
+        assert_eq!(resolve_hc_bin_from(Some(deleted), None), bin);
+        assert_eq!(
+            resolve_hc_bin_from(Some(PathBuf::from("/nonexistent/other")), Some(bin.clone())),
+            bin
+        );
+        assert_eq!(
+            resolve_hc_bin_from(Some(PathBuf::from("/nonexistent/other")), None),
+            PathBuf::new()
+        );
     }
 }
