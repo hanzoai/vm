@@ -32,6 +32,7 @@ pub(crate) struct ConfigData {
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
     pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
+    pub nested_virt: bool,
 }
 
 pub struct VirtualMachineConfiguration {
@@ -59,8 +60,14 @@ impl VirtualMachineConfiguration {
                 network_mac: None,
                 has_socket: false,
                 mounts: Vec::new(),
+                nested_virt: false,
             }),
         }
+    }
+
+    /// Expose hardware virtualization to the guest (x86_64).
+    pub fn set_nested_virt(&self, enabled: bool) {
+        self.inner.borrow_mut().nested_virt = enabled;
     }
 
     pub fn set_cpu_count(&self, cpus: usize) {

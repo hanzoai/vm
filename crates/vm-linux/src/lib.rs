@@ -30,5 +30,5 @@ pub use storage::{
 };
 pub use vm::{VirtualMachine, VmState, VsockListener};
 
-/// Kernel console device name for this backend (PL011 UART).
-pub const CONSOLE_DEVICE: &str = "ttyAMA0";
+/// Kernel console device name for this backend: PL011 on aarch64, 8250 on x86_64.
+pub use kvm::CONSOLE_DEVICE;

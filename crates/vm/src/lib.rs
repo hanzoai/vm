@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 mod clone;
 pub mod gpu;
+mod machine;
 mod private;
 mod sandbox;
 
@@ -27,13 +28,12 @@ pub use vm_proto::{
     ReadFileRequest, WriteFileRequest, WriteFileResponse, VSOCK_PORT, VSOCK_PORT_FORWARD,
 };
 
-// The platform backend: Virtualization.framework on macOS, KVM on arm64
-// Linux, cloud-hypervisor on x86_64 Linux. All expose the same vocabulary.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use vm_ch as backend;
+// The platform backend: Virtualization.framework on macOS, native KVM on
+// Linux (arm64 and x86_64). On x86_64 Linux, cloud-hypervisor (vm-ch) remains
+// available solely for live memory snapshots and restore via `machine`.
 #[cfg(target_os = "macos")]
 pub(crate) use vm_darwin as backend;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_os = "linux")]
 pub(crate) use vm_linux as backend;
 
 // Re-exports from the backend for advanced/escape-hatch use

@@ -6,7 +6,6 @@ use kvm_ioctls::VmFd;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::layout;
 use super::vsock::GuestVsock;
 
 // ===========================================================================
@@ -27,12 +26,23 @@ pub struct MmioEntry {
 
 pub struct MmioBus {
     pub devices: Vec<MmioEntry>,
+    default_byte: u8,
 }
 
 impl MmioBus {
     pub fn new() -> Self {
         MmioBus {
             devices: Vec::new(),
+            default_byte: 0,
+        }
+    }
+
+    /// Bus for x86 I/O ports: unmapped ports float high (`0xff`), which tells
+    /// Linux's 8250 and PCI probes immediately that no device sits there.
+    pub fn new_pio() -> Self {
+        MmioBus {
+            devices: Vec::new(),
+            default_byte: 0xff,
         }
     }
 
@@ -47,9 +57,7 @@ impl MmioBus {
                 return;
             }
         }
-        for b in data.iter_mut() {
-            *b = 0;
-        }
+        data.fill(self.default_byte);
     }
 
     pub fn handle_write(&self, addr: u64, data: &[u8]) {
@@ -58,203 +66,6 @@ impl MmioBus {
                 entry.device.write(addr - entry.base, data);
                 return;
             }
-        }
-    }
-}
-
-// ===========================================================================
-// PL011 UART (minimal — transmit + basic RX for console mode)
-// ===========================================================================
-
-const UARTDR: u64 = 0x000;
-const UARTFR: u64 = 0x018;
-const UARTIBRD: u64 = 0x024;
-const UARTFBRD: u64 = 0x028;
-const UARTLCR_H: u64 = 0x02C;
-const UARTCR: u64 = 0x030;
-const UARTIMSC: u64 = 0x038;
-const UARTICR: u64 = 0x048;
-
-const UARTPERIPHID0: u64 = 0xFE0;
-const UARTPERIPHID1: u64 = 0xFE4;
-const UARTPERIPHID2: u64 = 0xFE8;
-const UARTPERIPHID3: u64 = 0xFEC;
-const UARTPCELLID0: u64 = 0xFF0;
-const UARTPCELLID1: u64 = 0xFF4;
-const UARTPCELLID2: u64 = 0xFF8;
-const UARTPCELLID3: u64 = 0xFFC;
-
-const UARTFR_TXFE: u32 = 1 << 7;
-const UARTFR_RXFE: u32 = 1 << 4;
-
-pub struct Pl011 {
-    write_fd: Option<RawFd>,
-    #[allow(dead_code)]
-    read_fd: Option<RawFd>,
-    lcr: u32,
-    cr: u32,
-    imsc: u32,
-    ibrd: u32,
-    fbrd: u32,
-}
-
-impl Pl011 {
-    pub fn new(write_fd: Option<RawFd>, read_fd: Option<RawFd>) -> Self {
-        Pl011 {
-            write_fd,
-            read_fd,
-            lcr: 0,
-            cr: 0x0300,
-            imsc: 0,
-            ibrd: 0,
-            fbrd: 0,
-        }
-    }
-
-    fn read_u32(&self, offset: u64) -> u32 {
-        match offset {
-            UARTDR => 0,
-            UARTFR => UARTFR_TXFE | UARTFR_RXFE,
-            UARTIBRD => self.ibrd,
-            UARTFBRD => self.fbrd,
-            UARTLCR_H => self.lcr,
-            UARTCR => self.cr,
-            UARTIMSC => self.imsc,
-            UARTPERIPHID0 => 0x11,
-            UARTPERIPHID1 => 0x10,
-            UARTPERIPHID2 => 0x34,
-            UARTPERIPHID3 => 0x00,
-            UARTPCELLID0 => 0x0D,
-            UARTPCELLID1 => 0xF0,
-            UARTPCELLID2 => 0x05,
-            UARTPCELLID3 => 0xB1,
-            _ => 0,
-        }
-    }
-
-    fn write_u32(&mut self, offset: u64, val: u32) {
-        match offset {
-            UARTDR => {
-                if let Some(fd) = self.write_fd {
-                    let byte = (val & 0xFF) as u8;
-                    unsafe {
-                        libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-                    }
-                }
-            }
-            UARTIBRD => self.ibrd = val,
-            UARTFBRD => self.fbrd = val,
-            UARTLCR_H => self.lcr = val,
-            UARTCR => self.cr = val,
-            UARTIMSC => self.imsc = val,
-            UARTICR => {}
-            _ => {}
-        }
-    }
-}
-
-impl MmioDevice for Mutex<Pl011> {
-    fn read(&self, offset: u64, data: &mut [u8]) {
-        let val = self.lock().unwrap().read_u32(offset);
-        let len = data.len().min(4);
-        data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
-    }
-
-    fn write(&self, offset: u64, data: &[u8]) {
-        let mut bytes = [0u8; 4];
-        let len = data.len().min(4);
-        bytes[..len].copy_from_slice(&data[..len]);
-        self.lock()
-            .unwrap()
-            .write_u32(offset, u32::from_le_bytes(bytes));
-    }
-}
-
-// ===========================================================================
-// PL031 RTC (read-only wall clock from host, no alarm/IRQ support)
-// ===========================================================================
-
-const RTCDR: u64 = 0x000; // Data register: seconds since Unix epoch
-const RTCMR: u64 = 0x004; // Match register
-const RTCLR: u64 = 0x008; // Load register
-const RTCCR: u64 = 0x00C; // Control register (bit 0: enable)
-const RTCIMSC: u64 = 0x010; // Interrupt mask
-const RTCRIS: u64 = 0x014; // Raw interrupt status
-const RTCMIS: u64 = 0x018; // Masked interrupt status
-const RTCICR: u64 = 0x01C; // Interrupt clear
-
-const RTCPERIPHID0: u64 = 0xFE0;
-const RTCPERIPHID1: u64 = 0xFE4;
-const RTCPERIPHID2: u64 = 0xFE8;
-const RTCPERIPHID3: u64 = 0xFEC;
-const RTCPCELLID0: u64 = 0xFF0;
-const RTCPCELLID1: u64 = 0xFF4;
-const RTCPCELLID2: u64 = 0xFF8;
-const RTCPCELLID3: u64 = 0xFFC;
-
-pub struct Pl031 {
-    mr: u32,
-    cr: u32,
-    imsc: u32,
-}
-
-impl Pl031 {
-    pub fn new() -> Self {
-        Pl031 {
-            mr: 0,
-            cr: 1, // enabled
-            imsc: 0,
-        }
-    }
-
-    fn now_unix(&self) -> u32 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0)
-    }
-}
-
-impl MmioDevice for Mutex<Pl031> {
-    fn read(&self, offset: u64, data: &mut [u8]) {
-        let rtc = self.lock().unwrap();
-        let val: u32 = match offset {
-            RTCDR => rtc.now_unix(),
-            RTCMR => rtc.mr,
-            RTCLR => rtc.now_unix(),
-            RTCCR => rtc.cr,
-            RTCIMSC => rtc.imsc,
-            RTCRIS => 0,
-            RTCMIS => 0,
-            // PrimeCell ID: PL031, revision 1
-            RTCPERIPHID0 => 0x31,
-            RTCPERIPHID1 => 0x10,
-            RTCPERIPHID2 => 0x04,
-            RTCPERIPHID3 => 0x00,
-            RTCPCELLID0 => 0x0D,
-            RTCPCELLID1 => 0xF0,
-            RTCPCELLID2 => 0x05,
-            RTCPCELLID3 => 0xB1,
-            _ => 0,
-        };
-        let len = data.len().min(4);
-        data[..len].copy_from_slice(&val.to_le_bytes()[..len]);
-    }
-
-    fn write(&self, offset: u64, data: &[u8]) {
-        let mut bytes = [0u8; 4];
-        let len = data.len().min(4);
-        bytes[..len].copy_from_slice(&data[..len]);
-        let val = u32::from_le_bytes(bytes);
-        let mut rtc = self.lock().unwrap();
-        match offset {
-            RTCMR => rtc.mr = val,
-            RTCLR => {} // guest attempts to set time - ignore, host clock is authoritative
-            RTCCR => rtc.cr = val & 1,
-            RTCIMSC => rtc.imsc = val & 1,
-            RTCICR => {}
-            _ => {}
         }
     }
 }
@@ -285,6 +96,10 @@ pub const VIRTIO_MMIO_QUEUE_DRIVER_LOW: u64 = 0x090;
 pub const VIRTIO_MMIO_QUEUE_DRIVER_HIGH: u64 = 0x094;
 pub const VIRTIO_MMIO_QUEUE_DEVICE_LOW: u64 = 0x0A0;
 pub const VIRTIO_MMIO_QUEUE_DEVICE_HIGH: u64 = 0x0A4;
+pub const VIRTIO_MMIO_SHM_LEN_LOW: u64 = 0x0B0;
+pub const VIRTIO_MMIO_SHM_LEN_HIGH: u64 = 0x0B4;
+pub const VIRTIO_MMIO_SHM_BASE_LOW: u64 = 0x0B8;
+pub const VIRTIO_MMIO_SHM_BASE_HIGH: u64 = 0x0BC;
 pub const VIRTIO_MMIO_CONFIG_GENERATION: u64 = 0x0FC;
 pub const VIRTIO_MMIO_CONFIG: u64 = 0x100;
 
@@ -1088,7 +903,7 @@ impl VhostNetState {
         let mem_table = vhost_mem_table(mem).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "vhost-net requires single contiguous guest memory region",
+                "vhost-net cannot map the guest memory regions",
             )
         })?;
 
@@ -1727,10 +1542,14 @@ struct VhostMemoryRegion {
     _flags_padding: u64,
 }
 
+/// Guest RAM is one region on aarch64 and at most two on x86_64 (below the
+/// 32-bit MMIO hole and above 4 GiB).
+const VHOST_MAX_REGIONS: usize = 2;
+
 #[repr(C)]
 struct VhostMemTable {
     header: VhostMemoryHeader,
-    region: VhostMemoryRegion,
+    regions: [VhostMemoryRegion; VHOST_MAX_REGIONS],
 }
 
 fn guest_to_host(mem: &GuestMemoryMmap, guest_addr: u64) -> u64 {
@@ -1741,28 +1560,33 @@ fn guest_to_host(mem: &GuestMemoryMmap, guest_addr: u64) -> u64 {
 
 fn vhost_mem_table(mem: &GuestMemoryMmap) -> Option<VhostMemTable> {
     use vm_memory::GuestMemoryRegion;
-    let mut regions = mem.iter();
-    let region = regions.next()?;
-    if regions.next().is_some() {
-        return None;
-    }
-    let start = region.start_addr().raw_value();
-    let host_addr = guest_to_host(mem, start);
-    if host_addr == 0 {
-        return None;
-    }
-    Some(VhostMemTable {
+    let mut table = VhostMemTable {
         header: VhostMemoryHeader {
-            nregions: 1,
+            nregions: 0,
             _padding: 0,
         },
-        region: VhostMemoryRegion {
+        regions: std::array::from_fn(|_| VhostMemoryRegion {
+            guest_phys_addr: 0,
+            memory_size: 0,
+            userspace_addr: 0,
+            _flags_padding: 0,
+        }),
+    };
+    for (slot, region) in mem.iter().enumerate() {
+        let start = region.start_addr().raw_value();
+        let host_addr = guest_to_host(mem, start);
+        if slot >= VHOST_MAX_REGIONS || host_addr == 0 {
+            return None;
+        }
+        table.regions[slot] = VhostMemoryRegion {
             guest_phys_addr: start,
             memory_size: region.len(),
             userspace_addr: host_addr,
             _flags_padding: 0,
-        },
-    })
+        };
+        table.header.nregions += 1;
+    }
+    (table.header.nregions > 0).then_some(table)
 }
 
 impl VirtioBackend for VhostVsockBackend {
@@ -1821,27 +1645,10 @@ impl VirtioBackend for VhostVsockBackend {
             let features = avail_features & VIRTIO_F_VERSION_1;
             configure!(VHOST_SET_FEATURES, &features);
 
-            // Memory table
-            let host_addr = guest_to_host(mem, layout::DRAM_BASE);
-            let region = mem.find_region(GuestAddress(layout::DRAM_BASE));
-            if let Some(region) = region {
-                use vm_memory::GuestMemoryRegion;
-                let mem_table = VhostMemTable {
-                    header: VhostMemoryHeader {
-                        nregions: 1,
-                        _padding: 0,
-                    },
-                    region: VhostMemoryRegion {
-                        guest_phys_addr: region.start_addr().raw_value(),
-                        memory_size: region.len(),
-                        userspace_addr: host_addr,
-                        _flags_padding: 0,
-                    },
-                };
-                configure!(VHOST_SET_MEM_TABLE, &mem_table);
-            } else {
+            let Some(mem_table) = vhost_mem_table(mem) else {
                 return;
-            }
+            };
+            configure!(VHOST_SET_MEM_TABLE, &mem_table);
 
             // Set up vrings — only RX (0) and TX (1)
             if queues.len() < 2 || queues[..2].iter().any(|q| !q.ready || q.size == 0) {

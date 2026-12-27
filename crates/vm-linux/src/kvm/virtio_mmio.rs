@@ -12,7 +12,6 @@ use kvm_ioctls::VmFd;
 use vm_memory::GuestMemoryMmap;
 
 use super::devices::*;
-use super::layout;
 
 /// Registers, queues and backend: everything the device's work needs.
 struct State {
@@ -80,12 +79,10 @@ pub struct VirtioMmioDevice {
 impl VirtioMmioDevice {
     pub fn new(
         backend: Box<dyn VirtioBackend>,
-        spi: u32,
+        irq: u32,
         vm_fd: Arc<VmFd>,
         mem: GuestMemoryMmap,
     ) -> std::io::Result<Self> {
-        // KVM_IRQ_LINE on ARM: SPI N maps to intid N+32
-        let irq = layout::spi_to_irq(spi);
         let irq_state = Arc::new(IrqState::new());
         let state = Arc::new(Mutex::new(State {
             queues: fresh_queues(&*backend),
@@ -103,7 +100,7 @@ impl VirtioMmioDevice {
         }));
         let kick = Arc::new(Kick::default());
         let worker = std::thread::Builder::new()
-            .name(format!("virtio-{spi}"))
+            .name(format!("virtio-{}", irq & 0xffff))
             .spawn({
                 let (state, kick) = (state.clone(), kick.clone());
                 move || run(&state, &kick)
@@ -176,6 +173,9 @@ impl State {
             VIRTIO_MMIO_QUEUE_NUM_MAX => self.queue().map_or(0, |q| q.max_size as u32),
             VIRTIO_MMIO_QUEUE_READY => self.queue().map_or(0, |q| q.ready as u32),
             VIRTIO_MMIO_STATUS => self.status,
+            // Virtio 1.2 §4.2.2: -1 indicates no shared memory region for SHM_SEL.
+            VIRTIO_MMIO_SHM_LEN_LOW | VIRTIO_MMIO_SHM_LEN_HIGH => u32::MAX,
+            VIRTIO_MMIO_SHM_BASE_LOW | VIRTIO_MMIO_SHM_BASE_HIGH => 0,
             VIRTIO_MMIO_CONFIG_GENERATION => 0,
             o if o >= VIRTIO_MMIO_CONFIG => self.backend.config_read(o - VIRTIO_MMIO_CONFIG),
             _ => 0,
@@ -384,6 +384,8 @@ mod tests {
     #[test]
     fn a_reset_device_has_no_queues_and_no_interrupt() {
         let Some((dev, _)) = device(1) else { return };
+        assert_eq!(read(&dev, VIRTIO_MMIO_SHM_LEN_LOW), u32::MAX);
+        assert_eq!(read(&dev, VIRTIO_MMIO_SHM_LEN_HIGH), u32::MAX);
         dev.write(VIRTIO_MMIO_QUEUE_READY, &1u32.to_le_bytes());
         assert_eq!(read(&dev, VIRTIO_MMIO_QUEUE_READY), 1);
         dev.write(VIRTIO_MMIO_QUEUE_NOTIFY, &0u32.to_le_bytes());

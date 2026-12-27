@@ -60,6 +60,7 @@ impl VirtualMachine {
             network_mac: inner.network_mac,
             has_vsock: inner.has_socket,
             mounts: inner.mounts.clone(),
+            nested_virt: inner.nested_virt,
         };
 
         VirtualMachine {

@@ -17,7 +17,7 @@ pub use vm_proto::{
     GUEST_ENV_GPU_BRIDGE_HTTP, GUEST_ENV_HYPERVISOR, VSOCK_PORT_GPU_BRIDGE,
 };
 
-use crate::backend::{VirtualMachine, VsockListener};
+use crate::machine::{Machine, MachineVsockListener};
 
 /// Platform-independent probe snapshot for Linux KVM hosts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -340,13 +340,13 @@ pub struct GpuBridgeHandle {
     vsock_port: u32,
     target_addr: SocketAddrV4,
     stop: Arc<AtomicBool>,
-    listener: Option<VsockListener>,
+    listener: Option<MachineVsockListener>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl GpuBridgeHandle {
     /// Start the host-side vsock→loopback GPU bridge on `vm` for `plan`.
-    pub(crate) fn start(vm: &VirtualMachine, plan: &GpuPlan) -> Result<Self> {
+    pub(crate) fn start(vm: &Machine, plan: &GpuPlan) -> Result<Self> {
         if !plan.uses_vsock_bridge() {
             bail!(
                 "cannot start GPU vsock bridge for non-bridge plan (mode={}, bridge={})",

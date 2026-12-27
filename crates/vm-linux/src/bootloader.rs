@@ -36,15 +36,28 @@ impl LinuxBootLoader {
     }
 }
 
-/// On KVM we use PL011 UART (ttyAMA0) instead of virtio console (hvc0), with
-/// earlycon for immediate output from the first instruction. `quiet` stays:
-/// without it the kernel echoes the whole command line, run token included, to
-/// the console. `loglevel=4` pins the level so nothing later raises it.
+/// Adapt the command line for the native KVM serial console (`ttyAMA0` on
+/// aarch64, `ttyS0` on x86_64). `quiet` stays: without it the kernel echoes
+/// the whole command line, run token included, to the console. `loglevel=4`
+/// pins the level so nothing later raises it.
 fn guest_command_line(command_line: &str) -> String {
-    let line = command_line.replace("console=hvc0", "console=ttyAMA0");
+    let console = format!("console={}", crate::kvm::CONSOLE_DEVICE);
+    let line = command_line.replace("console=hvc0", &console);
     let quiet = line.split_whitespace().any(|word| word == "quiet");
     let loglevel = if quiet { " loglevel=4" } else { "" };
-    format!("{line}{loglevel} earlycon=pl011,mmio,0x09000000")
+    #[cfg(target_arch = "aarch64")]
+    {
+        format!("{line}{loglevel} earlycon=pl011,mmio,0x09000000")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let earlycon = if line.split_whitespace().any(|w| w == console) {
+            " earlycon=uart,io,0x3f8"
+        } else {
+            ""
+        };
+        format!("{line}{loglevel}{earlycon}")
+    }
 }
 
 #[cfg(test)]
@@ -57,8 +70,12 @@ mod tests {
         let words: Vec<&str> = line.split_whitespace().collect();
         assert!(words.contains(&"quiet"));
         assert!(words.contains(&"loglevel=4"));
-        assert!(words.contains(&"console=ttyAMA0"));
+        let expected_console = format!("console={}", crate::kvm::CONSOLE_DEVICE);
+        assert!(words.contains(&expected_console.as_str()));
+        #[cfg(target_arch = "aarch64")]
         assert!(words.contains(&"earlycon=pl011,mmio,0x09000000"));
+        #[cfg(target_arch = "x86_64")]
+        assert!(words.contains(&"earlycon=uart,io,0x3f8"));
     }
 
     #[test]

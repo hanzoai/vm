@@ -61,6 +61,7 @@ pub(crate) struct Plan {
     pub initrd_path: Option<String>,
     pub cpus: usize,
     pub nested_virt: bool,
+    pub live_snapshot: bool,
     pub memory: u64,
     pub balloon: Option<BalloonConfig>,
     pub disk_size: u64,
@@ -144,6 +145,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     trace_boot("plan start");
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
+    let live_snapshot = vm.live_snapshot;
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
     let balloon = Some(BalloonConfig::default());
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
@@ -330,6 +332,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         initrd_path,
         cpus,
         nested_virt,
+        live_snapshot,
         memory,
         balloon,
         disk_size,
@@ -451,7 +454,13 @@ fn prepare_vm_in_dir(
             }
         } else if discard
             && !persist
-            && try_ephemeral_cow(&plan.source_rootfs, &instance_dir, &mut work_rootfs, target)?
+            && try_ephemeral_cow(
+                &plan.source_rootfs,
+                &instance_dir,
+                &mut work_rootfs,
+                target,
+                plan.live_snapshot,
+            )?
         {
             skip_resize = true;
         } else {
@@ -533,35 +542,47 @@ fn prepare_vm_in_dir(
 }
 
 /// Zero-copy ephemeral disk setup on Linux.
-/// Returns `Ok(true)` when `work_rootfs` is ready without cloning `source`.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+/// Native KVM (`vm-linux`) uses an in-memory 4 KiB CoW overlay over the raw
+/// backing image; Cloud Hypervisor (`--live-snapshot`) uses a 256 KiB qcow2 v3
+/// thin overlay. Returns `Ok(true)` when `work_rootfs` is ready without cloning.
+#[cfg(target_os = "linux")]
 fn try_ephemeral_cow(
     source: &str,
-    _instance_dir: &str,
+    instance_dir: &str,
     work_rootfs: &mut String,
     target_bytes: u64,
+    live_snapshot: bool,
 ) -> Result<bool> {
     let current = std::fs::metadata(source)?.len();
     require_capacity(target_bytes, current)?;
-    if target_bytes == current {
-        *work_rootfs = source.to_string();
-        return Ok(true);
+    if !live_snapshot {
+        if target_bytes == current {
+            *work_rootfs = source.to_string();
+            return Ok(true);
+        }
+        return Ok(false);
     }
-    Ok(false)
+    #[cfg(target_arch = "x86_64")]
+    {
+        write_qcow2_overlay(source, instance_dir, work_rootfs, target_bytes)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = instance_dir;
+        Ok(false)
+    }
 }
 
 /// Write a minimal valid 256 KiB qcow2 v3 thin overlay pointing at `source` so
 /// Cloud Hypervisor boots directly from the shared backing image page cache in
 /// ~0.2 ms without copying 150+ MiB into `/dev/shm`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn try_ephemeral_cow(
+fn write_qcow2_overlay(
     source: &str,
     instance_dir: &str,
     work_rootfs: &mut String,
     target_bytes: u64,
 ) -> Result<bool> {
-    let current = std::fs::metadata(source)?.len();
-    require_capacity(target_bytes, current)?;
     let backing =
         std::fs::canonicalize(source).unwrap_or_else(|_| std::path::PathBuf::from(source));
     let backing_bytes = backing.to_string_lossy().into_owned().into_bytes();
@@ -613,6 +634,7 @@ fn try_ephemeral_cow(
     _instance_dir: &str,
     _work_rootfs: &mut String,
     _target_bytes: u64,
+    _live_snapshot: bool,
 ) -> Result<bool> {
     Ok(false)
 }
@@ -759,6 +781,7 @@ pub(crate) fn build_sandbox(
         .rootfs_read_only(prepared.no_copy_rootfs)
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
+        .live_snapshot(prepared.live_snapshot)
         .memory_mb(prepared.memory)
         .balloon_config(prepared.balloon.clone())
         .console(console)
