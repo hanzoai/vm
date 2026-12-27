@@ -133,12 +133,77 @@ fn basic_auth_header(auth: Option<&CriAuthConfig>) -> Option<String> {
 // Keep the verified layers already unpacked when a registry gateway fails.
 // Back off for 1, 2, 4 and 8 seconds, respecting longer Retry-After values.
 // An unsupported date or a delay beyond our deadline leaves retry to kubelet.
-fn retry_delay(status: u16, attempt: u32, retry_after: Option<&str>) -> Option<Duration> {
-    if !matches!(status, 502..=504 | 524) || attempt >= 4 {
+fn retry_delay(attempt: u32, retry_after: Option<&str>) -> Option<Duration> {
+    if attempt >= 4 {
         return None;
     }
     let seconds = retry_after.unwrap_or("0").trim().parse::<u64>().ok()?;
     Some(Duration::from_secs(seconds.max(1 << attempt)))
+}
+
+fn gateway_failure(status: u16) -> bool {
+    matches!(status, 502..=504 | 524)
+}
+
+fn disconnected(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        err.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+    )
+}
+
+// One budget per object, shared by headers, authentication and the stream.
+struct Retries {
+    started: Instant,
+    attempt: u32,
+}
+
+impl Retries {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            attempt: 0,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        DEFAULT_GLOBAL_TIMEOUT.saturating_sub(self.started.elapsed())
+    }
+
+    fn next(&mut self, after: Option<&str>) -> Option<Duration> {
+        let delay = retry_delay(self.attempt, after)?;
+        if delay >= self.remaining() {
+            return None;
+        }
+        self.attempt += 1;
+        Some(delay)
+    }
+
+    fn get(
+        &mut self,
+        request: impl Fn(Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        loop {
+            let remaining = self.remaining();
+            ensure!(!remaining.is_zero(), "OCI registry GET timed out");
+            let result = request(remaining);
+            let delay = match &result {
+                Ok(resp) if gateway_failure(resp.status().as_u16()) => self.next(
+                    resp.headers()
+                        .get("retry-after")
+                        .and_then(|h| h.to_str().ok()),
+                ),
+                Err(ureq::Error::Io(e)) if disconnected(e) => self.next(None),
+                _ => None,
+            };
+            let Some(delay) = delay else {
+                return Ok(result?);
+            };
+            drop(result);
+            std::thread::sleep(delay);
+        }
+    }
 }
 
 fn get_with_auth_retry(
@@ -147,14 +212,11 @@ fn get_with_auth_retry(
     accept: &str,
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
+    retries: &mut Retries,
 ) -> Result<ureq::http::Response<ureq::Body>> {
-    let started = Instant::now();
-    let send =
-        |token: Option<&str>, basic: Option<&str>| -> Result<ureq::http::Response<ureq::Body>> {
-            let mut attempt = 0;
-            loop {
-                let remaining = DEFAULT_GLOBAL_TIMEOUT.saturating_sub(started.elapsed());
-                ensure!(!remaining.is_zero(), "OCI registry GET timed out");
+    let send = |retries: &mut Retries, token: Option<&str>, basic: Option<&str>| {
+        retries
+            .get(|remaining| {
                 let mut req = agent
                     .get(url)
                     .config()
@@ -168,24 +230,12 @@ fn get_with_auth_retry(
                 } else if let Some(b) = basic {
                     req = req.header("Authorization", b);
                 }
-                let resp = req.call().with_context(|| format!("HTTP GET {url}"))?;
-                let after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|h| h.to_str().ok());
-                let Some(delay) = retry_delay(resp.status().as_u16(), attempt, after) else {
-                    return Ok(resp);
-                };
-                if delay >= DEFAULT_GLOBAL_TIMEOUT.saturating_sub(started.elapsed()) {
-                    return Ok(resp);
-                }
-                drop(resp);
-                std::thread::sleep(delay);
-                attempt += 1;
-            }
-        };
+                req.call()
+            })
+            .with_context(|| format!("HTTP GET {url}"))
+    };
 
-    let resp = send(bearer_token.as_deref(), None)?;
+    let resp = send(retries, bearer_token.as_deref(), None)?;
     if resp.status().as_u16() != 401 {
         return Ok(resp);
     }
@@ -203,15 +253,15 @@ fn get_with_auth_retry(
 
     match challenge.scheme.as_str() {
         "bearer" => {
-            let token = exchange_bearer_token(agent, &challenge, auth)?;
+            let token = exchange_bearer_token(agent, &challenge, auth, retries)?;
             *bearer_token = Some(token.clone());
-            send(Some(&token), None)
+            send(retries, Some(&token), None)
         }
         "basic" => {
             let basic = basic_auth_header(auth).ok_or_else(|| {
                 anyhow::anyhow!("registry {url} requires Basic auth but no CriAuthConfig provided")
             })?;
-            send(None, Some(&basic))
+            send(retries, None, Some(&basic))
         }
         other => bail!("unsupported registry auth scheme '{other}' on {url}"),
     }
@@ -224,7 +274,7 @@ pub(crate) fn fetch_json_bytes(
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
 ) -> Result<(Vec<u8>, String, String)> {
-    let resp = get_with_auth_retry(agent, url, accept, auth, bearer_token)?;
+    let resp = get_with_auth_retry(agent, url, accept, auth, bearer_token, &mut Retries::new())?;
     let status = resp.status().as_u16();
     let header_digest = resp
         .headers()
@@ -265,41 +315,63 @@ pub(crate) fn download_and_verify_blob(
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
 ) -> Result<u64> {
-    let resp = get_with_auth_retry(agent, url, "", auth, bearer_token)?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let snippet = resp
-            .into_body()
-            .with_config()
-            .limit(4096)
-            .read_to_string()
-            .unwrap_or_default();
-        bail!("OCI blob GET {url} failed with HTTP {status}: {snippet}");
-    }
-
-    let mut reader = resp.into_body().into_reader();
-    let mut out = File::create(dest_file)
-        .with_context(|| format!("creating temp blob {}", dest_file.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let mut retries = Retries::new();
+    'download: loop {
+        let resp = get_with_auth_retry(agent, url, "", auth, bearer_token, &mut retries)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let snippet = resp
+                .into_body()
+                .with_config()
+                .limit(4096)
+                .read_to_string()
+                .unwrap_or_default();
+            bail!("OCI blob GET {url} failed with HTTP {status}: {snippet}");
         }
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
-        total += n as u64;
-    }
-    out.flush()?;
 
-    let actual = format!("sha256:{:x}", hasher.finalize());
-    ensure!(
-        actual == expected_digest,
-        "OCI layer blob digest mismatch: expected {expected_digest}, got {actual}"
-    );
-    Ok(total)
+        // Reopen from byte zero. The registry may ignore Range and send HTTP 200.
+        let length = resp.body().content_length();
+        let mut reader = resp.into_body().into_reader();
+        let mut out = File::create(dest_file)
+            .with_context(|| format!("creating temp blob {}", dest_file.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = match reader.read(&mut buf) {
+                Ok(0) if length.is_some_and(|len| total < len) => {
+                    Err(std::io::ErrorKind::UnexpectedEof.into())
+                }
+                other => other,
+            };
+            if let Some(delay) = read
+                .as_ref()
+                .err()
+                .filter(|e| disconnected(e))
+                .and_then(|_| retries.next(None))
+            {
+                drop(reader);
+                drop(out);
+                std::thread::sleep(delay);
+                continue 'download;
+            }
+            let n = read?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            total += n as u64;
+        }
+        out.flush()?;
+
+        let actual = format!("sha256:{:x}", hasher.finalize());
+        ensure!(
+            actual == expected_digest,
+            "OCI layer blob digest mismatch: expected {expected_digest}, got {actual}"
+        );
+        return Ok(total);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +450,7 @@ fn exchange_bearer_token(
     agent: &ureq::Agent,
     challenge: &AuthChallenge,
     auth: Option<&CriAuthConfig>,
+    retries: &mut Retries,
 ) -> Result<String> {
     let realm = challenge
         .params
@@ -385,19 +458,25 @@ fn exchange_bearer_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Bearer challenge missing realm parameter"))?;
 
-    let mut req = agent.get(realm);
-    if let Some(service) = challenge.params.get("service") {
-        req = req.query("service", service);
-    }
-    if let Some(scope) = challenge.params.get("scope") {
-        req = req.query("scope", scope);
-    }
-    if let Some(basic) = basic_auth_header(auth) {
-        req = req.header("Authorization", &basic);
-    }
+    let resp = retries
+        .get(|remaining| {
+            let mut req = agent
+                .get(realm)
+                .config()
+                .timeout_global(Some(remaining))
+                .build();
+            if let Some(service) = challenge.params.get("service") {
+                req = req.query("service", service);
+            }
+            if let Some(scope) = challenge.params.get("scope") {
+                req = req.query("scope", scope);
+            }
+            if let Some(basic) = basic_auth_header(auth) {
+                req = req.header("Authorization", &basic);
+            }
 
-    let resp = req
-        .call()
+            req.call()
+        })
         .with_context(|| format!("requesting Bearer token from {realm}"))?;
     let status = resp.status().as_u16();
     let body = resp
@@ -529,23 +608,20 @@ mod tests {
     #[test]
     fn registry_retries_only_transient_gateway_responses() {
         for status in [502, 503, 504, 524] {
-            for attempt in 0..4 {
-                assert_eq!(
-                    retry_delay(status, attempt, None),
-                    Some(Duration::from_secs(1 << attempt))
-                );
-            }
-            assert_eq!(retry_delay(status, 4, None), None);
+            assert!(gateway_failure(status));
         }
         for status in [200, 401, 403, 404, 429, 500] {
-            assert_eq!(retry_delay(status, 0, None), None);
+            assert!(!gateway_failure(status));
         }
-        assert_eq!(
-            retry_delay(503, 1, Some("12")),
-            Some(Duration::from_secs(12))
-        );
-        assert_eq!(retry_delay(503, 2, Some("0")), Some(Duration::from_secs(4)));
-        assert_eq!(retry_delay(503, 0, Some("unknown")), None);
+        assert_eq!(retry_delay(1, Some("12")), Some(Duration::from_secs(12)));
+        assert_eq!(retry_delay(2, Some("0")), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(0, Some("unknown")), None);
+        let mut retries = Retries::new();
+        assert_eq!(retries.next(Some("300")), None);
+        for attempt in 0..4 {
+            assert_eq!(retries.next(None), Some(Duration::from_secs(1 << attempt)));
+        }
+        assert_eq!(retries.next(None), None);
     }
 
     #[test]

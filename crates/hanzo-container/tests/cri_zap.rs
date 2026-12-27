@@ -580,9 +580,14 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
                 body.len()
             );
             let _ = s.write_all(hdr.as_bytes());
+            if path == format!("/v2/hanzo/api/blobs/{l2_d}") && second_layer_gets == 2 {
+                // Drop a successful response mid-stream, after the 502 retry.
+                s.write_all(&body[..body.len() / 2]).unwrap();
+                continue;
+            }
             let _ = s.write_all(body);
             if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
-                assert_eq!((first_layer_gets, second_layer_gets), (1, 2));
+                assert_eq!((first_layer_gets, second_layer_gets), (1, 3));
                 break;
             }
         }
