@@ -34,8 +34,11 @@ PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ROOTFS="$1"
 CWD="$2"
 HOSTNAME_VAL="$3"
-NMOUNTS="$4"
-shift 4
+UID_VAL="$4"
+GID_VAL="$5"
+EXTRA_GIDS="$6"
+NMOUNTS="$7"
+shift 7
 
 mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
 mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
@@ -88,7 +91,16 @@ if [ "$CWD" != "/" ] && [ ! -d "${ROOTFS}${CWD}" ]; then
 fi
 
 UNSHARE_BIN="$(command -v unshare)"
+CHROOT_BIN="$(command -v chroot || true)"
 export PATH="$CTR_PATH"
+if [ "$UID_VAL" != "0" ] || [ "$GID_VAL" != "0" ]; then
+  if [ -n "$CHROOT_BIN" ]; then
+    if [ "$EXTRA_GIDS" != "-" ]; then
+      exec "$CHROOT_BIN" --userspec="${UID_VAL}:${GID_VAL}" --groups="${EXTRA_GIDS}" "$ROOTFS" "$@"
+    fi
+    exec "$CHROOT_BIN" --userspec="${UID_VAL}:${GID_VAL}" "$ROOTFS" "$@"
+  fi
+fi
 exec "$UNSHARE_BIN" --root="$ROOTFS" --wd="$CWD" -- "$@"
 "#;
 
@@ -490,6 +502,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
             Command::new(&unshare_bin)
         };
 
+        let (uid_arg, gid_arg, groups_arg) = format_user_spec(&process.user);
         cmd.args([
             "--mount",
             "--pid",
@@ -508,6 +521,9 @@ impl MicroVmInstance for LinuxSandboxInstance {
             process.cwd.as_str()
         })
         .arg(self.hostname.as_deref().unwrap_or(""))
+        .arg(uid_arg)
+        .arg(gid_arg)
+        .arg(groups_arg)
         .arg(process.mounts.len().to_string());
 
         for m in &process.mounts {
@@ -636,6 +652,19 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 }
 
+fn format_user_spec(user: &crate::oci::OciUser) -> (String, String, String) {
+    let groups = if user.additional_gids.is_empty() {
+        "-".to_string()
+    } else {
+        user.additional_gids
+            .iter()
+            .map(|g| g.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    (user.uid.to_string(), user.gid.to_string(), groups)
+}
+
 fn append_mount_args(cmd: &mut Command, m: &SharedMount) {
     cmd.arg(&m.host_path)
         .arg(&m.guest_path)
@@ -669,6 +698,24 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_user_spec_for_root_and_non_root() {
+        let root = crate::oci::OciUser::default();
+        assert_eq!(
+            format_user_spec(&root),
+            ("0".into(), "0".into(), "-".into())
+        );
+        let non_root = crate::oci::OciUser {
+            uid: 1000,
+            gid: 1000,
+            additional_gids: vec![995, 44],
+        };
+        assert_eq!(
+            format_user_spec(&non_root),
+            ("1000".into(), "1000".into(), "995,44".into())
+        );
+    }
 
     #[test]
     fn formats_rfc3339_nano_utc_accurately() {

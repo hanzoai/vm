@@ -386,9 +386,137 @@ fn exchange_bearer_token(
         .ok_or_else(|| anyhow::anyhow!("Bearer token response from {realm} contained no token"))
 }
 
+/// Load registry auth credentials for `host` from `HANZO_REGISTRIES_YAML` or
+/// `/etc/rancher/k3s/registries.yaml` (`configs.<host>.auth`).
+pub(crate) fn load_registries_yaml_auth(host: &str) -> Option<CriAuthConfig> {
+    let path = std::env::var("HANZO_REGISTRIES_YAML")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/rancher/k3s/registries.yaml"));
+    let content = fs::read_to_string(path).ok()?;
+    parse_registries_yaml_auth(&content, host)
+}
+
+pub(crate) fn parse_registries_yaml_auth(content: &str, host: &str) -> Option<CriAuthConfig> {
+    let target = host.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let unquote = |s: &str| -> String {
+        let t = s.trim();
+        if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
+            t[1..t.len() - 1].to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let mut in_configs = false;
+    let mut configs_indent = 0usize;
+    let mut in_host = false;
+    let mut host_indent = 0usize;
+    let mut in_auth = false;
+    let mut auth_indent = 0usize;
+    let mut auth = CriAuthConfig::default();
+    let mut found_any = false;
+
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if !in_configs {
+            if trimmed == "configs:" {
+                in_configs = true;
+                configs_indent = indent;
+            }
+            continue;
+        }
+        if indent <= configs_indent {
+            break;
+        }
+        if !in_host {
+            if let Some(key) = trimmed.strip_suffix(':') {
+                if unquote(key) == target {
+                    in_host = true;
+                    host_indent = indent;
+                }
+            }
+            continue;
+        }
+        if indent <= host_indent {
+            break;
+        }
+        if !in_auth {
+            if trimmed == "auth:" {
+                in_auth = true;
+                auth_indent = indent;
+            }
+            continue;
+        }
+        if indent <= auth_indent {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = unquote(v);
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "username" => {
+                    auth.username = val;
+                    found_any = true;
+                }
+                "password" => {
+                    auth.password = val;
+                    found_any = true;
+                }
+                "auth" => {
+                    auth.auth = val;
+                    found_any = true;
+                }
+                "identitytoken" | "identity_token" => {
+                    auth.identity_token = val;
+                    found_any = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    found_any.then_some(auth)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_registries_yaml_auth_quoted_and_unquoted() {
+        let yaml = r#"
+mirrors:
+  "oci.hanzo.ai":
+    endpoint:
+      - "https://oci.hanzo.ai"
+configs:
+  "oci.hanzo.ai":
+    tls:
+      insecure_skip_verify: false
+    auth:
+      username: "robot"
+      password: 'secret-value'
+  ghcr.io:
+    auth:
+      auth: "dXNlcjpwYXNz"
+"#;
+        let a = parse_registries_yaml_auth(yaml, "oci.hanzo.ai").unwrap();
+        assert_eq!(a.username, "robot");
+        assert_eq!(a.password, "secret-value");
+        let b = parse_registries_yaml_auth(yaml, "ghcr.io").unwrap();
+        assert_eq!(b.auth, "dXNlcjpwYXNz");
+        assert!(parse_registries_yaml_auth(yaml, "docker.io").is_none());
+    }
 
     #[test]
     fn parses_bearer_www_authenticate_header() {

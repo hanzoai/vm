@@ -14,6 +14,7 @@ use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 
 use crate::cri::oci::{parse_image_ref, pull_oci_image, OciImageConfig};
+use crate::cri::registry::load_registries_yaml_auth;
 use crate::cri::types::{
     CriAuthConfig, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
     CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriListImagesResult,
@@ -153,8 +154,24 @@ impl ImageStore {
             }
         }
 
+        // Fall back to registries.yaml auth when caller supplies no credentials.
+        let effective_auth = match auth {
+            Some(ref a)
+                if !a.username.is_empty()
+                    || !a.password.is_empty()
+                    || !a.auth.is_empty()
+                    || !a.registry_token.is_empty()
+                    || !a.identity_token.is_empty() =>
+            {
+                Some(a.clone())
+            }
+            _ => parse_image_ref(raw_ref)
+                .ok()
+                .and_then(|r| load_registries_yaml_auth(&r.registry)),
+        };
+
         // Perform real OCI Distribution v2 pull outside the index lock.
-        let pulled = pull_oci_image(&self.images_dir, raw_ref, auth.as_ref())?;
+        let pulled = pull_oci_image(&self.images_dir, raw_ref, effective_auth.as_ref())?;
         let repo_digest = format!("{}@{}", pulled.display_repo, pulled.manifest_digest);
 
         let mut map = self.images.lock().unwrap();
