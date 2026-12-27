@@ -1,15 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+
+use crate::journal::ChunkJournal;
+use crate::quasar::{CertifiedGeneration, FencingToken, QuasarAuthority, SuspendKind};
+use crate::s3::S3ChunkStore;
 
 pub const CHUNK_SIZE: usize = 64 * 1024; // 64KB
 pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 8;
 pub const MAX_UPLOAD_CONCURRENCY: usize = 64;
+/// Default upper bound on in-memory dirty chunks (1024 x 64 KiB = 64 MiB).
+/// Past this bound, `write()` drains dirty chunks before admitting more.
+pub const DEFAULT_MAX_DIRTY_CHUNKS: usize = 1024;
 
 pub fn configured_upload_concurrency() -> usize {
     DEFAULT_UPLOAD_CONCURRENCY
@@ -69,7 +77,7 @@ impl LocalChunkStore {
         Ok(LocalChunkStore { chunks_dir })
     }
 
-    fn chunk_path(&self, hash: &str) -> PathBuf {
+    pub(crate) fn chunk_path(&self, hash: &str) -> PathBuf {
         self.chunks_dir.join(hash)
     }
 }
@@ -127,7 +135,7 @@ pub struct ChunkIndex {
     pub fallback_path: Option<String>,
 }
 
-const ZERO_CHUNK_HASH: &str = "ZERO";
+pub(crate) const ZERO_CHUNK_HASH: &str = "ZERO";
 
 impl ChunkIndex {
     pub fn new(disk_size: u64) -> Self {
@@ -167,6 +175,35 @@ impl ChunkIndex {
         }
     }
 
+    /// Serialize index to binary format (used for atomic file save and S3 generations).
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(64 + self.hashes.len() * 12);
+        self.write_to(&mut out)?;
+        Ok(out)
+    }
+
+    fn write_to(&self, f: &mut impl Write) -> Result<()> {
+        f.write_all(&self.disk_size.to_le_bytes())?;
+        f.write_all(&(self.hashes.len() as u64).to_le_bytes())?;
+        let parent_bytes = self.parent_path.as_deref().unwrap_or("").as_bytes();
+        f.write_all(&(parent_bytes.len() as u32).to_le_bytes())?;
+        f.write_all(parent_bytes)?;
+        let fallback_bytes = self.fallback_path.as_deref().unwrap_or("").as_bytes();
+        f.write_all(&(fallback_bytes.len() as u32).to_le_bytes())?;
+        f.write_all(fallback_bytes)?;
+        for hash in &self.hashes {
+            let bytes = hash.as_bytes();
+            f.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            f.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Deserialize an index from bytes previously produced by `to_bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::read_from(&mut Cursor::new(bytes), bytes.len() as u64, "<memory>")
+    }
+
     /// Save index to a file.
     pub fn save(&self, path: &str) -> Result<()> {
         self.save_to(path, true)
@@ -180,21 +217,7 @@ impl ChunkIndex {
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         let mut f = std::io::BufWriter::with_capacity(CHUNK_SIZE, tmp.as_file_mut());
-        // Header: disk_size, num_chunks, parent_path, fallback_path
-        f.write_all(&self.disk_size.to_le_bytes())?;
-        f.write_all(&(self.hashes.len() as u64).to_le_bytes())?;
-        let parent_bytes = self.parent_path.as_deref().unwrap_or("").as_bytes();
-        f.write_all(&(parent_bytes.len() as u32).to_le_bytes())?;
-        f.write_all(parent_bytes)?;
-        let fallback_bytes = self.fallback_path.as_deref().unwrap_or("").as_bytes();
-        f.write_all(&(fallback_bytes.len() as u32).to_le_bytes())?;
-        f.write_all(fallback_bytes)?;
-        // Chunk hashes
-        for hash in &self.hashes {
-            let bytes = hash.as_bytes();
-            f.write_all(&(bytes.len() as u32).to_le_bytes())?;
-            f.write_all(bytes)?;
-        }
+        self.write_to(&mut f)?;
         f.flush()?;
         drop(f);
         tmp.as_file().sync_all()?;
@@ -211,7 +234,12 @@ impl ChunkIndex {
     pub fn load(path: &str) -> Result<Self> {
         let file =
             fs::File::open(path).with_context(|| format!("failed to open index: {}", path))?;
+        let file_len = file.metadata()?.len();
         let mut f = std::io::BufReader::with_capacity(CHUNK_SIZE, file);
+        Self::read_from(&mut f, file_len, path)
+    }
+
+    fn read_from(f: &mut impl Read, total_len: u64, label: &str) -> Result<Self> {
         let mut buf8 = [0u8; 8];
         f.read_exact(&mut buf8)?;
         let disk_size = u64::from_le_bytes(buf8);
@@ -222,13 +250,12 @@ impl ChunkIndex {
         anyhow::ensure!(
             num_chunks == expected_chunks,
             "index {}: chunk count {} does not match disk_size {} (expected {})",
-            path,
+            label,
             num_chunks,
             disk_size,
             expected_chunks,
         );
 
-        // Parent path
         let mut buf4 = [0u8; 4];
         f.read_exact(&mut buf4)?;
         let parent_len = u32::from_le_bytes(buf4) as usize;
@@ -252,10 +279,7 @@ impl ChunkIndex {
             None
         };
 
-        anyhow::ensure!(
-            num_chunks as u64 <= f.get_ref().metadata()?.len() / 8,
-            "truncated chunk index"
-        );
+        anyhow::ensure!(num_chunks as u64 <= total_len / 8, "truncated chunk index");
         let mut hashes = Vec::with_capacity(num_chunks);
         for _ in 0..num_chunks {
             f.read_exact(&mut buf4)?;
@@ -308,7 +332,7 @@ pub fn compute_disk_root(disk_size: u64, hashes: &[String]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// CAS-backed storage backend for the NBD server.
+/// CAS-backed storage backend for NBD and direct in-process Linux virtio-blk.
 pub struct CasBackend {
     store: Box<dyn ChunkStore>,
     index: RwLock<ChunkIndex>,
@@ -317,6 +341,10 @@ pub struct CasBackend {
     dirty: RwLock<HashMap<usize, (u64, Vec<u8>)>>,
     write_seq: AtomicU64,
     max_concurrency: usize,
+    max_dirty_chunks: usize,
+    /// Optional crash-safe local WAL journal per disk (`hanzoai_vm-S3-DISKS.md`).
+    journal: Option<Mutex<ChunkJournal>>,
+    require_remote_on_flush: bool,
     /// Preserve the infallible constructors, but never serve an incomplete chain.
     parents: Result<Vec<ChunkIndex>>,
     /// Optional flat file for lazy ingestion at the bottom of the chain.
@@ -327,7 +355,6 @@ pub struct CasBackend {
 
 impl CasBackend {
     pub fn new(store: Box<dyn ChunkStore>, index: ChunkIndex) -> Self {
-        // Load the parent chain upfront (typically 0-3 levels)
         let parents = Self::load_parent_chain(&index, None);
         CasBackend {
             store,
@@ -335,6 +362,9 @@ impl CasBackend {
             dirty: RwLock::new(HashMap::new()),
             write_seq: AtomicU64::new(0),
             max_concurrency: configured_upload_concurrency(),
+            max_dirty_chunks: DEFAULT_MAX_DIRTY_CHUNKS,
+            journal: None,
+            require_remote_on_flush: false,
             parents,
             fallback: None,
             source_index_path: None,
@@ -353,6 +383,9 @@ impl CasBackend {
             dirty: RwLock::new(HashMap::new()),
             write_seq: AtomicU64::new(0),
             max_concurrency: configured_upload_concurrency(),
+            max_dirty_chunks: DEFAULT_MAX_DIRTY_CHUNKS,
+            journal: None,
+            require_remote_on_flush: false,
             parents,
             fallback: Some(fallback),
             source_index_path: None,
@@ -362,6 +395,41 @@ impl CasBackend {
     pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = max_concurrency.clamp(1, MAX_UPLOAD_CONCURRENCY);
         self
+    }
+
+    pub fn with_max_dirty_chunks(mut self, max_dirty_chunks: usize) -> Self {
+        self.max_dirty_chunks = max_dirty_chunks.max(1);
+        self
+    }
+
+    /// Attach a crash-safe local WAL journal and replay any uncommitted records
+    /// left by a prior crash or power cut.
+    ///
+    /// - When `require_remote_on_flush` is `false` (default): guest `flush()`
+    ///   appends dirty chunks to the local journal with one `fdatasync` and
+    ///   returns OK immediately; `sync_to_store()` / `publish_running_generation()`
+    ///   upload chunks asynchronously or at generation publish time and trim the WAL.
+    /// - When `require_remote_on_flush` is `true` (`required` mode): guest `flush()`
+    ///   journals locally AND waits for `ChunkStore` (S3) confirmation.
+    pub fn with_journal(mut self, path: &Path, require_remote_on_flush: bool) -> Result<Self> {
+        let (journal, replayed) = ChunkJournal::open(path)?;
+        let num_chunks = self.index.read().unwrap().num_chunks();
+        let mut max_seq = journal.flushed_seq();
+        {
+            let mut dirty = self.dirty.write().unwrap();
+            for rec in replayed {
+                if rec.chunk_idx < num_chunks {
+                    let mut chunk = rec.data;
+                    chunk.resize(CHUNK_SIZE, 0);
+                    dirty.insert(rec.chunk_idx, (rec.seq, chunk));
+                    max_seq = max_seq.max(rec.seq);
+                }
+            }
+        }
+        self.write_seq.store(max_seq, Ordering::Release);
+        self.journal = Some(Mutex::new(journal));
+        self.require_remote_on_flush = require_remote_on_flush;
+        Ok(self)
     }
 
     pub fn dirty_count(&self) -> usize {
@@ -470,6 +538,15 @@ impl CasBackend {
             let remaining_in_chunk = CHUNK_SIZE - offset_in_chunk;
             let to_write = remaining_in_chunk.min(data.len() - pos);
 
+            // Enforce upper bound on dirty in-memory chunks before admitting new ones.
+            let over_bound = {
+                let dirty = self.dirty.read().unwrap();
+                !dirty.contains_key(&chunk_idx) && dirty.len() >= self.max_dirty_chunks
+            };
+            if over_bound {
+                self.sync_to_store()?;
+            }
+
             // An aligned complete overwrite needs no backing read or S3 GET.
             let chunk_data = if to_write == CHUNK_SIZE {
                 data[pos..pos + to_write].to_vec()
@@ -493,14 +570,55 @@ impl CasBackend {
         Ok(data.len())
     }
 
-    /// Flush dirty chunks with bounded concurrency without holding global locks
-    /// across remote I/O. Concurrent writes arriving mid-flush remain in `dirty`
-    /// with a higher sequence number, and any failed chunk stays dirty for retry.
+    /// Persist all unjournaled dirty chunks into the local WAL with one fdatasync.
+    fn flush_to_journal(&self) -> std::io::Result<()> {
+        let Some(ref journal_mutex) = self.journal else {
+            return Ok(());
+        };
+        let mut journal = journal_mutex.lock().unwrap();
+        let flushed_seq = journal.flushed_seq();
+        let mut pending: Vec<(u64, usize, Vec<u8>)> = {
+            let dirty = self.dirty.read().unwrap();
+            dirty
+                .iter()
+                .filter(|(_, (seq, _))| *seq > flushed_seq)
+                .map(|(&idx, (seq, data))| (*seq, idx, data.clone()))
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        pending.sort_by_key(|(seq, _, _)| *seq);
+        let refs: Vec<(u64, usize, &[u8])> = pending
+            .iter()
+            .map(|(seq, idx, data)| (*seq, *idx, data.as_slice()))
+            .collect();
+        journal.append_batch(&refs).map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Guest `FLUSH` handler (`hanzoai_vm-S3-DISKS.md`):
+    /// - With a local journal in default mode: appends unjournaled dirty chunks
+    ///   in one batch + one `fdatasync`, then returns OK.
+    /// - In `required` mode or without a journal: uploads dirty chunks to the
+    ///   configured `ChunkStore` (S3) before returning OK.
     pub fn flush(&self) -> std::io::Result<()> {
         self.parents()?;
+        if self.journal.is_some() {
+            self.flush_to_journal()?;
+            if !self.require_remote_on_flush {
+                return Ok(());
+            }
+        }
+        self.sync_to_store()
+    }
 
-        // Snapshot dirty entries under a brief read lock, then release all locks
-        // before performing remote/store I/O.
+    /// Upload dirty chunks to `self.store` with bounded concurrency without holding
+    /// global locks across remote I/O, then trim the local WAL journal through the
+    /// acknowledged sequence. Concurrent writes arriving mid-sync stay dirty.
+    pub fn sync_to_store(&self) -> std::io::Result<()> {
+        self.parents()?;
+
         let snapshot: Vec<(usize, u64, Vec<u8>)> = {
             let dirty = self.dirty.read().unwrap();
             if dirty.is_empty() {
@@ -533,49 +651,116 @@ impl CasBackend {
 
         let outcomes = outcomes.into_inner().unwrap();
         let mut first_err: Option<String> = None;
+        let mut max_published_seq = 0u64;
 
-        // Apply acknowledged uploads under brief write locks. Never drop a chunk
-        // whose sequence advanced due to a concurrent write, and never drop any
-        // chunk whose store put failed.
-        let mut dirty = self.dirty.write().unwrap();
-        let mut index = self.index.write().unwrap();
-        for (chunk_idx, seq, res) in outcomes {
-            match res {
-                Ok(hash) => {
-                    let is_current = dirty
-                        .get(&chunk_idx)
-                        .is_some_and(|(cur_seq, _)| *cur_seq == seq);
-                    if is_current {
-                        dirty.remove(&chunk_idx);
-                        index.set_hash(chunk_idx, hash);
+        let remaining_for_trim: Vec<(u64, usize, Vec<u8>)> = {
+            let mut dirty = self.dirty.write().unwrap();
+            let mut index = self.index.write().unwrap();
+            for (chunk_idx, seq, res) in outcomes {
+                match res {
+                    Ok(hash) => {
+                        max_published_seq = max_published_seq.max(seq);
+                        let is_current = dirty
+                            .get(&chunk_idx)
+                            .is_some_and(|(cur_seq, _)| *cur_seq == seq);
+                        if is_current {
+                            dirty.remove(&chunk_idx);
+                            index.set_hash(chunk_idx, hash);
+                        }
                     }
-                }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err.to_string());
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
                     }
                 }
             }
-        }
+            if first_err.is_none() && self.journal.is_some() {
+                dirty
+                    .iter()
+                    .map(|(&idx, (seq, data))| (*seq, idx, data.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
 
         if let Some(msg) = first_err {
             return Err(std::io::Error::other(msg));
         }
+
+        if let Some(ref journal_mutex) = self.journal {
+            let mut journal = journal_mutex.lock().unwrap();
+            journal
+                .trim(max_published_seq, &remaining_for_trim)
+                .map_err(std::io::Error::other)?;
+        }
         Ok(())
     }
 
-    /// Publish a new local checkpoint after a successful flush. The index
+    /// Publish a running fenced generation to S3 (`hanzoai_vm-S3-DISKS.md` §2-3):
+    /// 1. Verify our `FencingToken` is still the active round (deposed writer stops).
+    /// 2. Upload dirty chunks to the store and trim the WAL.
+    /// 3. Write the generation index conditionally with `If-None-Match: *`.
+    /// 4. Certify the generation head under `authority` (enforcing monotonic round).
+    pub fn publish_running_generation(
+        &self,
+        s3: &S3ChunkStore,
+        token: &FencingToken,
+        authority: &dyn QuasarAuthority,
+    ) -> Result<CertifiedGeneration> {
+        authority.verify_fencing(token)?;
+        loop {
+            self.sync_to_store().map_err(|e| anyhow::anyhow!(e))?;
+            if self.dirty.read().unwrap().is_empty() {
+                break;
+            }
+        }
+        let (index_bytes, disk_root) = {
+            let idx = self.index.read().unwrap();
+            (idx.to_bytes()?, idx.disk_root())
+        };
+        let prev = authority.head(&token.owner, &token.workload_id)?;
+        let generation = prev.as_ref().map_or(1, |c| c.generation + 1);
+        let parent_manifest_digest = prev.map(|c| c.manifest_digest);
+        let index_digest = blake3::hash(&index_bytes).to_hex().to_string();
+        let gen_key = format!(
+            "generations/{}/{}/g{generation:016}-{index_digest}.idx",
+            token.owner, token.workload_id
+        );
+        // Conditional PUT (`If-None-Match: *`): never overwrite an existing generation index.
+        let _ = s3.put_object_if_absent(&gen_key, &index_bytes)?;
+
+        let cert = CertifiedGeneration {
+            owner: token.owner.clone(),
+            workload_id: token.workload_id.clone(),
+            generation,
+            round: token.round,
+            manifest_digest: index_digest,
+            parent_manifest_digest,
+            disk_root,
+            kind: SuspendKind::DiskOnly,
+            holder_id: token.holder_id.clone(),
+            credential_epoch: token.credential_epoch,
+            certified_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        };
+        authority.certify_generation(token, cert)
+    }
+
+    /// Publish a new local checkpoint after a successful store sync. The index
     /// covers the disk geometry. ZERO entries still inherit parent content.
     pub fn save_index(&self, path: &str) -> Result<()> {
         loop {
-            self.flush().map_err(|e| anyhow::anyhow!(e))?;
+            self.sync_to_store().map_err(|e| anyhow::anyhow!(e))?;
             if self.dirty.read().unwrap().is_empty() {
                 break;
             }
         }
         let mut index = self.index.write().unwrap();
         index.parent_path = self.source_index_path.clone();
-        // Propagate fallback path so the chain can always resolve to the flat file
         if index.fallback_path.is_none() {
             if let Some(ref fb) = self.fallback {
                 index.fallback_path = Some(fb.path().to_string());
@@ -586,12 +771,10 @@ impl CasBackend {
 
     fn read_chunk(&self, chunk_idx: usize) -> std::io::Result<Vec<u8>> {
         let parents = self.parents()?;
-        // 1. Check dirty map
         if let Some((_, data)) = self.dirty.read().unwrap().get(&chunk_idx) {
             return Ok(data.clone());
         }
 
-        // 2. Check current index
         let (hash, disk_size) = {
             let index = self.index.read().unwrap();
             (
@@ -606,7 +789,6 @@ impl CasBackend {
             return self.fetch_chunk(&hash, chunk_idx, disk_size);
         }
 
-        // 3. Walk parent chain
         for parent in parents {
             let parent_hash = parent.get_hash(chunk_idx).unwrap_or(ZERO_CHUNK_HASH);
             if parent_hash != ZERO_CHUNK_HASH {
@@ -614,7 +796,6 @@ impl CasBackend {
             }
         }
 
-        // 4. Fallback to flat file (lazy ingestion at the bottom of the chain)
         if let Some(ref fb) = self.fallback {
             let offset = chunk_idx as u64 * CHUNK_SIZE as u64;
             if offset < fb.size() {
@@ -626,14 +807,10 @@ impl CasBackend {
                         "short backing file read",
                     ));
                 }
-
-                // Rely on the backing file's page cache. A read must never
-                // publish a cache-only reference into a future checkpoint.
                 return Ok(buf);
             }
         }
 
-        // 5. Truly zero
         Ok(vec![0u8; CHUNK_SIZE])
     }
 
@@ -655,8 +832,6 @@ impl CasBackend {
             })?;
         let offset = chunk_idx as u64 * CHUNK_SIZE as u64;
         let required = disk_size.saturating_sub(offset).min(CHUNK_SIZE as u64) as usize;
-        // Older indexes can contain a short final chunk from a lazy flat file,
-        // even when the virtual disk was subsequently expanded.
         let backing_tail = self
             .fallback
             .as_ref()
@@ -674,418 +849,5 @@ impl CasBackend {
         }
         data.resize(CHUNK_SIZE, 0);
         Ok(data)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_only_backing_never_becomes_a_checkpoint_dependency_on_the_cache() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        fs::write(&root, b"base").unwrap();
-        let local = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-        let backing = crate::FlatFileBackend::open(root.to_str().unwrap()).unwrap();
-        let backend = CasBackend::with_fallback(Box::new(local), ChunkIndex::new(4), backing);
-        let mut buf = [0; 4];
-        backend.read(0, &mut buf).unwrap();
-        assert_eq!(&buf, b"base");
-        assert_eq!(fs::read_dir(tmp.path().join("chunks")).unwrap().count(), 0);
-        let dest = tmp.path().join("saved.idx");
-        let path = dest.to_str().unwrap();
-        backend.save_index(path).unwrap();
-        assert_eq!(
-            ChunkIndex::load(path).unwrap().get_hash(0),
-            Some(ZERO_CHUNK_HASH)
-        );
-        backend.write(0, b"edit").unwrap();
-        assert!(backend.save_index(path).is_err());
-        assert_eq!(
-            ChunkIndex::load(path).unwrap().get_hash(0),
-            Some(ZERO_CHUNK_HASH)
-        );
-    }
-
-    #[test]
-    fn aligned_overwrite_skips_remote_fetch_but_partial_writes_require_it() {
-        struct NoRemote;
-        impl ChunkStore for NoRemote {
-            fn put(&self, _: &[u8]) -> Result<String> {
-                panic!("unexpected put")
-            }
-            fn get(&self, _: &str) -> Result<Option<Vec<u8>>> {
-                anyhow::bail!("offline")
-            }
-        }
-        let mut index = ChunkIndex::new(CHUNK_SIZE as u64);
-        index.set_hash(0, "a".repeat(64));
-        let backend = CasBackend::new(Box::new(NoRemote), index);
-        assert!(backend.write(1, &[1]).is_err());
-        backend.write(0, &vec![7; CHUNK_SIZE]).unwrap();
-        let mut buf = [0; 8];
-        backend.read(7, &mut buf).unwrap();
-        assert_eq!(buf, [7; 8]);
-    }
-
-    #[test]
-    fn verified_reads_reject_corruption_and_stop_after_one_extra_byte() {
-        let hash = blake3::hash(b"abc").to_hex().to_string();
-        assert!(read_verified(&b"abd"[..], &hash).is_err());
-        let mut stream = std::io::repeat(1).take((CHUNK_SIZE * 2) as u64);
-        assert!(read_verified(&mut stream, &hash).is_err());
-        assert_eq!(stream.limit(), (CHUNK_SIZE - 1) as u64);
-    }
-
-    #[test]
-    fn referenced_chunks_never_turn_into_sparse_holes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-        let hash = store.put(b"short").unwrap();
-        let path = store.chunk_path(&hash);
-        let mut index = ChunkIndex::new(CHUNK_SIZE as u64);
-        index.set_hash(0, hash);
-        let backend = CasBackend::new(Box::new(store), index);
-        let mut buf = [0xff; 4];
-        assert!(backend.read(u64::MAX, &mut buf).is_err());
-        assert!(backend.write(CHUNK_SIZE as u64 - 1, &[1, 2]).is_err());
-        assert!(backend.read(0, &mut buf).is_err()); // hash matches, wrong extent length
-        fs::write(&path, vec![1; CHUNK_SIZE]).unwrap();
-        assert!(backend.read(0, &mut buf).is_err()); // correct length, wrong digest
-        fs::remove_file(path).unwrap();
-        assert_eq!(
-            backend.read(0, &mut buf).unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
-        );
-        assert_eq!(buf, [0xff; 4]);
-    }
-
-    #[test]
-    fn incomplete_or_cyclic_backing_chain_blocks_read_and_save() {
-        let tmp = tempfile::tempdir().unwrap();
-        let parent = tmp.path().join("parent.idx");
-        let dst = tmp.path().join("child.idx");
-        let mut index = ChunkIndex::new(CHUNK_SIZE as u64);
-        index.parent_path = Some(parent.display().to_string());
-        for cycle in [false, true] {
-            if cycle {
-                index.save(parent.to_str().unwrap()).unwrap();
-            }
-            let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-            let mut child = ChunkIndex::new(CHUNK_SIZE as u64);
-            child.parent_path = index.parent_path.clone();
-            let backend = CasBackend::new(Box::new(store), child);
-            assert!(backend.read(0, &mut [0]).is_err());
-            assert!(backend.save_index(dst.to_str().unwrap()).is_err());
-            assert!(!dst.exists());
-        }
-    }
-
-    #[test]
-    fn expanded_disk_preserves_a_short_backing_tail_but_rejects_truncation() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("backing");
-        fs::write(&file, b"abc").unwrap();
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-        let backing = crate::FlatFileBackend::open(file.to_str().unwrap()).unwrap();
-        let mut index = ChunkIndex::new(CHUNK_SIZE as u64);
-        index.set_hash(0, store.put(b"abc").unwrap());
-        let backend = CasBackend::with_fallback(Box::new(store), index, backing);
-        let mut buf = [0; 4];
-        backend.read(0, &mut buf).unwrap();
-        assert_eq!(&buf, b"abc\0");
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-        let backing = crate::FlatFileBackend::open(file.to_str().unwrap()).unwrap();
-        let backend = CasBackend::with_fallback(Box::new(store), ChunkIndex::new(4), backing);
-        fs::write(&file, b"a").unwrap();
-        assert_eq!(
-            backend.read(0, &mut buf).unwrap_err().kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
-    }
-
-    #[test]
-    fn test_chunk_store_put_get() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-
-        let data = b"hello world";
-        let hash = store.put(data).unwrap();
-        let retrieved = store.get(&hash).unwrap().unwrap();
-        assert_eq!(retrieved, data);
-    }
-
-    #[test]
-    fn test_chunk_store_dedup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-
-        let data = b"same content";
-        let h1 = store.put(data).unwrap();
-        let h2 = store.put(data).unwrap();
-        assert_eq!(h1, h2);
-    }
-
-    #[test]
-    fn test_index_save_load() {
-        let tmp = tempfile::tempdir().unwrap();
-        let idx_path = tmp.path().join("test.idx");
-
-        let mut index = ChunkIndex::new(1024 * 1024);
-        let a = blake3::hash(b"a").to_hex().to_string();
-        let b = blake3::hash(b"b").to_hex().to_string();
-        index.set_hash(0, a.clone());
-        index.set_hash(5, b.clone());
-        index.save(idx_path.to_str().unwrap()).unwrap();
-
-        let loaded = ChunkIndex::load(idx_path.to_str().unwrap()).unwrap();
-        assert_eq!(loaded.disk_size(), 1024 * 1024);
-        assert_eq!(loaded.get_hash(0).unwrap(), a);
-        assert_eq!(loaded.get_hash(5).unwrap(), b);
-        assert_eq!(loaded.get_hash(1).unwrap(), ZERO_CHUNK_HASH);
-    }
-
-    #[test]
-    fn test_cas_backend_read_write() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-        let index = ChunkIndex::new(256 * 1024); // 256KB = 4 chunks
-        let backend = CasBackend::new(Box::new(store), index);
-
-        // Write some data
-        let data = b"hello from CAS";
-        backend.write(100, data).unwrap();
-
-        // Read it back
-        let mut buf = vec![0u8; data.len()];
-        backend.read(100, &mut buf).unwrap();
-        assert_eq!(&buf, data);
-
-        // Flush and read again (now from chunk store, not dirty map)
-        backend.flush().unwrap();
-        let mut buf2 = vec![0u8; data.len()];
-        backend.read(100, &mut buf2).unwrap();
-        assert_eq!(&buf2, data);
-    }
-
-    #[test]
-    fn test_cas_backend_cross_chunk_write() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap();
-        let index = ChunkIndex::new(256 * 1024);
-        let backend = CasBackend::new(Box::new(store), index);
-
-        // Write across chunk boundary (chunk 0 ends at 65536)
-        let offset = CHUNK_SIZE as u64 - 4;
-        let data = b"crosschunk";
-        backend.write(offset, data).unwrap();
-
-        let mut buf = vec![0u8; data.len()];
-        backend.read(offset, &mut buf).unwrap();
-        assert_eq!(&buf, data);
-    }
-
-    #[test]
-    fn test_load_rejects_mismatched_chunk_count() {
-        let tmp = tempfile::tempdir().unwrap();
-        let idx_path = tmp.path().join("bad.idx");
-
-        // Write an index with disk_size=64KB (1 chunk) but num_chunks=100
-        let mut f = fs::File::create(&idx_path).unwrap();
-        f.write_all(&(CHUNK_SIZE as u64).to_le_bytes()).unwrap(); // disk_size
-        f.write_all(&100u64.to_le_bytes()).unwrap(); // num_chunks (should be 1)
-        f.write_all(&0u32.to_le_bytes()).unwrap(); // parent_path len
-        f.write_all(&0u32.to_le_bytes()).unwrap(); // fallback_path len
-        drop(f);
-
-        match ChunkIndex::load(idx_path.to_str().unwrap()) {
-            Err(e) => assert!(e.to_string().contains("chunk count")),
-            Ok(_) => panic!("expected load to fail for mismatched chunk count"),
-        }
-    }
-
-    #[test]
-    fn test_check_size_against_backend() {
-        let index = ChunkIndex::new(4 * 1024 * 1024); // 4MB virtual disk
-
-        // flat file == virtual disk: ok
-        assert!(index
-            .check_size_against_backend(4 * 1024 * 1024, "test")
-            .is_ok());
-        // flat file < virtual disk: ok (sparse expansion — the normal case)
-        assert!(index
-            .check_size_against_backend(1024 * 1024, "test")
-            .is_ok());
-        // flat file > virtual disk: corrupt — must fail
-        match index.check_size_against_backend(8 * 1024 * 1024, "test") {
-            Err(e) => assert!(e.to_string().contains("exceeds")),
-            Ok(_) => panic!("expected size check to fail when flat file exceeds virtual disk"),
-        }
-    }
-
-    #[test]
-    fn concurrent_flush_releases_locks_bounds_parallelism_and_preserves_concurrent_writes() {
-        use std::sync::{Arc, Barrier};
-        use std::time::Duration;
-
-        struct BoundedSlowStore {
-            local: LocalChunkStore,
-            in_flight: AtomicUsize,
-            max_seen: AtomicUsize,
-            barrier: Option<Arc<Barrier>>,
-            delay: Duration,
-        }
-
-        impl ChunkStore for BoundedSlowStore {
-            fn put(&self, data: &[u8]) -> Result<String> {
-                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.max_seen.fetch_max(cur, Ordering::SeqCst);
-                if let Some(ref b) = self.barrier {
-                    // Only synchronize on the first wave to test lock-free concurrent write.
-                    if cur == 1 {
-                        b.wait();
-                    }
-                }
-                std::thread::sleep(self.delay);
-                let res = self.local.put(data);
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                res
-            }
-
-            fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-                self.local.get(hash)
-            }
-        }
-
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(BoundedSlowStore {
-            local: LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap(),
-            in_flight: AtomicUsize::new(0),
-            max_seen: AtomicUsize::new(0),
-            barrier: None,
-            delay: Duration::from_millis(15),
-        });
-
-        struct ArcStore(Arc<BoundedSlowStore>);
-        impl ChunkStore for ArcStore {
-            fn put(&self, data: &[u8]) -> Result<String> {
-                self.0.put(data)
-            }
-            fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-                self.0.get(hash)
-            }
-        }
-
-        let num_chunks = 12usize;
-        let backend = Arc::new(
-            CasBackend::new(
-                Box::new(ArcStore(store.clone())),
-                ChunkIndex::new((num_chunks * CHUNK_SIZE) as u64),
-            )
-            .with_concurrency(4),
-        );
-
-        for i in 0..num_chunks {
-            backend
-                .write((i * CHUNK_SIZE) as u64, &[i as u8; 16])
-                .unwrap();
-        }
-
-        // Launch flush in a thread and perform a concurrent write to chunk 0 while flush is in flight.
-        let b_flush = backend.clone();
-        let handle = std::thread::spawn(move || b_flush.flush());
-        // Wait until at least one upload is in flight so we prove write() is not blocked by global lock.
-        while store.in_flight.load(Ordering::SeqCst) == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        backend.write(0, b"CONCURRENT-WRITE").unwrap();
-        handle.join().unwrap().unwrap();
-
-        // Bound respected: never exceeded 4 concurrent uploads, and actually used concurrency (>1).
-        let peak = store.max_seen.load(Ordering::SeqCst);
-        assert!(
-            (2..=4).contains(&peak),
-            "expected bounded concurrency in 2..=4, got {peak}"
-        );
-
-        // Concurrent write to chunk 0 was preserved (not clobbered by in-flight flush of older data).
-        let mut check = [0u8; 16];
-        backend.read(0, &mut check).unwrap();
-        assert_eq!(&check, b"CONCURRENT-WRITE");
-
-        // Final save_index flushes any remaining concurrent write cleanly.
-        let idx_path = tmp.path().join("concurrent.idx");
-        backend.save_index(idx_path.to_str().unwrap()).unwrap();
-        assert_eq!(backend.dirty_count(), 0);
-        let reloaded = CasBackend::new(
-            Box::new(LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap()),
-            ChunkIndex::load(idx_path.to_str().unwrap()).unwrap(),
-        );
-        let mut persisted = [0u8; 16];
-        reloaded.read(0, &mut persisted).unwrap();
-        assert_eq!(&persisted, b"CONCURRENT-WRITE");
-    }
-
-    #[test]
-    fn partial_out_of_order_failure_preserves_unacknowledged_chunks_for_retry() {
-        use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
-
-        struct FlakyStore {
-            local: LocalChunkStore,
-            fail_marker: u8,
-            failing: Arc<AtomicBool>,
-        }
-        impl ChunkStore for FlakyStore {
-            fn put(&self, data: &[u8]) -> Result<String> {
-                if self.failing.load(Ordering::SeqCst) && data[0] == self.fail_marker {
-                    anyhow::bail!("simulated remote failure for chunk");
-                }
-                self.local.put(data)
-            }
-            fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-                self.local.get(hash)
-            }
-        }
-
-        let tmp = tempfile::tempdir().unwrap();
-        let failing = Arc::new(AtomicBool::new(true));
-        let store = FlakyStore {
-            local: LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap(),
-            fail_marker: 3,
-            failing: failing.clone(),
-        };
-        let backend = CasBackend::new(Box::new(store), ChunkIndex::new((6 * CHUNK_SIZE) as u64))
-            .with_concurrency(4);
-        for i in 0..6u8 {
-            backend
-                .write((i as usize * CHUNK_SIZE) as u64, &[i; 32])
-                .unwrap();
-        }
-        // First flush fails on chunk 3, leaving chunk 3 dirty while acknowledged chunks persist.
-        assert!(backend.flush().is_err());
-        assert_eq!(backend.dirty_count(), 1);
-        let mut buf = [0u8; 32];
-        backend.read((3 * CHUNK_SIZE) as u64, &mut buf).unwrap();
-        assert_eq!(buf, [3u8; 32]);
-
-        // Recover remote store and retry save_index.
-        failing.store(false, Ordering::SeqCst);
-        let idx = tmp.path().join("retried.idx");
-        backend.save_index(idx.to_str().unwrap()).unwrap();
-        assert_eq!(backend.dirty_count(), 0);
-        let loaded = ChunkIndex::load(idx.to_str().unwrap()).unwrap();
-        assert!(!loaded.disk_root().is_empty());
-        let restored = CasBackend::new(
-            Box::new(LocalChunkStore::open(tmp.path().to_str().unwrap()).unwrap()),
-            loaded,
-        );
-        for i in 0..6u8 {
-            restored
-                .read((i as usize * CHUNK_SIZE) as u64, &mut buf)
-                .unwrap();
-            assert_eq!(buf, [i; 32]);
-        }
     }
 }

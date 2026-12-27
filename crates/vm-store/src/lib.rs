@@ -1,15 +1,26 @@
 mod backend;
+pub mod cache;
 pub mod cas;
+#[cfg(test)]
+mod cas_tests;
+pub mod gc;
+pub mod journal;
 mod nbd;
 pub mod portable;
 pub mod quasar;
 mod s3;
 
 pub use backend::FlatFileBackend;
+pub use cache::{CacheStats, CachingChunkStore, VerifiedChunkCache, DEFAULT_CACHE_BYTES};
 pub use cas::{
     compute_disk_root, configured_upload_concurrency, CasBackend, ChunkIndex, ChunkStore,
-    LocalChunkStore,
+    LocalChunkStore, DEFAULT_MAX_DIRTY_CHUNKS,
 };
+pub use gc::{
+    collect_referenced_hashes, gc_local_chunks, gc_local_chunks_at, gc_s3_chunks, gc_s3_chunks_at,
+    GcOptions, GcReport,
+};
+pub use journal::{ChunkJournal, JournalRecord};
 pub use nbd::NbdBackend;
 pub use portable::{
     publish_portable, restore_portable, seal_manifest, unseal_manifest, CompatSpec,
@@ -20,7 +31,7 @@ pub use quasar::{
     CertifiedGeneration, FencingToken, HttpQuasarAuthority, InMemoryQuasarAuthority,
     QuasarAuthority, S3QuasarAuthority, SuspendKind,
 };
-pub use s3::{S3ChunkStore, S3Config, Tiered};
+pub use s3::{S3ChunkStore, S3Config, S3ObjectInfo, Tiered};
 
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -156,21 +167,22 @@ fn start_nbd_with_backend(
     })
 }
 
-/// Start an NBD server backed by the content-addressable chunk store.
-/// Chunks are loaded lazily from the flat file on first access — no upfront ingestion.
-pub fn start_cas_nbd_server(
+/// Open an in-process `CasBackend` with verified-once LRU caching and optional
+/// crash-safe local WAL journal. Shared by both macOS NBD and direct in-process
+/// Linux `virtio-blk` / `vhost-user-blk` attachment (`hanzoai_vm-S3-DISKS.md` §4).
+pub fn open_cas_backend(
     rootfs_path: &str,
     cas_dir: &str,
     index_path: &str,
-    socket_path: &str,
     disk_size: u64,
-) -> Result<NbdHandle> {
+    journal_path: Option<&Path>,
+) -> Result<Arc<CasBackend>> {
     // Local always. An archive in front of it only when this host has one
     // configured — a vm that never archives must not fail to start because
     // nobody set an endpoint, and a chunk is content-addressed either way.
     let require_archive = archive_required()?;
     let local = Box::new(LocalChunkStore::open(cas_dir)?);
-    let store: Box<dyn ChunkStore> = match S3ChunkStore::from_env() {
+    let raw_store: Box<dyn ChunkStore> = match S3ChunkStore::from_env() {
         Some(remote) if require_archive => Box::new(Tiered::required(local, Box::new(remote))),
         Some(remote) => {
             info!("chunk archive configured; local cache in front of it");
@@ -179,11 +191,12 @@ pub fn start_cas_nbd_server(
         None if require_archive => anyhow::bail!("required chunk archive has no S3 endpoint"),
         None => local,
     };
+    let store: Box<dyn ChunkStore> =
+        Box::new(CachingChunkStore::new(raw_store, DEFAULT_CACHE_BYTES));
 
     let (index, fallback, source_idx) = if Path::new(index_path).try_exists()? {
         info!("loading CAS index from {}", index_path);
         let idx = ChunkIndex::load(index_path)?;
-        // If the index has a fallback_path, open it and validate disk_size
         let fb = idx
             .fallback_path
             .as_ref()
@@ -206,7 +219,6 @@ pub fn start_cas_nbd_server(
             rootfs_path != index_path,
             "checkpoint index missing: {index_path}"
         );
-        // No index yet — create empty index with fallback to flat file for lazy ingestion
         let fb = FlatFileBackend::open(rootfs_path).with_context(|| {
             format!("failed to open rootfs for lazy ingestion: {}", rootfs_path)
         })?;
@@ -225,7 +237,22 @@ pub fn start_cas_nbd_server(
     if disk_size > 0 {
         backend.set_disk_size(disk_size);
     }
-    let cas = Arc::new(backend);
+    if let Some(jpath) = journal_path {
+        backend = backend.with_journal(jpath, require_archive)?;
+    }
+    Ok(Arc::new(backend))
+}
+
+/// Start an NBD server backed by the content-addressable chunk store.
+/// Chunks are loaded lazily from the flat file on first access — no upfront ingestion.
+pub fn start_cas_nbd_server(
+    rootfs_path: &str,
+    cas_dir: &str,
+    index_path: &str,
+    socket_path: &str,
+    disk_size: u64,
+) -> Result<NbdHandle> {
+    let cas = open_cas_backend(rootfs_path, cas_dir, index_path, disk_size, None)?;
     start_nbd_with_backend(cas.clone(), socket_path, Some(cas))
 }
 
