@@ -1,6 +1,6 @@
 [package]
 name = "vm-proxy"
-version = "2.2.4"
+version = "2.2.5"
 edition = "2021"
 description = "Transparent network proxy for Hanzo VM microVMs"
 license = "Apache-2.0"
@@ -18,7 +18,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging"] }
 rcgen = "0.13"
-webpki-roots = "1"
 boring = "4"
 tokio-boring = "4"
 simple-dns = "0.9"
