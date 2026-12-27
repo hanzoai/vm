@@ -78,18 +78,49 @@ pub fn e820(memory_bytes: u64) -> Vec<(u64, u64)> {
     map
 }
 
+#[cfg(test)]
 pub fn boot_params(
     memory_bytes: u64,
     cmdline_len: usize,
     initrd: Option<(u64, u64)>,
     rsdp: u64,
 ) -> boot_params {
+    boot_params_with_bzimage(memory_bytes, cmdline_len, initrd, rsdp, None)
+}
+
+pub fn boot_params_with_bzimage(
+    memory_bytes: u64,
+    cmdline_len: usize,
+    initrd: Option<(u64, u64)>,
+    rsdp: u64,
+    bz_hdr: Option<&super::bzimage::BzImageHeader>,
+) -> boot_params {
     let mut params = boot_params::default();
-    params.hdr.boot_flag = KERNEL_BOOT_FLAG_MAGIC;
-    params.hdr.header = KERNEL_HDR_MAGIC;
-    params.hdr.version = KERNEL_HDR_VERSION;
+    if let Some(h) = bz_hdr {
+        params.hdr.setup_sects = h.setup_sects;
+        params.hdr.boot_flag = h.boot_flag;
+        params.hdr.jump = h.jump;
+        params.hdr.header = h.header;
+        params.hdr.version = h.version;
+        params.hdr.loadflags = h.loadflags | 0x01 | 0x40 | 0x80; // LOADED_HIGH | KEEP_SEGMENTS | CAN_USE_HEAP
+        params.hdr.heap_end_ptr = 0xfe00;
+        params.hdr.code32_start = h.code32_start;
+        params.hdr.initrd_addr_max = h.initrd_addr_max;
+        params.hdr.kernel_alignment = h.kernel_alignment;
+        params.hdr.relocatable_kernel = h.relocatable_kernel;
+        params.hdr.min_alignment = h.min_alignment;
+        params.hdr.xloadflags = h.xloadflags;
+        params.hdr.payload_offset = h.payload_offset;
+        params.hdr.payload_length = h.payload_length;
+        params.hdr.pref_address = h.pref_address;
+        params.hdr.init_size = h.init_size;
+    } else {
+        params.hdr.boot_flag = KERNEL_BOOT_FLAG_MAGIC;
+        params.hdr.header = KERNEL_HDR_MAGIC;
+        params.hdr.version = KERNEL_HDR_VERSION;
+        params.hdr.kernel_alignment = KERNEL_MIN_ALIGNMENT;
+    }
     params.hdr.type_of_loader = KERNEL_LOADER_OTHER;
-    params.hdr.kernel_alignment = KERNEL_MIN_ALIGNMENT;
     params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
     params.hdr.cmdline_size = cmdline_len as u32;
     if let Some((addr, size)) = initrd {
@@ -181,9 +212,45 @@ mod tests {
         assert_eq!({ hdr.header }, KERNEL_HDR_MAGIC);
         assert_eq!({ hdr.cmd_line_ptr }, CMDLINE_ADDR as u32);
         assert_eq!({ hdr.cmdline_size }, 100);
-        assert_eq!(({ hdr.ramdisk_image }, { hdr.ramdisk_size }), (0x7000_0000, 4096));
+        assert_eq!(
+            ({ hdr.ramdisk_image }, { hdr.ramdisk_size }),
+            (0x7000_0000, 4096)
+        );
         assert_eq!({ p.acpi_rsdp_addr }, 0xe0000);
         assert_eq!(p.e820_entries, 2);
+    }
+
+    #[test]
+    fn zero_page_preserves_bzimage_setup_header_fields() {
+        let hdr = super::super::bzimage::BzImageHeader {
+            setup_sects: 8,
+            boot_flag: KERNEL_BOOT_FLAG_MAGIC,
+            jump: 0x64eb,
+            header: KERNEL_HDR_MAGIC,
+            version: 0x020f,
+            loadflags: 0x01,
+            code32_start: 0x0020_0000,
+            initrd_addr_max: 0x37ff_ffff,
+            kernel_alignment: 0x0020_0000,
+            relocatable_kernel: 1,
+            min_alignment: 21,
+            xloadflags: super::super::bzimage::XLF_KERNEL_64,
+            cmdline_size: 2048,
+            payload_offset: 0x26c,
+            payload_length: 0x40_0000,
+            pref_address: 0x0100_0000,
+            init_size: 0x0200_0000,
+        };
+        let p =
+            boot_params_with_bzimage(2 << 30, 128, Some((0x3000_0000, 8192)), 0xe0000, Some(&hdr));
+        let got = p.hdr;
+        assert_eq!(got.setup_sects, 8);
+        assert_eq!({ got.code32_start }, 0x0020_0000);
+        assert_eq!({ got.initrd_addr_max }, 0x37ff_ffff);
+        assert_eq!({ got.init_size }, 0x0200_0000);
+        assert_eq!({ got.heap_end_ptr }, 0xfe00);
+        assert_eq!(got.loadflags & 0xc1, 0xc1);
+        assert_eq!(got.type_of_loader, KERNEL_LOADER_OTHER);
     }
 
     #[test]

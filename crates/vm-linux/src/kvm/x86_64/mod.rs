@@ -1,10 +1,12 @@
 //! x86_64 machine: in-kernel LAPIC/IOAPIC/PIT, 8250 console at 0x3f8,
 //! virtio-mmio devices named on the kernel command line, CPUs and interrupt
-//! routing in an MP table, and ACPI for power-off and reset. The kernel is a
-//! `vmlinux` ELF entered in 64-bit mode through the Linux boot protocol.
+//! routing in an MP table, and ACPI for power-off and reset. Supports both
+//! `vmlinux` ELF64 and compressed `bzImage` entered in 64-bit long mode
+//! through the Linux boot protocol.
 
 mod acpi;
 mod boot;
+mod bzimage;
 mod cpu;
 mod legacy;
 mod mptable;
@@ -127,24 +129,46 @@ pub fn boot(
 ) -> Result<(), VzError> {
     let kernel_map = super::MmapFile::open(&config.kernel_path)
         .map_err(|e| VzError::new(format!("failed to open kernel: {}", e)))?;
-    let mut kernel_cursor = std::io::Cursor::new(kernel_map.as_slice());
-    let kernel = Elf::load(
-        mem,
-        None,
-        &mut kernel_cursor,
-        Some(GuestAddress(boot::HIMEM_START)),
-    )
-    .map_err(|e| VzError::new(format!("failed to load kernel (vmlinux ELF): {}", e)))?;
-
     let low_end = config.memory_bytes.min(MMIO_HOLE_START);
+
+    let (entry_addr, kernel_end, initrd_ceiling, bz_header) =
+        if bzimage::is_bzimage(kernel_map.as_slice()) {
+            let loaded = bzimage::load_bzimage(kernel_map.as_slice(), low_end, |gpa, slice| {
+                mem.write_slice(slice, GuestAddress(gpa))
+                    .map_err(|e| format!("failed to write bzImage at {gpa:#x}: {e}"))
+            })
+            .map_err(VzError::new)?;
+            (
+                loaded.entry_addr,
+                loaded.end_addr,
+                low_end.min(loaded.initrd_addr_max.saturating_add(1)),
+                Some(loaded.header),
+            )
+        } else {
+            let mut kernel_cursor = std::io::Cursor::new(kernel_map.as_slice());
+            let kernel = Elf::load(
+                mem,
+                None,
+                &mut kernel_cursor,
+                Some(GuestAddress(boot::HIMEM_START)),
+            )
+            .map_err(|e| {
+                VzError::new(format!(
+                    "failed to load kernel (vmlinux ELF or bzImage): {}",
+                    e
+                ))
+            })?;
+            (kernel.kernel_load.0, kernel.kernel_end, low_end, None)
+        };
+
     let mut initrd = None;
     if let Some(ref initrd_path) = config.initrd_path {
         let mut data = Vec::new();
         File::open(initrd_path)
             .and_then(|mut f| f.read_to_end(&mut data))
             .map_err(|e| VzError::new(format!("failed to read initrd: {}", e)))?;
-        let addr = low_end.saturating_sub(data.len() as u64) & !0xfff;
-        if addr < kernel.kernel_end {
+        let addr = initrd_ceiling.saturating_sub(data.len() as u64) & !0xfff;
+        if addr < kernel_end {
             return Err(VzError::new("initrd does not fit in guest memory"));
         }
         mem.write_slice(&data, GuestAddress(addr))
@@ -154,10 +178,21 @@ pub fn boot(
 
     let cmdline = command_line(&config.command_line, virtio_count, initrd.is_some())?;
     mem.write_slice(cmdline.as_bytes(), GuestAddress(boot::CMDLINE_ADDR))
-        .and_then(|_| mem.write_slice(&[0], GuestAddress(boot::CMDLINE_ADDR + cmdline.len() as u64)))
+        .and_then(|_| {
+            mem.write_slice(
+                &[0],
+                GuestAddress(boot::CMDLINE_ADDR + cmdline.len() as u64),
+            )
+        })
         .map_err(|e| VzError::new(format!("failed to write command line: {}", e)))?;
 
-    let params = boot::boot_params(config.memory_bytes, cmdline.len(), initrd, acpi::RSDP_ADDR);
+    let params = boot::boot_params_with_bzimage(
+        config.memory_bytes,
+        cmdline.len(),
+        initrd,
+        acpi::RSDP_ADDR,
+        bz_header.as_ref(),
+    );
     boot::write_boot_params(mem, &params)?;
     boot::write_page_tables(mem)?;
     boot::write_gdt(mem)?;
@@ -177,7 +212,7 @@ pub fn boot(
         cpu::configure(vcpu, &supported, id, cpus, config.nested_virt)?;
     }
     if let Some(bsp) = vcpus.first() {
-        cpu::enter_long_mode(bsp, kernel.kernel_load.0)?;
+        cpu::enter_long_mode(bsp, entry_addr)?;
     }
     Ok(())
 }
@@ -252,7 +287,10 @@ mod tests {
             ram_regions(big),
             vec![
                 (GuestAddress(0), MMIO_HOLE_START as usize),
-                (GuestAddress(HIGH_RAM_START), (big - MMIO_HOLE_START) as usize),
+                (
+                    GuestAddress(HIGH_RAM_START),
+                    (big - MMIO_HOLE_START) as usize
+                ),
             ]
         );
     }
@@ -263,9 +301,7 @@ mod tests {
         assert!(last_base + VIRTIO_MMIO_SIZE <= 0xFEC0_0000);
         for i in 0..VIRTIO_MAX {
             let (_, irq) = virtio_slot(i);
-            assert!(
-                (1..16).contains(&irq) && irq != 2 && irq != 4 && irq != acpi::SCI_IRQ
-            );
+            assert!((1..16).contains(&irq) && irq != 2 && irq != 4 && irq != acpi::SCI_IRQ);
         }
     }
 
@@ -275,9 +311,8 @@ mod tests {
         assert!(line.starts_with("console=ttyS0 pci=off no_timer_check "));
         assert!(line.contains(" 8250.nr_uarts=1"));
         assert!(line.contains(" noinitrd"));
-        assert!(line.ends_with(
-            "virtio_mmio.device=512@0xd0000000:5 virtio_mmio.device=512@0xd0000200:6"
-        ));
+        assert!(line
+            .ends_with("virtio_mmio.device=512@0xd0000000:5 virtio_mmio.device=512@0xd0000200:6"));
         let headless = command_line("root=/dev/vda", 1, true).unwrap();
         assert!(headless.contains(" 8250.nr_uarts=0"));
         assert!(!headless.contains("noinitrd"));
