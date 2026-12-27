@@ -811,6 +811,7 @@ pub struct RuntimeManager {
     config: RuntimeConfig,
     hypervisor: Arc<dyn SandboxHypervisor>,
     inner: Mutex<RuntimeInner>,
+    state_notify: Condvar,
     next_placeholder_pid: AtomicU32,
     total_checkpoints: AtomicU64,
 }
@@ -825,6 +826,7 @@ impl RuntimeManager {
                 containers: BTreeMap::new(),
                 shutdown_requested: false,
             }),
+            state_notify: Condvar::new(),
             next_placeholder_pid: AtomicU32::new(50_000),
             total_checkpoints: AtomicU64::new(0),
         }
@@ -1050,6 +1052,7 @@ impl RuntimeManager {
             proc.pid = pid;
             proc.status = TaskStatus::Running;
             proc.handle = Some(handle);
+            self.state_notify.notify_all();
             return Ok(pid);
         }
 
@@ -1076,6 +1079,7 @@ impl RuntimeManager {
                 ctr.main_process.pid = pid;
                 ctr.main_process.status = TaskStatus::Running;
                 ctr.main_process.handle = Some(handle);
+                self.state_notify.notify_all();
                 Ok(pid)
             }
             ContainerRole::Workload => {
@@ -1106,6 +1110,7 @@ impl RuntimeManager {
                 ctr.main_process.pid = pid;
                 ctr.main_process.status = TaskStatus::Running;
                 ctr.main_process.handle = Some(handle);
+                self.state_notify.notify_all();
                 Ok(pid)
             }
         }
@@ -1495,6 +1500,61 @@ impl RuntimeManager {
         })
     }
 
+    /// Block until a container or exec process exits (supporting containerd `Task.Wait`
+    /// semantics where `Wait` may be invoked while the task is `CREATED` or long-running).
+    pub fn wait_blocking(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
+        loop {
+            let handle_to_wait = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.shutdown_requested {
+                    bail!("runtime is shutting down");
+                }
+                let ctr = inner
+                    .containers
+                    .get_mut(id)
+                    .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+                let proc = if exec_id.is_empty() {
+                    &mut ctr.main_process
+                } else {
+                    ctr.execs.get_mut(exec_id).ok_or_else(|| {
+                        anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id)
+                    })?
+                };
+                proc.refresh_exit();
+                if proc.status == TaskStatus::Stopped {
+                    return Ok(ExitOutcome {
+                        pid: proc.pid,
+                        exit_status: proc.exit_status,
+                        exited_at_unix_ns: proc.exited_at_unix_ns,
+                    });
+                }
+                if let Some(handle) = proc.handle.clone() {
+                    Some(handle)
+                } else {
+                    // Process is still CREATED (not yet started); wait for start/delete/shutdown.
+                    let (_guard, _) = self
+                        .state_notify
+                        .wait_timeout(inner, std::time::Duration::from_millis(250))
+                        .unwrap();
+                    continue;
+                }
+            };
+
+            if let Some(handle) = handle_to_wait {
+                if handle.wait_exit().is_some() {
+                    continue;
+                }
+                // `SimulatedHypervisor::wait_exit` returns `None` immediately when running;
+                // yield briefly on `state_notify` so kill/delete/shutdown wakes us without spinning.
+                let inner = self.inner.lock().unwrap();
+                let (_guard, _) = self
+                    .state_notify
+                    .wait_timeout(inner, std::time::Duration::from_millis(25))
+                    .unwrap();
+            }
+        }
+    }
+
     /// Collect sandbox & container runtime metrics.
     pub fn stats(&self, id: &str) -> Result<ContainerStats> {
         let inner = self.inner.lock().unwrap();
@@ -1800,6 +1860,7 @@ impl RuntimeManager {
             inner.containers.clear();
         }
         inner.shutdown_requested = true;
+        self.state_notify.notify_all();
         Ok(())
     }
 

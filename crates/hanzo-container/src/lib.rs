@@ -19,6 +19,7 @@ pub mod netns;
 pub mod oci;
 pub mod protocol;
 pub mod runtime;
+pub mod shim;
 
 pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
 pub use cri::{

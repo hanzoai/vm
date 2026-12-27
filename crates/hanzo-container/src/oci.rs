@@ -581,6 +581,7 @@ impl VmPlan {
             spec.root.as_ref(),
             &spec.mounts,
             sandbox_uid,
+            Some(&sandbox_id),
             policy,
         )?;
         if role == ContainerRole::Workload {
@@ -924,6 +925,7 @@ fn translate_mounts(
     root: Option<&OciRoot>,
     mounts: &[OciMount],
     sandbox_uid: Option<&str>,
+    sandbox_id: Option<&str>,
     policy: &SecurityPolicy,
 ) -> Result<TranslatedMounts> {
     let rootfs = match root {
@@ -983,10 +985,11 @@ fn translate_mounts(
 
         if is_virtiofs || is_bind {
             if policy.enforce_forbidden_mounts {
-                validate_host_mount_source_for_pod(
+                validate_host_mount_source_for_sandbox(
                     &m.source,
                     &policy.allowed_share_roots,
                     sandbox_uid,
+                    sandbox_id,
                 )?;
             }
             // HIP-1146 §R3: mount read-only by default unless `rw` explicitly requested.
@@ -1006,10 +1009,11 @@ fn translate_mounts(
 
         // Unknown non-bind filesystem types with a host path source must still be validated.
         if m.source.starts_with('/') && policy.enforce_forbidden_mounts {
-            validate_host_mount_source_for_pod(
+            validate_host_mount_source_for_sandbox(
                 &m.source,
                 &policy.allowed_share_roots,
                 sandbox_uid,
+                sandbox_id,
             )?;
         }
         guest_virtual.push(GuestVirtualMount {
@@ -1033,13 +1037,23 @@ fn translate_mounts(
 
 /// Validate a host bind/virtio-fs source path against HIP-1146 §R4.3 / §R5.
 pub fn validate_host_mount_source(source: &str, allowed_roots: &[PathBuf]) -> Result<()> {
-    validate_host_mount_source_for_pod(source, allowed_roots, None)
+    validate_host_mount_source_for_sandbox(source, allowed_roots, None, None)
 }
 
+#[cfg(test)]
 fn validate_host_mount_source_for_pod(
     source: &str,
     allowed_roots: &[PathBuf],
     sandbox_uid: Option<&str>,
+) -> Result<()> {
+    validate_host_mount_source_for_sandbox(source, allowed_roots, sandbox_uid, None)
+}
+
+fn validate_host_mount_source_for_sandbox(
+    source: &str,
+    allowed_roots: &[PathBuf],
+    sandbox_uid: Option<&str>,
+    sandbox_id: Option<&str>,
 ) -> Result<()> {
     ensure!(!source.is_empty(), "host mount source must not be empty");
     ensure!(
@@ -1050,16 +1064,21 @@ fn validate_host_mount_source_for_pod(
     let normalized = normalize_absolute_path(source)?;
 
     // Kubelet mounts pod-scoped projected/secret/configmap/emptyDir volumes, `/etc/hosts`,
-    // and `/dev/termination-log` under `/var/lib/kubelet/pods/<THIS_POD_UID>/...`.
-    // Permit ONLY paths strictly scoped to this container's own Pod UID while continuing
-    // to reject `/var/lib/kubelet` root, PKI, kubeconfig, runtime sockets, and cross-pod paths.
-    let pod_scoped = is_pod_scoped_kubelet_mount(&normalized, sandbox_uid);
+    // and `/dev/termination-log` under `/var/lib/kubelet/pods/<THIS_POD_UID>/...`, and
+    // containerd CRI mounts sandbox-scoped `resolv.conf`, `hostname`, and `shm` under
+    // `.../io.containerd.grpc.v1.cri/sandboxes/<THIS_SANDBOX_ID>/{resolv.conf,hostname,shm}`.
+    // Permit ONLY paths strictly scoped to this container's own Pod UID or Sandbox ID while
+    // continuing to reject root dirs, PKI, kubeconfig, runtime sockets, and cross-pod paths.
+    let pod_scoped = is_pod_scoped_kubelet_mount(&normalized, sandbox_uid)
+        || is_sandbox_scoped_cri_mount(&normalized, sandbox_id);
     if !pod_scoped {
         check_forbidden_path(&normalized)?;
     }
     if let Ok(canonical) = std::fs::canonicalize(&normalized) {
         let canon_str = canonical.to_string_lossy();
-        if !is_pod_scoped_kubelet_mount(&canon_str, sandbox_uid) {
+        let canon_scoped = is_pod_scoped_kubelet_mount(&canon_str, sandbox_uid)
+            || is_sandbox_scoped_cri_mount(&canon_str, sandbox_id);
+        if !canon_scoped {
             check_forbidden_path(&canon_str)?;
         }
     }
@@ -1098,6 +1117,7 @@ fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> b
     for root_prefix in [
         "/var/lib/kubelet/pods/",
         "/var/lib/rancher/k3s/agent/kubelet/pods/",
+        "/var/lib/hanzo/k3s/agent/kubelet/pods/",
     ] {
         if let Some(after_pods) = normalized.strip_prefix(root_prefix) {
             if let Some(rest) = after_pods.strip_prefix(uid).and_then(|s| s.strip_prefix('/')) {
@@ -1110,6 +1130,38 @@ fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> b
                     || rest.starts_with("containers/")
                     || rest == "plugins"
                     || rest.starts_with("plugins/");
+            }
+        }
+    }
+    false
+}
+
+fn is_sandbox_scoped_cri_mount(normalized: &str, sandbox_id: Option<&str>) -> bool {
+    let Some(sid) = sandbox_id else {
+        return false;
+    };
+    if sid.is_empty()
+        || sid.len() > 128
+        || !sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    for sock in FORBIDDEN_SOCKET_NAMES {
+        if normalized.ends_with(sock) {
+            return false;
+        }
+    }
+    for root_prefix in [
+        "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+        "/run/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+        "/var/lib/rancher/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+        "/var/lib/hanzo/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+    ] {
+        if let Some(after) = normalized.strip_prefix(root_prefix) {
+            if let Some(rest) = after.strip_prefix(sid).and_then(|s| s.strip_prefix('/')) {
+                return matches!(rest, "resolv.conf" | "hostname" | "shm");
             }
         }
     }

@@ -147,6 +147,12 @@ fn open_output_file(path: &str, append: bool) -> Option<File> {
         return None;
     }
     let p = Path::new(path);
+    if let Ok(meta) = fs::metadata(p) {
+        if !meta.file_type().is_file() {
+            // Containerd passes named FIFOs for stdout/stderr; open write-only without truncate.
+            return OpenOptions::new().write(true).open(p).ok();
+        }
+    }
     if let Some(parent) = p.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -522,9 +528,16 @@ impl MicroVmInstance for LinuxSandboxInstance {
             cmd.env("PATH", HOST_SAFE_PATH);
         }
 
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if !stdio.stdin.is_empty() {
+            if let Ok(in_file) = OpenOptions::new().read(true).open(&stdio.stdin) {
+                cmd.stdin(Stdio::from(in_file));
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
