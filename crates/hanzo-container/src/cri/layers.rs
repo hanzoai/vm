@@ -3,11 +3,14 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use flate2::read::GzDecoder;
+
+const IO_BUF_BYTES: usize = 1 << 20;
 
 enum LayerCompression {
     Gzip,
@@ -39,19 +42,66 @@ pub fn unpack_oci_layer(blob_path: &Path, media_type: &str, rootfs: &Path) -> Re
     match detect_layer_compression(blob_path, media_type)? {
         LayerCompression::Gzip => {
             let file = File::open(blob_path)?;
-            unpack_tar_reader(GzDecoder::new(file), rootfs)
+            unpack_tar_reader(GzDecoder::new(BufReader::with_capacity(IO_BUF_BYTES, file)), rootfs)
         }
         LayerCompression::None => {
             let file = File::open(blob_path)?;
-            unpack_tar_reader(file, rootfs)
+            unpack_tar_reader(BufReader::with_capacity(IO_BUF_BYTES, file), rootfs)
         }
         LayerCompression::Zstd => {
-            let file = File::open(blob_path)?;
-            let decoder = ruzstd::StreamingDecoder::new(file)
-                .with_context(|| format!("initializing zstd decoder for {}", blob_path.display()))?;
-            unpack_tar_reader(decoder, rootfs)
+            if unpack_zstd_with_cli(blob_path, rootfs)?.is_some() {
+                return Ok(());
+            }
+            unpack_zstd_pure_rust(blob_path, rootfs)
         }
     }
+}
+
+fn unpack_zstd_with_cli(blob_path: &Path, rootfs: &Path) -> Result<Option<()>> {
+    let mut child = match Command::new("zstd")
+        .args(["-d", "-c", "--"])
+        .arg(blob_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("spawning zstd to decompress {}", blob_path.display())
+            });
+        }
+    };
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("zstd stdout pipe unavailable for {}", blob_path.display()))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_BYTES, stdout);
+    let unpack_res = unpack_tar_reader(&mut reader, rootfs);
+    let _ = io::copy(&mut reader, &mut io::sink());
+    let output = child.wait_with_output().with_context(|| {
+        format!("waiting for zstd decompressing {}", blob_path.display())
+    })?;
+    unpack_res?;
+    ensure!(
+        output.status.success(),
+        "zstd failed decompressing {} (exit {}): {}",
+        blob_path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(Some(()))
+}
+
+fn unpack_zstd_pure_rust(blob_path: &Path, rootfs: &Path) -> Result<()> {
+    let file = File::open(blob_path)?;
+    let reader = BufReader::with_capacity(IO_BUF_BYTES, file);
+    let decoder = ruzstd::StreamingDecoder::new(reader)
+        .with_context(|| format!("initializing zstd decoder for {}", blob_path.display()))?;
+    unpack_tar_reader(decoder, rootfs)
 }
 
 fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
@@ -116,7 +166,7 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                         remove_path_any(&dest)?;
                     }
                 }
-                fs::create_dir_all(&dest)?;
+                create_dir_all_0755(&dest, rootfs)?;
                 #[cfg(unix)]
                 {
                     let _ = std::os::unix::fs::chown(&dest, uid, gid);
@@ -131,7 +181,7 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
+                    create_dir_all_0755(parent, rootfs)?;
                 }
                 if dest.symlink_metadata().is_ok() {
                     remove_path_any(&dest)?;
@@ -151,7 +201,7 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
             tar::EntryType::Symlink => {
                 if let Some(link_target) = entry.link_name()? {
                     if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
+                        create_dir_all_0755(parent, rootfs)?;
                     }
                     if dest.symlink_metadata().is_ok() {
                         remove_path_any(&dest)?;
@@ -168,7 +218,7 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                     if let Some(target_rel) = sanitize_tar_rel_path(link_target.as_ref())? {
                         let target_abs = rootfs.join(target_rel);
                         if let Some(parent) = dest.parent() {
-                            fs::create_dir_all(parent)?;
+                            create_dir_all_0755(parent, rootfs)?;
                         }
                         if dest.symlink_metadata().is_ok() {
                             remove_path_any(&dest)?;
@@ -200,6 +250,35 @@ pub(crate) fn set_dir_0755(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Create `dir` and any missing ancestors below `stop_at`, forcing `0755` on each newly created
+/// directory so inherited `umask 0027` or parent `setgid` bits cannot block non-root containers.
+fn create_dir_all_0755(dir: &Path, stop_at: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() && cur != stop_at {
+        missing.push(cur.to_path_buf());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent;
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.reverse();
+    for d in missing {
+        if !d.exists() {
+            fs::create_dir(&d)
+                .with_context(|| format!("creating directory {}", d.display()))?;
+            set_dir_0755(&d);
+        }
+    }
+    Ok(())
 }
 
 /// Recursively populate `dest` from an unpacked image `src` rootfs directory.
@@ -325,16 +404,48 @@ mod tests {
         fs::write(&blob, TAR_ZST).unwrap();
         fs::create_dir_all(&rootfs).unwrap();
 
-        unpack_oci_layer(
-            &blob,
-            "application/vnd.oci.image.layer.v1.tar+zstd",
-            &rootfs,
-        )
-        .unwrap();
+        unpack_zstd_pure_rust(&blob, &rootfs).unwrap();
         assert_eq!(
             fs::read_to_string(rootfs.join("etc/zstd.txt")).unwrap(),
             "zstd-pure-rust-ok\n"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let etc_mode = fs::metadata(rootfs.join("etc")).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(etc_mode, 0o755);
+        }
+
+        let rootfs_auto = tmp.path().join("rootfs-auto");
+        fs::create_dir_all(&rootfs_auto).unwrap();
+        unpack_oci_layer(
+            &blob,
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+            &rootfs_auto,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(rootfs_auto.join("etc/zstd.txt")).unwrap(),
+            "zstd-pure-rust-ok\n"
+        );
+    }
+
+    #[test]
+    fn create_dir_all_0755_clears_inherited_umask_and_setgid() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let rootfs = tmp.path().join("rootfs");
+            fs::create_dir_all(&rootfs).unwrap();
+            fs::set_permissions(&rootfs, fs::Permissions::from_mode(0o2750)).unwrap();
+            let nested = rootfs.join("etc/hanzo/certs");
+            create_dir_all_0755(&nested, &rootfs).unwrap();
+            for rel in ["etc", "etc/hanzo", "etc/hanzo/certs"] {
+                let mode = fs::metadata(rootfs.join(rel)).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(mode, 0o755, "expected 0755 on {rel}, got {mode:#o}");
+            }
+        }
     }
 
     #[test]

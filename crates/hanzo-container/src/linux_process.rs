@@ -29,6 +29,7 @@ const HOST_SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 
 const CONTAINER_BOOTSTRAP_SH: &str = r#"
 set -eu
+umask 0022
 CTR_PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ROOTFS="$1"
@@ -42,7 +43,9 @@ NMOUNTS="$8"
 shift 8
 
 chmod 0755 "$ROOTFS" 2>/dev/null || true
-mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
+mkdir -p -m 0755 "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
+chmod 0755 "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/etc" 2>/dev/null || true
+chmod 1777 "$ROOTFS/tmp" 2>/dev/null || true
 mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
 
 for dev in null zero random urandom full tty; do
@@ -63,6 +66,7 @@ fi
 if [ -n "$HOSTNAME_VAL" ]; then
   hostname "$HOSTNAME_VAL" 2>/dev/null || true
 fi
+ip link set lo up 2>/dev/null || true
 
 i=0
 while [ "$i" -lt "$NMOUNTS" ]; do
@@ -72,10 +76,10 @@ while [ "$i" -lt "$NMOUNTS" ]; do
   shift 3
   TARGET="${ROOTFS}${DST}"
   if [ -d "$SRC" ]; then
-    mkdir -p "$TARGET"
+    mkdir -p -m 0755 "$TARGET"
     mount --bind "$SRC" "$TARGET"
   elif [ -e "$SRC" ]; then
-    mkdir -p "$(dirname "$TARGET")"
+    mkdir -p -m 0755 "$(dirname "$TARGET")"
     if [ -L "$TARGET" ] && [ ! -e "$TARGET" ]; then
       rm -f "$TARGET"
     fi
@@ -770,6 +774,11 @@ mod tests {
 
     #[test]
     fn bootstrap_script_fails_closed_on_missing_bind_mount() {
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("umask 0022"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("chmod 1777 \"$ROOTFS/tmp\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("ip link set lo up"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir -p -m 0755 \"$TARGET\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir -p -m 0755 \"$(dirname \"$TARGET\")\""));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("bind mount source missing"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("exit 1"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("__chroot-exec"));

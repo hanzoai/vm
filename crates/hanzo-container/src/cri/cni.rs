@@ -541,6 +541,31 @@ fn create_netns(
             "ip netns add '{name}' succeeded but '{}' does not exist",
             path.display()
         );
+        match Command::new("ip")
+            .args(["netns", "exec", &name, "ip", "link", "set", "lo", "up"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(lo_out) if !lo_out.status.success() => {
+                let stderr = String::from_utf8_lossy(&lo_out.stderr);
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    netns = %name,
+                    stderr = %stderr.trim(),
+                    "failed to bring up loopback interface in sandbox netns"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    netns = %name,
+                    error = %err,
+                    "failed to run ip link set lo up in sandbox netns"
+                );
+            }
+            Ok(_) => {}
+        }
         return Ok(ManagedNetns {
             name,
             path,
