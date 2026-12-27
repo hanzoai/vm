@@ -116,7 +116,10 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
                 .conditions
                 .iter()
                 .any(|c| c.condition_type == "NetworkReady" && c.status));
-            assert_eq!(s.info.get("runtime").map(String::as_str), Some(RUNTIME_TYPE));
+            assert_eq!(
+                s.info.get("runtime").map(String::as_str),
+                Some(RUNTIME_TYPE)
+            );
         }
         other => panic!("unexpected CriStatus result: {other:?}"),
     }
@@ -155,7 +158,10 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
         Some(TaskRpcResult::CriListImages(l)) => {
             assert_eq!(l.images.len(), 1);
             assert_eq!(l.images[0].id, image_ref);
-            assert_eq!(l.images[0].repo_tags, vec!["docker.io/library/busybox:1.36"]);
+            assert_eq!(
+                l.images[0].repo_tags,
+                vec!["docker.io/library/busybox:1.36"]
+            );
         }
         other => panic!("unexpected CriListImages result: {other:?}"),
     }
@@ -500,6 +506,8 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
     let l2_d = layer2_dig.clone();
 
     let reg_thread = std::thread::spawn(move || {
+        let mut first_layer_gets = 0;
+        let mut second_layer_gets = 0;
         for stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut req_line = String::new();
@@ -542,12 +550,24 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
             let (ct, body): (&str, &[u8]) = if path == "/v2/hanzo/api/manifests/v2" {
                 ("application/vnd.oci.image.index.v1+json", &index_bytes)
             } else if path == format!("/v2/hanzo/api/manifests/{m_dig}") {
-                ("application/vnd.oci.image.manifest.v1+json", &manifest_bytes)
+                (
+                    "application/vnd.oci.image.manifest.v1+json",
+                    &manifest_bytes,
+                )
             } else if path == format!("/v2/hanzo/api/blobs/{c_dig}") {
                 ("application/vnd.oci.image.config.v1+json", &cfg_bytes)
             } else if path == format!("/v2/hanzo/api/blobs/{l1_d}") {
+                first_layer_gets += 1;
                 ("application/vnd.oci.image.layer.v1.tar+gzip", &layer1)
             } else if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
+                second_layer_gets += 1;
+                if second_layer_gets == 1 {
+                    s.write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                    continue;
+                }
                 ("application/vnd.oci.image.layer.v1.tar+gzip", &layer2)
             } else {
                 let _ = s.write_all(
@@ -562,6 +582,7 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
             let _ = s.write_all(hdr.as_bytes());
             let _ = s.write_all(body);
             if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
+                assert_eq!((first_layer_gets, second_layer_gets), (1, 2));
                 break;
             }
         }
@@ -805,12 +826,7 @@ fn zap_cri_cni_add_del_plugin_chain_and_pod_ip_e2e() {
         .collect();
     assert_eq!(
         events,
-        vec![
-            "bridge:ADD",
-            "firewall:ADD",
-            "firewall:DEL",
-            "bridge:DEL",
-        ]
+        vec!["bridge:ADD", "firewall:ADD", "firewall:DEL", "bridge:DEL",]
     );
 }
 

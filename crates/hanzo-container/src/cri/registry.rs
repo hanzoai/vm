@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
@@ -130,6 +130,17 @@ fn basic_auth_header(auth: Option<&CriAuthConfig>) -> Option<String> {
     None
 }
 
+// Keep the verified layers already unpacked when a registry gateway fails.
+// Back off for 1, 2, 4 and 8 seconds, respecting longer Retry-After values.
+// An unsupported date or a delay beyond our deadline leaves retry to kubelet.
+fn retry_delay(status: u16, attempt: u32, retry_after: Option<&str>) -> Option<Duration> {
+    if !matches!(status, 502..=504) || attempt >= 4 {
+        return None;
+    }
+    let seconds = retry_after.unwrap_or("0").trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.max(1 << attempt)))
+}
+
 fn get_with_auth_retry(
     agent: &ureq::Agent,
     url: &str,
@@ -137,21 +148,44 @@ fn get_with_auth_retry(
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
 ) -> Result<ureq::http::Response<ureq::Body>> {
-    let send_once =
+    let started = Instant::now();
+    let send =
         |token: Option<&str>, basic: Option<&str>| -> Result<ureq::http::Response<ureq::Body>> {
-            let mut req = agent.get(url);
-            if !accept.is_empty() {
-                req = req.header("Accept", accept);
+            let mut attempt = 0;
+            loop {
+                let remaining = DEFAULT_GLOBAL_TIMEOUT.saturating_sub(started.elapsed());
+                ensure!(!remaining.is_zero(), "OCI registry GET timed out");
+                let mut req = agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(remaining))
+                    .build();
+                if !accept.is_empty() {
+                    req = req.header("Accept", accept);
+                }
+                if let Some(t) = token {
+                    req = req.header("Authorization", &format!("Bearer {t}"));
+                } else if let Some(b) = basic {
+                    req = req.header("Authorization", b);
+                }
+                let resp = req.call().with_context(|| format!("HTTP GET {url}"))?;
+                let after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok());
+                let Some(delay) = retry_delay(resp.status().as_u16(), attempt, after) else {
+                    return Ok(resp);
+                };
+                if delay >= DEFAULT_GLOBAL_TIMEOUT.saturating_sub(started.elapsed()) {
+                    return Ok(resp);
+                }
+                drop(resp);
+                std::thread::sleep(delay);
+                attempt += 1;
             }
-            if let Some(t) = token {
-                req = req.header("Authorization", &format!("Bearer {t}"));
-            } else if let Some(b) = basic {
-                req = req.header("Authorization", b);
-            }
-            req.call().with_context(|| format!("HTTP GET {url}"))
         };
 
-    let resp = send_once(bearer_token.as_deref(), None)?;
+    let resp = send(bearer_token.as_deref(), None)?;
     if resp.status().as_u16() != 401 {
         return Ok(resp);
     }
@@ -171,13 +205,13 @@ fn get_with_auth_retry(
         "bearer" => {
             let token = exchange_bearer_token(agent, &challenge, auth)?;
             *bearer_token = Some(token.clone());
-            send_once(Some(&token), None)
+            send(Some(&token), None)
         }
         "basic" => {
             let basic = basic_auth_header(auth).ok_or_else(|| {
                 anyhow::anyhow!("registry {url} requires Basic auth but no CriAuthConfig provided")
             })?;
-            send_once(None, Some(&basic))
+            send(None, Some(&basic))
         }
         other => bail!("unsupported registry auth scheme '{other}' on {url}"),
     }
@@ -491,6 +525,28 @@ pub(crate) fn parse_registries_yaml_auth(content: &str, host: &str) -> Option<Cr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_retries_only_transient_gateway_responses() {
+        for status in [502, 503, 504] {
+            for attempt in 0..4 {
+                assert_eq!(
+                    retry_delay(status, attempt, None),
+                    Some(Duration::from_secs(1 << attempt))
+                );
+            }
+            assert_eq!(retry_delay(status, 4, None), None);
+        }
+        for status in [200, 401, 403, 404, 429, 500] {
+            assert_eq!(retry_delay(status, 0, None), None);
+        }
+        assert_eq!(
+            retry_delay(503, 1, Some("12")),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(retry_delay(503, 2, Some("0")), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(503, 0, Some("unknown")), None);
+    }
 
     #[test]
     fn parses_registries_yaml_auth_quoted_and_unquoted() {
