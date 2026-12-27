@@ -33,6 +33,7 @@ pub(crate) struct ConfigData {
     pub has_socket: bool,
     pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
     pub nested_virt: bool,
+    pub balloon: Option<VirtioMemoryBalloonDevice>,
 }
 
 pub struct VirtualMachineConfiguration {
@@ -61,6 +62,7 @@ impl VirtualMachineConfiguration {
                 has_socket: false,
                 mounts: Vec::new(),
                 nested_virt: false,
+                balloon: None,
             }),
         }
     }
@@ -140,8 +142,8 @@ impl VirtualMachineConfiguration {
         // Entropy device is a no-op on KVM — /dev/urandom is available.
     }
 
-    pub fn set_memory_balloon_devices(&self, _devices: &[VirtioMemoryBalloonDevice]) {
-        // Memory balloon is not yet implemented for KVM.
+    pub fn set_memory_balloon_devices(&self, devices: &[VirtioMemoryBalloonDevice]) {
+        self.inner.borrow_mut().balloon = devices.first().cloned();
     }
 
     pub fn validate(&self) -> Result<()> {

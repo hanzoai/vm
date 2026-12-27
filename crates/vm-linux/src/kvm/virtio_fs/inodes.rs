@@ -21,6 +21,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 pub(super) const ROOT: u64 = 1;
+pub(super) const DEFAULT_MAX_HELD_FDS: usize = 2048;
+pub(super) const DEFAULT_MAX_INODES: usize = 65_536;
 
 /// More components than any path the kernel accepts; only a tree that contains
 /// itself (a bind mount of a parent) gets this deep.
@@ -122,6 +124,8 @@ struct Inode {
     names: Vec<(u64, CString)>,
     /// Keeps a file that has lost its last name while the guest still uses it.
     held: Option<File>,
+    /// Monotonic access tick for LRU eviction of `held` FDs under pressure.
+    held_last_used: u64,
 }
 
 pub(super) struct InodeTable {
@@ -130,10 +134,20 @@ pub(super) struct InodeTable {
     by_id: HashMap<u64, Inode>,
     by_key: HashMap<Key, u64>,
     next_id: u64,
+    max_held_fds: usize,
+    max_inodes: usize,
+    held_count: usize,
+    held_clock: u64,
+    evicted_held_fds: u64,
 }
 
 impl InodeTable {
-    pub(super) fn new(root: &Path, read_only: bool) -> Result<Self> {
+    pub(super) fn with_limits(
+        root: &Path,
+        read_only: bool,
+        max_held_fds: usize,
+        max_inodes: usize,
+    ) -> Result<Self> {
         let path = CString::new(root.as_os_str().as_bytes())?;
         let root = own(unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) })?;
         // Refuse to start on a kernel without openat2 (before 5.6) instead of failing
@@ -145,6 +159,11 @@ impl InodeTable {
             by_id: HashMap::new(),
             by_key: HashMap::new(),
             next_id: ROOT + 1,
+            max_held_fds: max_held_fds.max(1),
+            max_inodes: max_inodes.max(2),
+            held_count: 0,
+            held_clock: 0,
+            evicted_held_fds: 0,
         };
         table.reset()?;
         Ok(table)
@@ -155,6 +174,7 @@ impl InodeTable {
         let key = Key::of(&self.root.metadata()?);
         self.by_id.clear();
         self.by_key.clear();
+        self.held_count = 0;
         self.by_id.insert(
             ROOT,
             Inode {
@@ -163,10 +183,24 @@ impl InodeTable {
                 kids: 0,
                 names: Vec::new(),
                 held: None,
+                held_last_used: 0,
             },
         );
         self.by_key.insert(key, ROOT);
         Ok(())
+    }
+
+    /// Whether `id` currently has at least one live directory name on the host,
+    /// meaning an evicted regular-file FD can be transparently reopened by path.
+    pub(super) fn is_named(&self, id: u64) -> bool {
+        if id == ROOT {
+            return true;
+        }
+        self.by_id.get(&id).is_some_and(|i| !i.names.is_empty())
+    }
+
+    pub(super) fn stats(&self) -> (usize, usize, u64) {
+        (self.by_id.len(), self.held_count, self.evicted_held_fds)
     }
 
     /// Fails with EROFS on a read-only share.
@@ -179,14 +213,18 @@ impl InodeTable {
 
     /// An `O_PATH` handle on the file `id` stands for, or ESTALE when none of its names
     /// leads to it any more; the guest then looks the name up again.
-    pub(super) fn node(&self, id: u64) -> Result<File> {
+    pub(super) fn node(&mut self, id: u64) -> Result<File> {
         if id == ROOT {
             return self.root.try_clone();
         }
-        let inode = self.by_id.get(&id).ok_or_else(|| os(libc::ENOENT))?;
-        if let Some(held) = &inode.held {
-            return held.try_clone();
+        if self.by_id.get(&id).is_some_and(|i| i.held.is_some()) {
+            self.held_clock = self.held_clock.wrapping_add(1);
+            let tick = self.held_clock;
+            let inode = self.by_id.get_mut(&id).unwrap();
+            inode.held_last_used = tick;
+            return inode.held.as_ref().unwrap().try_clone();
         }
+        let inode = self.by_id.get(&id).ok_or_else(|| os(libc::ENOENT))?;
         for (dir, name) in inode.names.iter().rev() {
             let Some(path) = self.path(*dir, name) else {
                 continue;
@@ -234,6 +272,7 @@ impl InodeTable {
                     kids: 0,
                     names: Vec::new(),
                     held: None,
+                    held_last_used: 0,
                 },
             );
             id
@@ -263,7 +302,9 @@ impl InodeTable {
         let Some(inode) = self.by_id.get_mut(&id) else {
             return;
         };
-        inode.held = None;
+        if inode.held.take().is_some() {
+            self.held_count = self.held_count.saturating_sub(1);
+        }
         let known = inode
             .names
             .iter()
@@ -309,10 +350,52 @@ impl InodeTable {
             return;
         }
         if let Some(inode) = self.by_id.remove(&id) {
+            if inode.held.is_some() {
+                self.held_count = self.held_count.saturating_sub(1);
+            }
             self.by_key.remove(&inode.key);
             for (dir, _) in inode.names {
                 self.orphaned(dir);
             }
+        }
+    }
+
+    /// Reclaim least-recently-used `held` O_PATH descriptors if unlinked files
+    /// awaiting FUSE_FORGET exceed `max_held_fds`. Keeps the table bounded so a
+    /// burst of unlinks without immediate guest FORGET cannot exhaust host FDs.
+    fn evict_held_if_needed(&mut self, keep_id: u64) {
+        while self.held_count > self.max_held_fds {
+            let victim = self
+                .by_id
+                .iter()
+                .filter(|(&id, i)| id != keep_id && i.held.is_some())
+                .min_by_key(|(_, i)| i.held_last_used)
+                .map(|(&id, _)| id);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some(inode) = self.by_id.get_mut(&victim_id) {
+                if inode.held.take().is_some() {
+                    self.held_count = self.held_count.saturating_sub(1);
+                    self.evicted_held_fds += 1;
+                }
+            }
+        }
+    }
+
+    /// Reclaim unreferenced idle inodes if table size reaches `max_inodes`.
+    pub(super) fn reclaim_if_over_cap(&mut self) {
+        if self.by_id.len() <= self.max_inodes {
+            return;
+        }
+        let idle: Vec<u64> = self
+            .by_id
+            .iter()
+            .filter(|(&id, i)| id != ROOT && i.refs == 0 && i.kids == 0)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in idle {
+            self.reap(id);
         }
     }
 
@@ -324,13 +407,24 @@ impl InodeTable {
     }
 
     /// `id` lost the name `name` in `dir` on the host. A file without any name left stays
-    /// open for as long as the guest refers to it.
+    /// open for as long as the guest refers to it, bounded by `max_held_fds`.
     fn lost(&mut self, (id, file): (u64, File), dir: u64, name: &CStr) {
         self.unname(id, dir, name);
+        let mut attached = false;
         if let Some(inode) = self.by_id.get_mut(&id) {
             if inode.names.is_empty() {
+                let was_none = inode.held.is_none();
+                self.held_clock = self.held_clock.wrapping_add(1);
+                inode.held_last_used = self.held_clock;
                 inode.held = Some(file);
+                if was_none {
+                    self.held_count += 1;
+                }
+                attached = true;
             }
+        }
+        if attached {
+            self.evict_held_if_needed(id);
         }
     }
 
@@ -398,6 +492,10 @@ impl InodeTable {
 
     #[cfg(test)]
     pub(super) fn held_fds(&self) -> usize {
-        self.by_id.values().filter(|i| i.held.is_some()).count()
+        assert_eq!(
+            self.held_count,
+            self.by_id.values().filter(|i| i.held.is_some()).count()
+        );
+        self.held_count
     }
 }

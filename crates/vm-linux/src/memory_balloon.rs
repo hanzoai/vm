@@ -1,6 +1,8 @@
 /// Virtio memory balloon configuration (API-compatible with `vm-ch` and `vm-darwin`).
-/// The custom aarch64 in-process KVM VMM does not yet emulate a virtio-balloon MMIO
-/// device, so this stores configuration cleanly without failing boot.
+///
+/// Defaults to `size = 0`, `deflate_on_oom = true`, `free_page_reporting = true`
+/// so the guest keeps 100% of its configured RAM at boot while continuously
+/// returning freed pages to the host via `madvise(MADV_DONTNEED)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtioMemoryBalloonDevice {
     pub(crate) size: u64,

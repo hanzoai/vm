@@ -17,6 +17,8 @@
 mod inodes;
 mod ops;
 #[cfg(test)]
+mod reclaim_tests;
+#[cfg(test)]
 mod tests;
 mod volume;
 mod wire;
@@ -33,8 +35,42 @@ use vm_proto::owner::Owner;
 use super::devices::{
     avail_idx, avail_ring_entry, write_used, IrqState, VirtioBackend, VirtioQueueState,
 };
-use inodes::{os, InodeTable};
+use inodes::{os, InodeTable, DEFAULT_MAX_HELD_FDS, DEFAULT_MAX_INODES};
 use wire::*;
+
+const DEFAULT_MAX_OPEN_FDS: usize = 4096;
+
+/// Bounds for host file descriptors and cached inode state in `VirtioFsBackend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioFsLimits {
+    /// Maximum number of live OS file descriptors in the open-handle LRU.
+    pub max_open_fds: usize,
+    /// Maximum number of `O_PATH` FDs pinned for unlinked inodes awaiting `FUSE_FORGET`.
+    pub max_held_fds: usize,
+    /// Soft inode-table ceiling triggering idle inode reclamation.
+    pub max_inodes: usize,
+}
+
+impl Default for VirtioFsLimits {
+    fn default() -> Self {
+        VirtioFsLimits {
+            max_open_fds: DEFAULT_MAX_OPEN_FDS,
+            max_held_fds: DEFAULT_MAX_HELD_FDS,
+            max_inodes: DEFAULT_MAX_INODES,
+        }
+    }
+}
+
+/// Live resource accounting for a `VirtioFsBackend` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioFsStats {
+    pub inodes: usize,
+    pub held_fds: usize,
+    pub open_fds: usize,
+    pub passivated_fhs: usize,
+    pub evicted_open_fds: u64,
+    pub evicted_held_fds: u64,
+}
 
 // ===========================================================================
 // Virtio descriptor chain helper (read chain addresses + lengths)
@@ -252,34 +288,133 @@ impl<'a> ResponseWriter<'a> {
 }
 
 // ===========================================================================
-// File handle table (fh -> File)
+// Bounded open-FD LRU table (fh -> OpenHandle)
 // ===========================================================================
 
+struct OpenHandle {
+    nodeid: u64,
+    /// Host open flags (with `O_TRUNC` stripped so transparent reopen never truncates).
+    flags: i32,
+    is_dir: bool,
+    /// `None` when passivated by LRU eviction; transparently reopened on next I/O.
+    file: Option<std::fs::File>,
+    last_used: u64,
+}
+
 struct FhTable {
-    files: HashMap<u64, std::fs::File>,
+    handles: HashMap<u64, OpenHandle>,
     next: AtomicU64,
+    max_open_fds: usize,
+    active_fds: usize,
+    clock: u64,
+    evicted_open_fds: u64,
 }
 
 impl FhTable {
-    fn new() -> Self {
+    fn new(max_open_fds: usize) -> Self {
         FhTable {
-            files: HashMap::new(),
+            handles: HashMap::new(),
             next: AtomicU64::new(1),
+            max_open_fds: max_open_fds.max(1),
+            active_fds: 0,
+            clock: 0,
+            evicted_open_fds: 0,
         }
     }
 
-    fn insert(&mut self, file: std::fs::File) -> u64 {
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Ensure at least one FD slot is free below `max_open_fds` by passivating
+    /// the least-recently-used named regular-file handle (never directory cursors
+    /// or unlinked open files). Returns `EMFILE` if every slot is pinned.
+    fn reserve_fd(&mut self, inodes: &InodeTable, keep_fh: Option<u64>) -> std::io::Result<()> {
+        while self.active_fds >= self.max_open_fds {
+            let victim = self
+                .handles
+                .iter()
+                .filter(|(&fh, h)| {
+                    Some(fh) != keep_fh
+                        && !h.is_dir
+                        && h.file.is_some()
+                        && inodes.is_named(h.nodeid)
+                })
+                .min_by_key(|(_, h)| h.last_used)
+                .map(|(&fh, _)| fh);
+            let Some(victim_fh) = victim else {
+                return Err(os(libc::EMFILE));
+            };
+            if let Some(h) = self.handles.get_mut(&victim_fh) {
+                if h.file.take().is_some() {
+                    self.active_fds = self.active_fds.saturating_sub(1);
+                    self.evicted_open_fds += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, nodeid: u64, flags: i32, is_dir: bool, file: std::fs::File) -> u64 {
         let fh = self.next.fetch_add(1, Ordering::Relaxed);
-        self.files.insert(fh, file);
+        let now = self.tick();
+        self.handles.insert(
+            fh,
+            OpenHandle {
+                nodeid,
+                flags: flags & !libc::O_TRUNC,
+                is_dir,
+                file: Some(file),
+                last_used: now,
+            },
+        );
+        self.active_fds += 1;
         fh
     }
 
-    fn get(&self, fh: u64) -> Option<&std::fs::File> {
-        self.files.get(&fh)
+    /// Borrow the live OS `File` for `fh`, transparently reopening a passivated
+    /// regular file if it was evicted under FD pressure.
+    fn get_or_reopen(
+        &mut self,
+        fh: u64,
+        inodes: &mut InodeTable,
+    ) -> std::io::Result<&std::fs::File> {
+        let (needs_reopen, nodeid, flags) = match self.handles.get(&fh) {
+            Some(h) => (h.file.is_none(), h.nodeid, h.flags),
+            None => return Err(os(libc::EBADF)),
+        };
+        if needs_reopen {
+            self.reserve_fd(inodes, Some(fh))?;
+            let node = inodes.node(nodeid)?;
+            let reopened = ops::open_regular(&node, flags as u32)?;
+            if let Some(h) = self.handles.get_mut(&fh) {
+                h.file = Some(reopened);
+                self.active_fds += 1;
+            }
+        }
+        let now = self.tick();
+        let h = self.handles.get_mut(&fh).ok_or_else(|| os(libc::EBADF))?;
+        h.last_used = now;
+        h.file.as_ref().ok_or_else(|| os(libc::EBADF))
     }
 
     fn remove(&mut self, fh: u64) {
-        self.files.remove(&fh);
+        if let Some(h) = self.handles.remove(&fh) {
+            if h.file.is_some() {
+                self.active_fds = self.active_fds.saturating_sub(1);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.handles.clear();
+        self.active_fds = 0;
+    }
+
+    fn stats(&self) -> (usize, usize, u64) {
+        let passivated = self.handles.len().saturating_sub(self.active_fds);
+        (self.active_fds, passivated, self.evicted_open_fds)
     }
 }
 
@@ -305,6 +440,7 @@ enum Files {
 }
 
 /// A host directory: which file each nodeid stands for, and the open files.
+/// Lock ordering: ALWAYS acquire `inodes` before `fhs` when both are needed.
 struct Dir {
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
@@ -316,13 +452,29 @@ impl VirtioFsBackend {
     /// A share of `host_path`: a directory, or `vfs+unix:<socket>` for a Volume
     /// (`vm_proto::volume`), whose server must be listening.
     pub fn new(tag: &str, host_path: &str, read_only: bool, owner: Owner) -> std::io::Result<Self> {
+        Self::with_limits(tag, host_path, read_only, owner, VirtioFsLimits::default())
+    }
+
+    pub fn with_limits(
+        tag: &str,
+        host_path: &str,
+        read_only: bool,
+        owner: Owner,
+        limits: VirtioFsLimits,
+    ) -> std::io::Result<Self> {
         let files = match vm_proto::volume::socket(host_path) {
             Some(socket) => Files::Volume(volume::Peer::connect(socket, read_only, owner)?),
             None => {
                 let canon = std::fs::canonicalize(host_path)?;
+                let inodes = InodeTable::with_limits(
+                    &canon,
+                    read_only,
+                    limits.max_held_fds,
+                    limits.max_inodes,
+                )?;
                 Files::Dir(Dir {
-                    inodes: Arc::new(Mutex::new(InodeTable::new(&canon, read_only)?)),
-                    fhs: Arc::new(Mutex::new(FhTable::new())),
+                    inodes: Arc::new(Mutex::new(inodes)),
+                    fhs: Arc::new(Mutex::new(FhTable::new(limits.max_open_fds))),
                     owner,
                 })
             }
@@ -331,6 +483,33 @@ impl VirtioFsBackend {
             tag: tag.to_string(),
             files,
         })
+    }
+
+    pub fn stats(&self) -> VirtioFsStats {
+        match &self.files {
+            Files::Dir(dir) => {
+                let inodes = dir.inodes.lock().unwrap();
+                let fhs = dir.fhs.lock().unwrap();
+                let (inode_count, held_fds, evicted_held_fds) = inodes.stats();
+                let (open_fds, passivated_fhs, evicted_open_fds) = fhs.stats();
+                VirtioFsStats {
+                    inodes: inode_count,
+                    held_fds,
+                    open_fds,
+                    passivated_fhs,
+                    evicted_open_fds,
+                    evicted_held_fds,
+                }
+            }
+            Files::Volume(_) => VirtioFsStats {
+                inodes: 0,
+                held_fds: 0,
+                open_fds: 0,
+                passivated_fhs: 0,
+                evicted_open_fds: 0,
+                evicted_held_fds: 0,
+            },
+        }
     }
 
     /// Answer one request; the length of the answer written, 0 for none.
@@ -426,8 +605,9 @@ impl VirtioBackend for VirtioFsBackend {
     fn reset(&mut self) {
         match &self.files {
             Files::Dir(dir) => {
-                dir.fhs.lock().unwrap().files.clear();
-                if let Err(e) = dir.inodes.lock().unwrap().reset() {
+                let mut inodes = dir.inodes.lock().unwrap();
+                dir.fhs.lock().unwrap().clear();
+                if let Err(e) = inodes.reset() {
                     eprintln!("virtio-fs {}: reset: {e}", self.tag);
                 }
             }

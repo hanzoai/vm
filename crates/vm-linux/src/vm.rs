@@ -62,6 +62,11 @@ impl VirtualMachine {
             has_vsock: inner.has_socket,
             mounts: inner.mounts.clone(),
             nested_virt: inner.nested_virt,
+            balloon: inner.balloon.as_ref().map(|b| kvm::balloon::BalloonConfig {
+                size_bytes: b.size(),
+                deflate_on_oom: b.deflate_on_oom(),
+                free_page_reporting: b.free_page_reporting(),
+            }),
         };
 
         VirtualMachine {

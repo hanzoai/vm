@@ -1,3 +1,4 @@
+pub mod balloon;
 pub mod devices;
 pub mod layout;
 pub mod snapshot;
@@ -82,6 +83,8 @@ pub struct VmCreateConfig {
     /// Expose hardware virtualization (VMX/SVM) to the guest. x86_64 only.
     #[allow(dead_code)]
     pub nested_virt: bool,
+    /// Optional virtio-balloon device for `MADV_DONTNEED` free-page reclaim.
+    pub balloon: Option<balloon::BalloonConfig>,
 }
 
 impl KvmVm {
@@ -152,6 +155,7 @@ impl KvmVm {
                 .map(|m| (m.tag, m.host_path, m.read_only))
                 .collect(),
             nested_virt: snap_cfg.nested_virt,
+            balloon: None,
         };
 
         let mut vm = Self::setup_shell(create_config)?;
@@ -272,6 +276,11 @@ impl KvmVm {
                 },
             )?;
             backends.push(Box::new(fs));
+        }
+
+        // Virtio memory balloon (free-page reporting + inflate/deflate MADV_DONTNEED reclaim)
+        if let Some(balloon_cfg) = config.balloon {
+            backends.push(Box::new(balloon::BalloonBackend::new(balloon_cfg)));
         }
 
         let mac = config

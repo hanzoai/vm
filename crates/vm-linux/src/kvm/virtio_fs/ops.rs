@@ -106,12 +106,13 @@ fn give_entry(
 ) -> Result<u32> {
     let meta = at(dir, name)?.metadata()?;
     let id = inodes.intern(parent, name, &meta);
+    inodes.reclaim_if_over_cap();
     give(writer, &entry(id, &meta, owner)).inspect_err(|_| inodes.forget(id, 1))
 }
 
 /// Open the regular file behind an `O_PATH` handle. The guest opens pipes, sockets and
 /// devices by itself; opening one here could block the whole VM.
-fn open_regular(node: &File, flags: u32) -> Result<File> {
+pub(super) fn open_regular(node: &File, flags: u32) -> Result<File> {
     let kind = node.metadata()?.file_type();
     if !kind.is_file() {
         return Err(os(if kind.is_symlink() {
@@ -204,12 +205,14 @@ impl Dir {
         writer: &mut ResponseWriter,
     ) -> Result<u32> {
         let req: FuseGetattrIn = take(reader)?;
+        let mut inodes = self.inodes.lock().unwrap();
         if req.getattr_flags & FUSE_GETATTR_FH != 0 {
-            if let Some(file) = self.fhs.lock().unwrap().get(req.fh) {
+            let mut fhs = self.fhs.lock().unwrap();
+            if let Ok(file) = fhs.get_or_reopen(req.fh, &mut inodes) {
                 return give(writer, &attr_out(&file.metadata()?, self.owner));
             }
         }
-        let node = self.inodes.lock().unwrap().node(nodeid)?;
+        let node = inodes.node(nodeid)?;
         give(writer, &attr_out(&node.metadata()?, self.owner))
     }
 
@@ -221,7 +224,7 @@ impl Dir {
     ) -> Result<u32> {
         let req: FuseSetattrIn = take(reader)?;
         let has = |bits: u32| req.valid & bits != 0;
-        let inodes = self.inodes.lock().unwrap();
+        let mut inodes = self.inodes.lock().unwrap();
         inodes.writable()?;
         let node = inodes.node(nodeid)?;
         let path = handle_path(&node);
@@ -256,11 +259,16 @@ impl Dir {
         }
         if has(FATTR_SIZE) {
             let size = req.size as libc::off_t;
-            let fhs = self.fhs.lock().unwrap();
-            check(match fhs.get(req.fh).filter(|_| has(FATTR_FH)) {
-                Some(file) => unsafe { libc::ftruncate(file.as_raw_fd(), size) },
-                None => unsafe { libc::truncate(path.as_ptr(), size) },
-            })?;
+            let mut fhs = self.fhs.lock().unwrap();
+            let rc = if has(FATTR_FH) {
+                match fhs.get_or_reopen(req.fh, &mut inodes) {
+                    Ok(file) => unsafe { libc::ftruncate(file.as_raw_fd(), size) },
+                    Err(_) => unsafe { libc::truncate(path.as_ptr(), size) },
+                }
+            } else {
+                unsafe { libc::truncate(path.as_ptr(), size) }
+            };
+            check(rc)?;
         }
         if has(FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW) {
             let times = [
@@ -423,9 +431,13 @@ impl Dir {
     }
 
     pub(super) fn op_opendir(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
-        let node = self.inodes.lock().unwrap().node(nodeid)?;
-        let dir = reopen(&node, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let fh = self.fhs.lock().unwrap().insert(dir);
+        let mut inodes = self.inodes.lock().unwrap();
+        let mut fhs = self.fhs.lock().unwrap();
+        fhs.reserve_fd(&inodes, None)?;
+        let node = inodes.node(nodeid)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        let dir = reopen(&node, flags)?;
+        let fh = fhs.insert(nodeid, flags, true, dir);
         give(writer, &open_out(fh))
     }
 
@@ -442,8 +454,9 @@ impl Dir {
         const NAME: usize = 19;
 
         let req: FuseReadIn = take(reader)?;
-        let fhs = self.fhs.lock().unwrap();
-        let dir = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let mut inodes = self.inodes.lock().unwrap();
+        let mut fhs = self.fhs.lock().unwrap();
+        let dir = fhs.get_or_reopen(req.fh, &mut inodes)?;
         if unsafe { libc::lseek(dir.as_raw_fd(), req.offset as libc::off_t, libc::SEEK_SET) } < 0 {
             return Err(Error::last_os_error());
         }
@@ -464,7 +477,6 @@ impl Dir {
         }
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
 
-        let mut inodes = self.inodes.lock().unwrap();
         let mut written = 0;
         let mut pos = 0;
         while pos < bytes.len() {
@@ -521,12 +533,15 @@ impl Dir {
     ) -> Result<u32> {
         let req: FuseOpenIn = take(reader)?;
         let changes = libc::O_WRONLY | libc::O_RDWR | libc::O_APPEND | libc::O_TRUNC;
-        let inodes = self.inodes.lock().unwrap();
+        let mut inodes = self.inodes.lock().unwrap();
         if req.flags as i32 & changes != 0 {
             inodes.writable()?;
         }
-        let file = open_regular(&inodes.node(nodeid)?, req.flags)?;
-        let fh = self.fhs.lock().unwrap().insert(file);
+        let mut fhs = self.fhs.lock().unwrap();
+        fhs.reserve_fd(&inodes, None)?;
+        let node = inodes.node(nodeid)?;
+        let file = open_regular(&node, req.flags)?;
+        let fh = fhs.insert(nodeid, req.flags as i32 & !GUEST_ONLY, false, file);
         give(writer, &open_out(fh))
     }
 
@@ -540,6 +555,8 @@ impl Dir {
         let name = take_name(reader)?;
         let mut inodes = self.inodes.lock().unwrap();
         inodes.writable()?;
+        let mut fhs = self.fhs.lock().unwrap();
+        fhs.reserve_fd(&inodes, None)?;
         let dir = inodes.node(parent)?;
         let made = own(unsafe {
             libc::openat(
@@ -560,7 +577,8 @@ impl Dir {
         };
         let meta = file.metadata()?;
         let id = inodes.intern(parent, &name, &meta);
-        let fh = self.fhs.lock().unwrap().insert(file);
+        inodes.reclaim_if_over_cap();
+        let fh = fhs.insert(id, req.flags as i32 & !GUEST_ONLY, false, file);
         Ok(give(writer, &entry(id, &meta, self.owner))? + give(writer, &open_out(fh))?)
     }
 
@@ -570,8 +588,9 @@ impl Dir {
         writer: &mut ResponseWriter,
     ) -> Result<u32> {
         let req: FuseReadIn = take(reader)?;
-        let fhs = self.fhs.lock().unwrap();
-        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let mut inodes = self.inodes.lock().unwrap();
+        let mut fhs = self.fhs.lock().unwrap();
+        let file = fhs.get_or_reopen(req.fh, &mut inodes)?;
         let mut buf = vec![0u8; req.size.min(writer.capacity()) as usize];
         let n = unsafe {
             libc::pread(
@@ -593,12 +612,13 @@ impl Dir {
         writer: &mut ResponseWriter,
     ) -> Result<u32> {
         let req: FuseWriteIn = take(reader)?;
-        self.inodes.lock().unwrap().writable()?;
+        let mut inodes = self.inodes.lock().unwrap();
+        inodes.writable()?;
         let data = reader
             .read_vec(req.size as usize)
             .ok_or_else(|| os(libc::EIO))?;
-        let fhs = self.fhs.lock().unwrap();
-        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let mut fhs = self.fhs.lock().unwrap();
+        let file = fhs.get_or_reopen(req.fh, &mut inodes)?;
         let n = unsafe {
             libc::pwrite(
                 file.as_raw_fd(),
@@ -627,8 +647,9 @@ impl Dir {
 
     pub(super) fn op_fsync(&self, reader: &mut RequestReader) -> Result<u32> {
         let req: FuseFsyncIn = take(reader)?;
-        let fhs = self.fhs.lock().unwrap();
-        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let mut inodes = self.inodes.lock().unwrap();
+        let mut fhs = self.fhs.lock().unwrap();
+        let file = fhs.get_or_reopen(req.fh, &mut inodes)?;
         if req.fsync_flags & FUSE_FSYNC_FDATASYNC != 0 {
             file.sync_data()?;
         } else {
@@ -639,9 +660,10 @@ impl Dir {
 
     pub(super) fn op_fallocate(&self, reader: &mut RequestReader) -> Result<u32> {
         let req: FuseFallocateIn = take(reader)?;
-        self.inodes.lock().unwrap().writable()?;
-        let fhs = self.fhs.lock().unwrap();
-        let file = fhs.get(req.fh).ok_or_else(|| os(libc::EBADF))?;
+        let mut inodes = self.inodes.lock().unwrap();
+        inodes.writable()?;
+        let mut fhs = self.fhs.lock().unwrap();
+        let file = fhs.get_or_reopen(req.fh, &mut inodes)?;
         check(unsafe {
             libc::fallocate(
                 file.as_raw_fd(),
