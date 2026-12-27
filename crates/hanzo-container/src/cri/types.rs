@@ -245,9 +245,21 @@ pub struct CriMount {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CriLinuxContainerSecurityContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_user: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_group: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_groups: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CriLinuxContainerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<CriLinuxResources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_context: Option<Box<CriLinuxContainerSecurityContext>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

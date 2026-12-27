@@ -27,7 +27,7 @@ pub use cri::{
     CriContainerStatusResult, CriCreateContainerResult, CriExecSyncResult,
     CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter, CriImageFsInfoResult,
     CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
-    CriLinuxPodSandboxConfig, CriLinuxResources, CriListContainersResult, CriListImagesResult,
+    CriLinuxContainerSecurityContext, CriLinuxPodSandboxConfig, CriLinuxResources, CriListContainersResult, CriListImagesResult,
     CriListPodSandboxResult, CriMount, CriPodSandbox, CriPodSandboxConfig, CriPodSandboxFilter,
     CriPodSandboxMetadata, CriPodSandboxNetworkStatus, CriPodSandboxState, CriPodSandboxStatus,
     CriPodSandboxStatusResult, CriPullImageResult, CriRunPodSandboxResult, CriRuntimeCondition,

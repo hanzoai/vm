@@ -37,8 +37,9 @@ HOSTNAME_VAL="$3"
 UID_VAL="$4"
 GID_VAL="$5"
 EXTRA_GIDS="$6"
-NMOUNTS="$7"
-shift 7
+HC_BIN="$7"
+NMOUNTS="$8"
+shift 8
 
 mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
 mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
@@ -76,6 +77,9 @@ while [ "$i" -lt "$NMOUNTS" ]; do
     mkdir -p "$(dirname "$TARGET")"
     [ -e "$TARGET" ] || : > "$TARGET"
     mount --bind "$SRC" "$TARGET"
+  else
+    echo "hanzo-container: bind mount source missing: $SRC -> $DST" >&2
+    exit 1
   fi
   if [ "$RO" = "1" ] && [ -e "$TARGET" ]; then
     mount -o remount,bind,ro "$TARGET" 2>/dev/null || true
@@ -93,6 +97,9 @@ fi
 UNSHARE_BIN="$(command -v unshare)"
 CHROOT_BIN="$(command -v chroot || true)"
 export PATH="$CTR_PATH"
+if [ -n "$HC_BIN" ] && [ -x "$HC_BIN" ]; then
+  exec "$HC_BIN" __chroot-exec "$ROOTFS" "$CWD" "$UID_VAL" "$GID_VAL" "$EXTRA_GIDS" -- "$@"
+fi
 if [ "$UID_VAL" != "0" ] || [ "$GID_VAL" != "0" ]; then
   if [ -n "$CHROOT_BIN" ]; then
     if [ "$EXTRA_GIDS" != "-" ]; then
@@ -503,6 +510,10 @@ impl MicroVmInstance for LinuxSandboxInstance {
         };
 
         let (uid_arg, gid_arg, groups_arg) = format_user_spec(&process.user);
+        let hc_bin = std::env::current_exe()
+            .ok()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("hanzo-container"))
+            .unwrap_or_default();
         cmd.args([
             "--mount",
             "--pid",
@@ -524,6 +535,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
         .arg(uid_arg)
         .arg(gid_arg)
         .arg(groups_arg)
+        .arg(&hc_bin)
         .arg(process.mounts.len().to_string());
 
         for m in &process.mounts {
@@ -744,5 +756,12 @@ mod tests {
         assert!(lines[0].ends_with(" stdout F hello world"), "{}", lines[0]);
         assert!(lines[1].ends_with(" stdout F second line"), "{}", lines[1]);
         assert!(lines[2].ends_with(" stderr F warn msg"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn bootstrap_script_fails_closed_on_missing_bind_mount() {
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("bind mount source missing"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("exit 1"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("__chroot-exec"));
     }
 }

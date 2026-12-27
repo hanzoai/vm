@@ -2116,13 +2116,40 @@ fn decode_cri_mount(r: &mut BinReader<'_>) -> io::Result<CriMount> {
     })
 }
 
+fn encode_cri_linux_container_security_context(
+    v: &CriLinuxContainerSecurityContext,
+    w: &mut BinWriter,
+) {
+    write_opt(w, &v.run_as_user, |u, w| w.i64(*u));
+    write_opt(w, &v.run_as_group, |g, w| w.i64(*g));
+    write_vec(w, &v.supplemental_groups, |g, w| w.i64(*g));
+}
+
+fn decode_cri_linux_container_security_context(
+    r: &mut BinReader<'_>,
+) -> io::Result<CriLinuxContainerSecurityContext> {
+    Ok(CriLinuxContainerSecurityContext {
+        run_as_user: read_opt(r, |r| r.i64())?,
+        run_as_group: read_opt(r, |r| r.i64())?,
+        supplemental_groups: read_vec(r, 8, |r| r.i64())?,
+    })
+}
+
 fn encode_cri_linux_container_config(v: &CriLinuxContainerConfig, w: &mut BinWriter) {
     write_opt(w, &v.resources, encode_cri_linux_resources);
+    match v.security_context.as_deref() {
+        Some(sc) => {
+            w.u8(1);
+            encode_cri_linux_container_security_context(sc, w);
+        }
+        None => w.u8(0),
+    }
 }
 
 fn decode_cri_linux_container_config(r: &mut BinReader<'_>) -> io::Result<CriLinuxContainerConfig> {
     Ok(CriLinuxContainerConfig {
         resources: read_opt(r, decode_cri_linux_resources)?,
+        security_context: read_opt(r, decode_cri_linux_container_security_context)?.map(Box::new),
     })
 }
 
@@ -4479,5 +4506,60 @@ mod tests {
         );
         drop(idle_client);
         drop(control_client);
+    }
+
+    #[test]
+    fn zap1_cri_linux_container_security_context_round_trip() {
+        let req = TaskRpcRequest::CriCreateContainer {
+            pod_sandbox_id: "sb-1".into(),
+            config: CriContainerConfig {
+                metadata: CriContainerMetadata {
+                    name: "sql".into(),
+                    attempt: 0,
+                },
+                image: CriImageSpec {
+                    image: "oci.hanzo.ai/hanzoai/sql:19.0.3".into(),
+                    annotations: BTreeMap::new(),
+                },
+                linux: Some(CriLinuxContainerConfig {
+                    resources: None,
+                    security_context: Some(Box::new(CriLinuxContainerSecurityContext {
+                        run_as_user: Some(1000),
+                        run_as_group: Some(1000),
+                        supplemental_groups: vec![1000, 2000],
+                    })),
+                }),
+                ..Default::default()
+            },
+            sandbox_config: None,
+        };
+        let mut wire = Vec::new();
+        write_zap_request_frame(&mut wire, ZAP_UNIX_TRANSPORT, 7, &req).unwrap();
+        let (_hdr, decoded) = read_zap_request_frame(&mut Cursor::new(wire), ZAP_UNIX_TRANSPORT)
+            .unwrap()
+            .unwrap();
+        match decoded {
+            TaskRpcRequest::CriCreateContainer {
+                pod_sandbox_id,
+                config,
+                ..
+            } => {
+                assert_eq!(pod_sandbox_id, "sb-1");
+                let sc = config
+                    .linux
+                    .as_ref()
+                    .and_then(|l| l.security_context.as_deref())
+                    .expect("missing security_context");
+                assert_eq!(
+                    sc,
+                    &CriLinuxContainerSecurityContext {
+                        run_as_user: Some(1000),
+                        run_as_group: Some(1000),
+                        supplemental_groups: vec![1000, 2000],
+                    }
+                );
+            }
+            other => panic!("unexpected decoded request: {other:?}"),
+        }
     }
 }

@@ -157,9 +157,29 @@ pub(crate) fn build_container_oci_spec(
         "/".to_string()
     };
 
-    let user = image_cfg
+    let mut user = image_cfg
         .map(|c| parse_oci_user(&c.user))
         .unwrap_or_default();
+    if let Some(sc) = config
+        .linux
+        .as_ref()
+        .and_then(|l| l.security_context.as_ref())
+    {
+        if let Some(uid) = sc.run_as_user.filter(|&u| u >= 0) {
+            user.uid = uid as u32;
+        }
+        if let Some(gid) = sc.run_as_group.filter(|&g| g >= 0) {
+            user.gid = gid as u32;
+        }
+        for &g in &sc.supplemental_groups {
+            if g >= 0 {
+                let g_u32 = g as u32;
+                if !user.additional_gids.contains(&g_u32) {
+                    user.additional_gids.push(g_u32);
+                }
+            }
+        }
+    }
 
     let mounts: Vec<OciMount> = config
         .mounts
@@ -296,4 +316,34 @@ pub(crate) fn labels_match(
     selector: &BTreeMap<String, String>,
 ) -> bool {
     selector.iter().all(|(k, v)| labels.get(k) == Some(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cri::types::{CriLinuxContainerConfig, CriLinuxContainerSecurityContext};
+
+    #[test]
+    fn security_context_overrides_image_user() {
+        let cfg = CriContainerConfig {
+            linux: Some(CriLinuxContainerConfig {
+                resources: None,
+                security_context: Some(Box::new(CriLinuxContainerSecurityContext {
+                    run_as_user: Some(1000),
+                    run_as_group: Some(1000),
+                    supplemental_groups: vec![1000, 2000],
+                })),
+            }),
+            ..Default::default()
+        };
+        let img = OciImageConfig {
+            user: "0:0".into(),
+            ..Default::default()
+        };
+        let spec = build_container_oci_spec("sb", Some("uid"), "sql", &cfg, Some(&img));
+        let user = spec.process.unwrap().user;
+        assert_eq!(user.uid, 1000);
+        assert_eq!(user.gid, 1000);
+        assert_eq!(user.additional_gids, vec![1000, 2000]);
+    }
 }

@@ -278,6 +278,7 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
                         memory_limit_in_bytes: 256 * 1024 * 1024,
                         ..Default::default()
                     }),
+                    security_context: None,
                 }),
                 ..Default::default()
             },

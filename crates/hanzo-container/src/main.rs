@@ -119,6 +119,17 @@ enum Commands {
         /// Path to OCI bundle directory (overrides --bundle).
         bundle_path: Option<PathBuf>,
     },
+    /// Internal safe chroot + chdir + uid/gid/groups exec trampoline (zero unsafe).
+    #[command(name = "__chroot-exec", hide = true)]
+    ChrootExec {
+        rootfs: PathBuf,
+        cwd: String,
+        uid: u32,
+        gid: u32,
+        extra_gids: String,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -131,6 +142,18 @@ fn main() -> Result<()> {
             hanzo_container::RUNTIME_TYPE
         );
         return Ok(());
+    }
+
+    if let Some(Commands::ChrootExec {
+        ref rootfs,
+        ref cwd,
+        uid,
+        gid,
+        ref extra_gids,
+        ref argv,
+    }) = cli.command
+    {
+        return cmd_chroot_exec(rootfs, cwd, uid, gid, extra_gids, argv);
     }
 
     let filter = if cli.debug { "debug" } else { "warn" };
@@ -185,6 +208,7 @@ fn main() -> Result<()> {
             let report = run_benchmark(iterations.max(1))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Some(Commands::ChrootExec { .. }) => unreachable!("handled before tracing init"),
         None => {
             // Default containerd runtime v2 invocation without subcommand enters serve mode
             // when `--id` is set, otherwise prints usage guidance.
@@ -199,6 +223,67 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn set_supplementary_groups(gids: &[u32]) -> std::io::Result<()> {
+    let (len, ptr) = if gids.is_empty() {
+        (0, std::ptr::null())
+    } else {
+        (gids.len(), gids.as_ptr())
+    };
+    // SAFETY: single-threaded __chroot-exec trampoline; ptr is valid for len gid_t items (or null when len == 0).
+    let rc = unsafe { libc::setgroups(len as _, ptr) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cmd_chroot_exec(
+    rootfs: &std::path::Path,
+    cwd: &str,
+    uid: u32,
+    gid: u32,
+    extra_gids: &str,
+    argv: &[String],
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::chroot;
+        use std::os::unix::process::CommandExt;
+
+        let program = argv.first().context("__chroot-exec requires argv")?;
+        chroot(rootfs).with_context(|| format!("chroot {}", rootfs.display()))?;
+        let target_cwd = if cwd.is_empty() { "/" } else { cwd };
+        std::env::set_current_dir(target_cwd)
+            .or_else(|_| std::env::set_current_dir("/"))
+            .with_context(|| format!("chdir {target_cwd}"))?;
+
+        let mut cmd = Command::new(program);
+        cmd.args(&argv[1..]);
+
+        let parsed_gids: Vec<u32> = if extra_gids == "-" || extra_gids.trim().is_empty() {
+            Vec::new()
+        } else {
+            extra_gids
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect()
+        };
+        if uid != 0 || gid != 0 || !parsed_gids.is_empty() {
+            set_supplementary_groups(&parsed_gids).context("setgroups")?;
+            cmd.uid(uid).gid(gid);
+        }
+        let err = cmd.exec();
+        bail!("exec {:?} failed: {err}", program);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (rootfs, cwd, uid, gid, extra_gids, argv);
+        bail!("__chroot-exec is only supported on Unix");
+    }
 }
 
 fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
