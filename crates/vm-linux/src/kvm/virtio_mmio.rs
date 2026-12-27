@@ -7,6 +7,7 @@
 
 use std::os::fd::RawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -58,6 +59,7 @@ struct State {
     mmio_base: u64,
     irq: u32,
     irq_state: Arc<IrqState>,
+    kick: Arc<Kick>,
     registered_ioeventfds: Vec<(u32, RawFd)>,
     dev_features_sel: u32,
     drv_features: u64,
@@ -68,36 +70,106 @@ struct State {
 }
 
 /// Queues the guest has notified and the device thread has not looked at yet.
-#[derive(Default)]
+/// Uses an `eventfd` so KVM can ring the worker doorbell directly via
+/// `KVM_IOEVENTFD` without bouncing through userspace `MMIO_WRITE` exits.
 struct Kick {
-    pending: Mutex<Pending>,
-    wake: Condvar,
-}
-
-#[derive(Default)]
-struct Pending {
-    queues: u64,
-    stop: bool,
+    efd: RawFd,
+    pending: AtomicU64,
+    ioeventfd_mask: AtomicU64,
+    stop: AtomicBool,
+    fallback_pending: Mutex<(u64, bool)>,
+    fallback_wake: Condvar,
 }
 
 impl Kick {
+    fn new() -> Self {
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        Self {
+            efd,
+            pending: AtomicU64::new(0),
+            ioeventfd_mask: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            fallback_pending: Mutex::new((0, false)),
+            fallback_wake: Condvar::new(),
+        }
+    }
+
+    fn signal_efd(&self) {
+        let one: u64 = 1;
+        loop {
+            let rc = unsafe { libc::write(self.efd, (&raw const one).cast(), 8) };
+            if rc >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
     fn notify(&self, queue: u32) {
-        lock(&self.pending).queues |= 1u64.checked_shl(queue).unwrap_or(0);
-        self.wake.notify_one();
+        let bit = 1u64.checked_shl(queue).unwrap_or(0);
+        if self.efd >= 0 {
+            self.pending.fetch_or(bit, Ordering::Release);
+            self.signal_efd();
+        } else {
+            lock(&self.fallback_pending).0 |= bit;
+            self.fallback_wake.notify_one();
+        }
     }
 
     fn stop(&self) {
-        lock(&self.pending).stop = true;
-        self.wake.notify_one();
+        if self.efd >= 0 {
+            self.stop.store(true, Ordering::Release);
+            self.signal_efd();
+        } else {
+            lock(&self.fallback_pending).1 = true;
+            self.fallback_wake.notify_one();
+        }
     }
 
     /// The queues notified since the last call; `None` once stopped.
     fn wait(&self) -> Option<u64> {
+        if self.efd >= 0 {
+            loop {
+                if self.stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mut val: u64 = 0;
+                let rc = unsafe { libc::read(self.efd, (&raw mut val).cast(), 8) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return None;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                let bits = self.pending.swap(0, Ordering::AcqRel)
+                    | self.ioeventfd_mask.load(Ordering::Acquire);
+                if bits != 0 {
+                    return Some(bits);
+                }
+            }
+        }
         let mut p = self
-            .wake
-            .wait_while(lock(&self.pending), |p| p.queues == 0 && !p.stop)
+            .fallback_wake
+            .wait_while(lock(&self.fallback_pending), |p| p.0 == 0 && !p.1)
             .unwrap_or_else(PoisonError::into_inner);
-        (!p.stop).then(|| std::mem::take(&mut p.queues))
+        (!p.1).then(|| std::mem::take(&mut p.0))
+    }
+}
+
+impl Drop for Kick {
+    fn drop(&mut self) {
+        if self.efd >= 0 {
+            unsafe {
+                libc::close(self.efd);
+            }
+        }
     }
 }
 
@@ -123,6 +195,7 @@ impl VirtioMmioDevice {
         mem: GuestMemoryMmap,
     ) -> std::io::Result<Self> {
         let irq_state = Arc::new(IrqState::new());
+        let kick = Arc::new(Kick::new());
         let state = Arc::new(Mutex::new(State {
             queues: fresh_queues(&*backend),
             backend,
@@ -131,6 +204,7 @@ impl VirtioMmioDevice {
             mmio_base,
             irq,
             irq_state: irq_state.clone(),
+            kick: kick.clone(),
             registered_ioeventfds: Vec::new(),
             dev_features_sel: 0,
             drv_features: 0,
@@ -139,7 +213,6 @@ impl VirtioMmioDevice {
             status: 0,
             activated: false,
         }));
-        let kick = Arc::new(Kick::default());
         let worker = std::thread::Builder::new()
             .name(format!("virtio-{}", irq & 0xffff))
             .spawn({
@@ -358,14 +431,27 @@ impl State {
     fn register_ioeventfds(&mut self) {
         self.unregister_ioeventfds();
         let notify_addr = self.mmio_base + VIRTIO_MMIO_QUEUE_NOTIFY;
-        for (qidx, fd) in self.backend.ioeventfd_queues() {
-            if ioeventfd_ctl(&self.vm_fd, notify_addr, qidx, fd, true) {
-                self.registered_ioeventfds.push((qidx, fd));
+        let backend_fds = self.backend.ioeventfd_queues();
+        if !backend_fds.is_empty() {
+            for (qidx, fd) in backend_fds {
+                if ioeventfd_ctl(&self.vm_fd, notify_addr, qidx, fd, true) {
+                    self.registered_ioeventfds.push((qidx, fd));
+                }
             }
+        } else if self.kick.efd >= 0 && self.queues.len() <= 8 {
+            let mut mask = 0u64;
+            for qidx in 0..self.queues.len() as u32 {
+                if ioeventfd_ctl(&self.vm_fd, notify_addr, qidx, self.kick.efd, true) {
+                    self.registered_ioeventfds.push((qidx, self.kick.efd));
+                    mask |= 1u64 << qidx;
+                }
+            }
+            self.kick.ioeventfd_mask.store(mask, Ordering::Release);
         }
     }
 
     fn unregister_ioeventfds(&mut self) {
+        self.kick.ioeventfd_mask.store(0, Ordering::Release);
         let notify_addr = self.mmio_base + VIRTIO_MMIO_QUEUE_NOTIFY;
         for (qidx, fd) in self.registered_ioeventfds.drain(..) {
             ioeventfd_ctl(&self.vm_fd, notify_addr, qidx, fd, false);
@@ -573,5 +659,21 @@ mod tests {
     #[test]
     fn kvm_ioeventfd_abi_size_is_64_bytes() {
         assert_eq!(std::mem::size_of::<KvmIoeventfd>(), 64);
+    }
+
+    #[test]
+    fn kick_eventfd_wake_mask_and_stop() {
+        let kick = Arc::new(Kick::new());
+        assert!(kick.efd >= 0);
+        let waiter = {
+            let k = kick.clone();
+            std::thread::spawn(move || (k.wait(), k.wait()))
+        };
+        kick.notify(2);
+        std::thread::sleep(Duration::from_millis(5));
+        kick.stop();
+        let (first, second) = waiter.join().unwrap();
+        assert_eq!(first, Some(1 << 2));
+        assert_eq!(second, None);
     }
 }

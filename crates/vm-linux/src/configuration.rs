@@ -34,6 +34,7 @@ pub(crate) struct ConfigData {
     pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
     pub nested_virt: bool,
     pub balloon: Option<VirtioMemoryBalloonDevice>,
+    pub pin_cpus: bool,
 }
 
 pub struct VirtualMachineConfiguration {
@@ -63,8 +64,14 @@ impl VirtualMachineConfiguration {
                 mounts: Vec::new(),
                 nested_virt: false,
                 balloon: None,
+                pin_cpus: false,
             }),
         }
+    }
+
+    /// Pin each vCPU thread to a distinct allowed host CPU.
+    pub fn set_pin_cpus(&self, enabled: bool) {
+        self.inner.borrow_mut().pin_cpus = enabled;
     }
 
     /// Expose hardware virtualization to the guest (x86_64).

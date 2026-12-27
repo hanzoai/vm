@@ -67,6 +67,7 @@ impl VirtualMachine {
                 deflate_on_oom: b.deflate_on_oom(),
                 free_page_reporting: b.free_page_reporting(),
             }),
+            pin_cpus: inner.pin_cpus,
         };
 
         VirtualMachine {

@@ -1,5 +1,6 @@
 pub mod balloon;
 pub mod devices;
+mod io_uring;
 pub mod layout;
 pub mod snapshot;
 pub mod virtio_fs;
@@ -85,6 +86,8 @@ pub struct VmCreateConfig {
     pub nested_virt: bool,
     /// Optional virtio-balloon device for `MADV_DONTNEED` free-page reclaim.
     pub balloon: Option<balloon::BalloonConfig>,
+    /// Pin each vCPU thread to a distinct allowed host CPU.
+    pub pin_cpus: bool,
 }
 
 impl KvmVm {
@@ -156,6 +159,7 @@ impl KvmVm {
                 .collect(),
             nested_virt: snap_cfg.nested_virt,
             balloon: None,
+            pin_cpus: false,
         };
 
         let mut vm = Self::setup_shell(create_config)?;
@@ -354,6 +358,11 @@ impl KvmVm {
 
     pub fn start(&mut self) -> Result<(), VzError> {
         self.running.store(true, Ordering::Release);
+        let host_cpus = if self.config.pin_cpus {
+            allowed_host_cpus()
+        } else {
+            Vec::new()
+        };
 
         let vcpus = std::mem::take(&mut self.vcpus);
         for (id, vcpu) in vcpus.into_iter().enumerate() {
@@ -363,12 +372,27 @@ impl KvmVm {
             let running = self.running.clone();
             let pause_flag = self.pause_flag.clone();
             let pause_sync = self.pause_sync.clone();
+            let pin_cpu = if host_cpus.is_empty() {
+                None
+            } else {
+                Some(host_cpus[id % host_cpus.len()])
+            };
 
             self.vcpu_threads.push(
                 std::thread::Builder::new()
                     .name(format!("vm-vcpu-{id}"))
                     .spawn(move || {
-                        vcpu_run_loop(id, kvm, vcpu, bus, pio, running, pause_flag, pause_sync)
+                        vcpu_run_loop(
+                            id,
+                            pin_cpu,
+                            kvm,
+                            vcpu,
+                            bus,
+                            pio,
+                            running,
+                            pause_flag,
+                            pause_sync,
+                        )
                     })
                     .map_err(|e| VzError::new(format!("failed to spawn vCPU: {}", e)))?,
             );
@@ -547,9 +571,39 @@ impl Drop for KvmVm {
 // vCPU run loop
 // ===========================================================================
 
+fn allowed_host_cpus() -> Vec<usize> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
+    };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let mut cpus = Vec::new();
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        if unsafe { libc::CPU_ISSET(cpu, &set) } {
+            cpus.push(cpu);
+        }
+    }
+    cpus
+}
+
+fn pin_current_thread(cpu: usize) -> bool {
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return false;
+    }
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vcpu_run_loop(
     id: usize,
+    pin_cpu: Option<usize>,
     kvm: Arc<Kvm>,
     mut vcpu: VcpuFd,
     bus: Arc<MmioBus>,
@@ -558,6 +612,9 @@ fn vcpu_run_loop(
     pause_flag: Arc<AtomicBool>,
     pause_sync: Arc<(Mutex<PauseState>, Condvar)>,
 ) {
+    if let Some(cpu) = pin_cpu {
+        let _ = pin_current_thread(cpu);
+    }
     // Install empty handler for SIGRTMIN so KVM_RUN returns EINTR on pause/stop
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -687,5 +744,25 @@ impl Drop for MmapFile {
         unsafe {
             libc::munmap(self.ptr, self.len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_host_cpus_and_pin_thread() {
+        let cpus = allowed_host_cpus();
+        assert!(!cpus.is_empty(), "expected at least one allowed host CPU");
+        let target = cpus[0];
+        let pinned = std::thread::spawn(move || {
+            assert!(pin_current_thread(target));
+            let after = allowed_host_cpus();
+            after == vec![target]
+        })
+        .join()
+        .unwrap();
+        assert!(pinned, "thread affinity should narrow to target CPU");
     }
 }

@@ -15,6 +15,10 @@ pub(crate) struct VmArgs {
     #[arg(long)]
     pub nested_virt: bool,
 
+    /// Pin each vCPU thread to a distinct allowed host CPU (Linux KVM)
+    #[arg(long = "pin-cpus")]
+    pub pin_cpus: bool,
+
     /// Memory size (e.g. 8GiB, 4096MiB, or plain MiB integer 4096)
     #[arg(long, value_parser = parse_size_mb)]
     pub memory: Option<u64>,

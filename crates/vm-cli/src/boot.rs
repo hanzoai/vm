@@ -61,6 +61,7 @@ pub(crate) struct Plan {
     pub initrd_path: Option<String>,
     pub cpus: usize,
     pub nested_virt: bool,
+    pub pin_cpus: bool,
     pub memory: u64,
     pub balloon: Option<BalloonConfig>,
     pub disk_size: u64,
@@ -144,6 +145,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     trace_boot("plan start");
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
+    let pin_cpus = vm.pin_cpus || cfg.pin_cpus.unwrap_or(false);
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
     let balloon = Some(BalloonConfig::default());
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
@@ -330,6 +332,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         initrd_path,
         cpus,
         nested_virt,
+        pin_cpus,
         memory,
         balloon,
         disk_size,
@@ -701,6 +704,7 @@ pub(crate) fn build_sandbox(
         .rootfs_read_only(prepared.no_copy_rootfs)
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
+        .pin_cpus(prepared.pin_cpus)
         .memory_mb(prepared.memory)
         .balloon_config(prepared.balloon.clone())
         .console(console)
@@ -1808,6 +1812,22 @@ mod tests {
             panic!("expected Run");
         };
         assert!(plan(&vm_nested, &Config::default(), None).unwrap().nested_virt);
+        assert!(!p.pin_cpus);
+
+        let parsed_pin = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            root.to_str().unwrap(),
+            "--pin-cpus",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm: vm_pin, .. } = parsed_pin.command else {
+            panic!("expected Run");
+        };
+        assert!(plan(&vm_pin, &Config::default(), None).unwrap().pin_cpus);
 
         let prepared = prepare_vm_with_persist(p, true, None).unwrap();
         assert_eq!(prepared.work_rootfs, root.to_str().unwrap());

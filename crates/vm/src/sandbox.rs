@@ -147,6 +147,7 @@ pub struct VmConfigBuilder {
     initrd: Option<String>,
     cpus: usize,
     nested_virt: bool,
+    pin_cpus: bool,
     memory_mb: u64,
     balloon: Option<BalloonConfig>,
     console: bool,
@@ -172,6 +173,7 @@ impl VmConfigBuilder {
             initrd: None,
             cpus: 2,
             nested_virt: false,
+            pin_cpus: false,
             memory_mb: 2048,
             balloon: Some(BalloonConfig::default()),
             console: true,
@@ -235,6 +237,12 @@ impl VmConfigBuilder {
     /// Enable nested hardware virtualization (KVM inside guest) when supported by the backend.
     pub fn nested_virt(mut self, enabled: bool) -> Self {
         self.nested_virt = enabled;
+        self
+    }
+
+    /// Pin each vCPU thread to a distinct allowed host CPU (Linux KVM).
+    pub fn pin_cpus(mut self, enabled: bool) -> Self {
+        self.pin_cpus = enabled;
         self
     }
 
@@ -377,6 +385,10 @@ impl VmConfigBuilder {
             {
                 bail!("--nested-virt is only supported on x86_64 Linux");
             }
+        }
+        #[cfg(target_os = "linux")]
+        if self.pin_cpus {
+            config.set_pin_cpus(true);
         }
 
         // No console named on the cmdline means no serial port needed:
