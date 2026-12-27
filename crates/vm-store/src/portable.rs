@@ -250,7 +250,9 @@ pub fn seal_manifest(
     );
 
     let aad_bytes = serde_json::to_vec(&manifest.bindings)?;
-    let mut plaintext = serde_json::to_vec(manifest)?;
+    let mut plaintext = Vec::with_capacity(aad_bytes.len() + manifest.disk.chunk_hashes.len() * 68 + 128);
+    serde_json::to_writer(&mut plaintext, manifest)?;
+    plaintext.reserve(AES_256_GCM.tag_len());
     let mut nonce_bytes = [0u8; 12];
     SystemRandom::new()
         .fill(&mut nonce_bytes)
@@ -263,10 +265,17 @@ pub fn seal_manifest(
         .map_err(|_| anyhow::anyhow!("AES-256-GCM seal failed"))?;
 
     let manifest_digest = compute_envelope_digest(&aad_bytes, &nonce_bytes, &plaintext);
+    let mut nonce_b64_buf = [0u8; 16];
+    let nonce_b64_len = BASE64
+        .encode_slice(nonce_bytes, &mut nonce_b64_buf)
+        .expect("12 bytes encode to 16 base64 chars");
+    let nonce_b64 = std::str::from_utf8(&nonce_b64_buf[..nonce_b64_len])
+        .expect("base64 is valid UTF-8")
+        .to_owned();
     Ok(SealedManifestEnvelope {
         version: PORTABLE_FORMAT_VERSION,
         manifest_digest,
-        nonce_b64: BASE64.encode(nonce_bytes),
+        nonce_b64,
         bindings: manifest.bindings.clone(),
         ciphertext_b64: BASE64.encode(&plaintext),
     })
@@ -288,11 +297,12 @@ pub fn unseal_manifest(
     validate_hash(&envelope.manifest_digest)?;
 
     let aad_bytes = serde_json::to_vec(&envelope.bindings)?;
-    let nonce_vec = BASE64
-        .decode(&envelope.nonce_b64)
-        .context("invalid manifest nonce base64")?;
-    let nonce_arr: [u8; 12] = nonce_vec
-        .as_slice()
+    // Standard base64 of a 12-byte nonce is always 16 ASCII bytes.
+    let mut nonce_buf = [0u8; 16];
+    let nonce_len = BASE64
+        .decode_slice(&envelope.nonce_b64, &mut nonce_buf)
+        .map_err(|_| anyhow::anyhow!("invalid manifest nonce base64 or length"))?;
+    let nonce_arr: [u8; 12] = nonce_buf[..nonce_len]
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid manifest nonce length"))?;
     let mut ciphertext = BASE64

@@ -216,26 +216,42 @@ fn is_proc_pid_netns(raw: &str) -> bool {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_hex_byte(out: &mut Vec<u8>, b: u8) {
+    out.push(HEX_LOWER[(b >> 4) as usize]);
+    out.push(HEX_LOWER[(b & 0x0f) as usize]);
+}
+
 /// Derive a collision-resistant TAP name `hztap-<8-hex>` (14 bytes <= 15-byte `IFNAMSIZ - 1`).
 pub fn derive_tap_name(sandbox_id: &str) -> String {
     let digest = Sha256::digest(sandbox_id.as_bytes());
-    let name = format!(
-        "hztap-{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    );
+    let mut out = Vec::with_capacity(14);
+    out.extend_from_slice(b"hztap-");
+    for &b in &digest[..4] {
+        push_hex_byte(&mut out, b);
+    }
+    let name = String::from_utf8(out).expect("ASCII TAP name");
     debug_assert!(name.len() <= MAX_IFNAME_LEN);
     name
 }
 
 /// Derive a deterministic locally-administered unicast MAC address for a sandbox.
 pub fn derive_local_mac(sandbox_id: &str) -> String {
-    let digest = Sha256::digest(format!("hanzo-container-mac:{sandbox_id}").as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(b"hanzo-container-mac:");
+    hasher.update(sandbox_id.as_bytes());
+    let digest = hasher.finalize();
     // Set locally administered bit (0x02) and clear multicast bit (0x01).
     let b0 = (digest[0] & 0xfe) | 0x02;
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        b0, digest[1], digest[2], digest[3], digest[4], digest[5]
-    )
+    let mut out = Vec::with_capacity(17);
+    push_hex_byte(&mut out, b0);
+    for &b in &digest[1..6] {
+        out.push(b':');
+        push_hex_byte(&mut out, b);
+    }
+    String::from_utf8(out).expect("ASCII MAC address")
 }
 
 #[cfg(test)]

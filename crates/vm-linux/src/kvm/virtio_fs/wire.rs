@@ -4,9 +4,9 @@
 #![allow(dead_code)]
 
 pub(super) const FUSE_KERNEL_VERSION: u32 = 7;
-// Pick a protocol minor old enough to be widely supported but new enough for
-// READDIRPLUS / batch forget (>= 7.21). 7.31 matches Linux ~5.1+.
-pub(super) const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
+// 7.34 adds FUSE_SYNCFS (Linux 5.13+) while keeping FuseInitIn/Out and FuseAttr
+// wire-compatible when optional flags (FUSE_SUBMOUNTS, FUSE_HANDLE_KILLPRIV_V2) are off.
+pub(super) const FUSE_KERNEL_MINOR_VERSION: u32 = 34;
 
 // opcodes
 pub(super) const FUSE_LOOKUP: u32 = 1;
@@ -328,6 +328,12 @@ pub(super) struct FuseFsyncIn {
     pub(super) fh: u64,
     pub(super) fsync_flags: u32,
     pub(super) padding: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct FuseSyncfsIn {
+    pub(super) padding: u64,
 }
 
 #[repr(C)]

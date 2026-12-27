@@ -40,8 +40,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use ring::digest::{self, Context as DigestContext, SHA384, SHA512};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest as _, Sha384, Sha512};
 
 pub mod attest;
 
@@ -58,7 +58,8 @@ pub struct Digest([u8; LENGTH]);
 
 impl Digest {
     pub fn of(bytes: &[u8]) -> Digest {
-        Digest(Sha384::digest(bytes).into())
+        let d = digest::digest(&SHA384, bytes);
+        Digest(d.as_ref().try_into().expect("SHA-384 is 48 bytes"))
     }
 
     /// The register before anything is extended into it.
@@ -118,11 +119,11 @@ impl Event {
     /// The 48 bytes the register extends with. The name is inside, so two
     /// events cannot trade places or masquerade as one another.
     pub fn extension(&self) -> Digest {
-        let mut h = Sha384::new();
+        let mut h = DigestContext::new(&SHA384);
         h.update(self.name.as_bytes());
-        h.update([0u8]);
-        h.update(self.digest.0);
-        Digest(h.finalize().into())
+        h.update(&[0u8]);
+        h.update(&self.digest.0);
+        Digest(h.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"))
     }
 }
 
@@ -177,10 +178,10 @@ impl Log {
     /// Fold the log: `R_{i+1} = SHA-384(R_i ‖ e_i)`, from zero.
     pub fn register(&self) -> Digest {
         self.events.iter().fold(Digest::zero(), |r, e| {
-            let mut h = Sha384::new();
-            h.update(r.0);
-            h.update(e.extension().0);
-            Digest(h.finalize().into())
+            let mut h = DigestContext::new(&SHA384);
+            h.update(&r.0);
+            h.update(&e.extension().0);
+            Digest(h.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"))
         })
     }
 }
@@ -243,10 +244,10 @@ impl Measurement {
     /// `SHA-512(launch ‖ workload)`. SHA-512 because the field is 64 bytes and
     /// a report that pads is a report where the padding is unaccounted for.
     pub fn bind(&self) -> [u8; 64] {
-        let mut h = Sha512::new();
-        h.update(self.launch.register().0);
-        h.update(self.workload.register().0);
-        h.finalize().into()
+        let mut h = DigestContext::new(&SHA512);
+        h.update(&self.launch.register().0);
+        h.update(&self.workload.register().0);
+        h.finish().as_ref().try_into().expect("SHA-512 is 64 bytes")
     }
 
     pub fn bind_hex(&self) -> String {
@@ -367,6 +368,9 @@ impl Cache {
     }
 
     pub fn digest(&mut self, path: &Path) -> Result<Digest> {
+        if self.path.is_none() {
+            return digest_file(path);
+        }
         let identity = identity(path)?;
         let key = path.display().to_string();
         if let Some(hit) = self.entries.get(&key) {
@@ -415,9 +419,30 @@ pub fn digest_file(path: &Path) -> Result<Digest> {
         .metadata()
         .with_context(|| format!("measuring {}", path.display()))?
         .len();
+    let mut hasher = DigestContext::new(&SHA384);
+    if len == 0 {
+        return Ok(Digest(
+            hasher.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"),
+        ));
+    }
+    // 64 KiB stack buffer avoids per-file 1 MiB mmap/page-fault/munmap overhead.
+    let mut buf = [0u8; 64 * 1024];
+    // For small files (<= 256 KiB), sequential read avoids extra lseek(SEEK_DATA/SEEK_HOLE) syscalls.
+    if len <= 256 * 1024 {
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        return Ok(Digest(
+            hasher.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"),
+        ));
+    }
     let fd = file.as_raw_fd();
-    let mut hasher = Sha384::new();
-    let mut buf = vec![0u8; 1 << 20];
     let mut pos: u64 = 0;
 
     while pos < len {
@@ -428,7 +453,7 @@ pub fn digest_file(path: &Path) -> Result<Digest> {
                 hash_zeros(&mut hasher, len - pos);
                 break;
             }
-            return digest_file_sequential(&mut file, pos, &mut hasher, &mut buf, path);
+            return digest_file_sequential(&mut file, pos, hasher, &mut buf, path);
         }
         let data = (data as u64).min(len);
         if data > pos {
@@ -466,11 +491,13 @@ pub fn digest_file(path: &Path) -> Result<Digest> {
         }
     }
 
-    Ok(Digest(hasher.finalize().into()))
+    Ok(Digest(
+        hasher.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"),
+    ))
 }
 
 #[cfg(unix)]
-fn hash_zeros(hasher: &mut Sha384, mut count: u64) {
+fn hash_zeros(hasher: &mut DigestContext, mut count: u64) {
     static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
     while count > 0 {
         let n = (count as usize).min(ZEROS.len());
@@ -483,7 +510,7 @@ fn hash_zeros(hasher: &mut Sha384, mut count: u64) {
 fn digest_file_sequential(
     file: &mut std::fs::File,
     pos: u64,
-    hasher: &mut Sha384,
+    mut hasher: DigestContext,
     buf: &mut [u8],
     path: &Path,
 ) -> Result<Digest> {
@@ -499,16 +526,18 @@ fn digest_file_sequential(
         }
         hasher.update(&buf[..n]);
     }
-    Ok(Digest(hasher.clone().finalize().into()))
+    Ok(Digest(
+        hasher.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"),
+    ))
 }
 
-/// SHA-384 of a file's bytes, read a megabyte at a time.
+/// SHA-384 of a file's bytes, streamed through a fixed 64 KiB stack buffer.
 #[cfg(not(unix))]
 pub fn digest_file(path: &Path) -> Result<Digest> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("measuring {}", path.display()))?;
-    let mut hasher = Sha384::new();
-    let mut buf = vec![0u8; 1 << 20];
+    let mut hasher = DigestContext::new(&SHA384);
+    let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
@@ -518,7 +547,9 @@ pub fn digest_file(path: &Path) -> Result<Digest> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(Digest(hasher.finalize().into()))
+    Ok(Digest(
+        hasher.finish().as_ref().try_into().expect("SHA-384 is 48 bytes"),
+    ))
 }
 
 #[cfg(unix)]
@@ -559,21 +590,33 @@ fn identity(path: &Path) -> Result<Entry> {
 // ---- hex ----------------------------------------------------------------------
 
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    String::from_utf8(out).expect("ASCII hex is valid UTF-8")
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -609,10 +652,10 @@ mod tests {
 
         log.text("cmdline", "root=/dev/vda rw");
         let e = log.events()[0].extension();
-        let mut h = Sha384::new();
-        h.update(Digest::zero().0);
-        h.update(e.0);
-        assert_eq!(log.register().hex(), hex(&h.finalize()));
+        let mut h = DigestContext::new(&SHA384);
+        h.update(&Digest::zero().0);
+        h.update(&e.0);
+        assert_eq!(log.register().hex(), hex(h.finish().as_ref()));
     }
 
     /// An event's name is inside its extension, so the same bytes under a

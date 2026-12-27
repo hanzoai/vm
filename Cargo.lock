@@ -2092,9 +2092,9 @@ version = "2.2.4"
 dependencies = [
  "anyhow",
  "libc",
+ "ring",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 

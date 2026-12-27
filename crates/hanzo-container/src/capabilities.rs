@@ -116,11 +116,18 @@ pub const fn host_exclusive_guest_cid() -> bool {
     }
 }
 
+/// Query whether host hardware virtualization is supported (cached once per process
+/// so hot `Capabilities` and `CriStatus` RPCs avoid repeated `/dev/kvm` opens).
+fn cached_virtualization_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(vm::VirtualMachine::supported)
+}
+
 /// Build the capability snapshot for the current host and build.
 pub fn current_capabilities() -> RuntimeCapabilities {
     let backend = VmmBackend::host_default();
     let exclusive_cid = host_exclusive_guest_cid();
-    let mut profiles = Vec::new();
+    let mut profiles = Vec::with_capacity(3);
     if backend.supports_pause_resume() {
         profiles.push("pause".to_string());
     }
@@ -137,7 +144,7 @@ pub fn current_capabilities() -> RuntimeCapabilities {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         vmm_backend: backend,
-        virtualization_supported: vm::VirtualMachine::supported(),
+        virtualization_supported: cached_virtualization_supported(),
         exclusive_guest_cid: exclusive_cid,
         guest_auth: true,
         guest_image_generation: vm_proto::auth::GUEST_AUTH.to_string(),

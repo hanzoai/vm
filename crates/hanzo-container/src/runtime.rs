@@ -12,7 +12,7 @@
 //!   (`seal_manifest` / `unseal_manifest`, `CompatSpec`, `SuspendKind`),
 //!   delivering a strict feature superset over Kata Containers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -660,13 +660,11 @@ impl MicroVmInstance for SimulatedVmInstance {
             return Ok(false);
         }
         std::fs::create_dir_all(dir)?;
-        std::fs::write(
-            dir.join("memory-snapshot.meta.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "backend": VmmBackend::host_default().as_str(),
-                "simulated": true,
-            }))?,
-        )?;
+        let meta = format!(
+            r#"{{"backend":"{}","simulated":true}}"#,
+            VmmBackend::host_default().as_str()
+        );
+        std::fs::write(dir.join("memory-snapshot.meta.json"), meta.as_bytes())?;
         Ok(true)
     }
 
@@ -770,7 +768,9 @@ struct SandboxRecord {
     id: String,
     state: SandboxState,
     plan: VmPlan,
+    #[allow(dead_code)]
     measurement: Measurement,
+    launch_digest: String,
     network_teardown: Option<NetworkTeardownPlan>,
     vm: Arc<dyn MicroVmInstance>,
     containers: Vec<String>,
@@ -804,8 +804,8 @@ impl Default for RuntimeConfig {
 }
 
 struct RuntimeInner {
-    sandboxes: BTreeMap<String, SandboxRecord>,
-    containers: BTreeMap<String, ContainerRecord>,
+    sandboxes: HashMap<String, SandboxRecord>,
+    containers: HashMap<String, ContainerRecord>,
     shutdown_requested: bool,
 }
 
@@ -827,8 +827,8 @@ impl RuntimeManager {
             config,
             hypervisor,
             inner: Mutex::new(RuntimeInner {
-                sandboxes: BTreeMap::new(),
-                containers: BTreeMap::new(),
+                sandboxes: HashMap::new(),
+                containers: HashMap::new(),
                 shutdown_requested: false,
             }),
             state_notify: Condvar::new(),
@@ -871,24 +871,26 @@ impl RuntimeManager {
     /// Create a Pod Sandbox or attach a workload container to an existing sandbox.
     pub fn create(&self, params: CreateParams) -> Result<u32> {
         let plan = VmPlan::from_bundle_dir(&params.id, &params.bundle, &self.config.policy)?;
-        let mut inner = self.inner.lock().unwrap();
-        ensure!(
-            !inner.containers.contains_key(&params.id),
-            "container '{}' already exists",
-            params.id
-        );
-
         let placeholder_pid = self.next_placeholder_pid.fetch_add(1, Ordering::Relaxed);
 
         match plan.role {
             ContainerRole::Sandbox => {
-                ensure!(
-                    !inner.sandboxes.contains_key(&plan.sandbox_id),
-                    "sandbox '{}' already exists",
-                    plan.sandbox_id
-                );
+                // Fast pre-check before heavy measurement / VM creation outside the lock.
+                {
+                    let inner = self.inner.lock().unwrap();
+                    ensure!(
+                        !inner.containers.contains_key(&params.id),
+                        "container '{}' already exists",
+                        params.id
+                    );
+                    ensure!(
+                        !inner.sandboxes.contains_key(&plan.sandbox_id),
+                        "sandbox '{}' already exists",
+                        plan.sandbox_id
+                    );
+                }
 
-                // Verify sealed checkpoint if requested on create.
+                // Verify sealed checkpoint outside the runtime mutex if requested on create.
                 let mut effective_snap_dir = params.restore_snapshot_dir.clone();
                 let mut restored_gen = 1u64;
                 let mut restored_round = 1u64;
@@ -918,17 +920,17 @@ impl RuntimeManager {
                     }
                 }
 
-                // Compute & verify `vm-measure` SHA-384 launch measurement.
+                // Compute & verify `vm-measure` SHA-384 launch measurement outside the lock.
                 let mut cache = match &self.config.digest_cache_path {
                     Some(p) => Cache::open(p),
                     None => Cache::none(),
                 };
                 let measurement = plan.measure(&self.config.assets, &mut cache)?;
+                let launch_digest = measurement.launch.register().hex();
                 if let Some(ref expected) = self.config.expected_launch_digest {
-                    let actual = measurement.launch.register().hex();
                     ensure!(
-                        actual == *expected,
-                        "HIP-1146 measured boot mismatch: expected launch digest {expected}, got {actual}"
+                        launch_digest == *expected,
+                        "HIP-1146 measured boot mismatch: expected launch digest {expected}, got {launch_digest}"
                     );
                 }
 
@@ -942,6 +944,16 @@ impl RuntimeManager {
                 let sandbox_id = plan.sandbox_id.clone();
                 let process_plan = plan.process.clone();
 
+                let mut inner = self.inner.lock().unwrap();
+                if inner.containers.contains_key(&params.id) {
+                    let _ = vm_instance.stop();
+                    bail!("container '{}' already exists", params.id);
+                }
+                if inner.sandboxes.contains_key(&sandbox_id) {
+                    let _ = vm_instance.stop();
+                    bail!("sandbox '{}' already exists", sandbox_id);
+                }
+
                 inner.sandboxes.insert(
                     sandbox_id.clone(),
                     SandboxRecord {
@@ -949,6 +961,7 @@ impl RuntimeManager {
                         state: SandboxState::Created,
                         plan,
                         measurement,
+                        launch_digest,
                         network_teardown: net_teardown,
                         vm: vm_instance,
                         containers: vec![params.id.clone()],
@@ -984,6 +997,12 @@ impl RuntimeManager {
                 );
             }
             ContainerRole::Workload => {
+                let mut inner = self.inner.lock().unwrap();
+                ensure!(
+                    !inner.containers.contains_key(&params.id),
+                    "container '{}' already exists",
+                    params.id
+                );
                 let sandbox = inner.sandboxes.get_mut(&plan.sandbox_id).ok_or_else(|| {
                     anyhow::anyhow!(
                         "parent sandbox '{}' not found for workload container '{}'",
@@ -1151,7 +1170,7 @@ impl RuntimeManager {
                 .sandboxes
                 .get(&sandbox_id)
                 .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
-            (sb.plan.backend, sb.measurement.launch.register().hex())
+            (sb.plan.backend, sb.launch_digest.clone())
         };
 
         let ctr = inner.containers.get_mut(id).unwrap();
@@ -1618,7 +1637,7 @@ impl RuntimeManager {
             generation: sb.generation,
             exclusive_guest_cid: host_exclusive_guest_cid(),
             guest_cid: sb.vm.guest_cid(),
-            launch_digest: sb.measurement.launch.register().hex(),
+            launch_digest: sb.launch_digest.clone(),
         })
     }
 
@@ -1683,7 +1702,7 @@ impl RuntimeManager {
             workload_id: sb.id.clone(),
             generation: next_gen,
             round: next_round,
-            image_digest: sb.measurement.launch.register().hex(),
+            image_digest: sb.launch_digest.clone(),
             compat,
             parent_manifest_digest: sb.last_manifest_digest.clone(),
             disk_root: disk_root.clone(),
@@ -1704,7 +1723,7 @@ impl RuntimeManager {
         let key = resolve_sealing_key(params.sealing_key.as_deref())?;
         let envelope = seal_manifest(&manifest, &key)?;
         let manifest_path = params.checkpoint_dir.join("manifest.sealed.json");
-        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&envelope)?)?;
+        std::fs::write(&manifest_path, serde_json::to_vec(&envelope)?)?;
 
         sb.generation = next_gen;
         sb.round = next_round;
@@ -1733,23 +1752,22 @@ impl RuntimeManager {
         let envelope: SealedManifestEnvelope = serde_json::from_slice(&raw)?;
         let key = resolve_sealing_key(params.sealing_key.as_deref())?;
 
-        let mut inner = self.inner.lock().unwrap();
-        let sandbox_id = inner
-            .containers
-            .get(&params.id)
-            .ok_or_else(|| anyhow::anyhow!("container '{}' not found", params.id))?
-            .sandbox_id
-            .clone();
-
-        let (expected_compat, expected_digest, current_round) = {
+        let (sandbox_id, expected_compat, expected_digest) = {
+            let inner = self.inner.lock().unwrap();
+            let sandbox_id = inner
+                .containers
+                .get(&params.id)
+                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", params.id))?
+                .sandbox_id
+                .clone();
             let sb = inner
                 .sandboxes
                 .get(&sandbox_id)
                 .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
             (
+                sandbox_id,
                 CompatSpec::current_host(sb.plan.cpus, sb.plan.memory_mb * 1024 * 1024),
-                sb.measurement.launch.register().hex(),
-                sb.round,
+                sb.launch_digest.clone(),
             )
         };
 
@@ -1761,6 +1779,13 @@ impl RuntimeManager {
             Some(&expected_digest),
             Some(&expected_compat),
         )?;
+
+        let mut inner = self.inner.lock().unwrap();
+        let current_round = inner
+            .sandboxes
+            .get(&sandbox_id)
+            .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?
+            .round;
 
         ensure!(
             manifest.bindings.round >= current_round,
@@ -1909,51 +1934,67 @@ fn resolve_sealing_key(override_key: Option<&str>) -> Result<SealingKey> {
     SealingKey::from_passphrase_or_hex("hanzo-container-local-dev-seal-key-v1")
 }
 
+#[inline]
+fn is_all_zero_safe(slice: &[u8]) -> bool {
+    let chunks = slice.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        if u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
+}
+
 fn hash_rootfs_or_descriptor(assets: &VmAssets, sandbox_id: &str) -> Result<(u64, Vec<String>)> {
     use std::io::Read;
-    if assets.rootfs_image_path.exists() {
-        let mut file = std::fs::File::open(&assets.rootfs_image_path).with_context(|| {
+    match std::fs::File::open(&assets.rootfs_image_path) {
+        Ok(mut file) => {
+            let size = file.metadata()?.len();
+            if size == 0 {
+                return Ok((0, Vec::new()));
+            }
+            let mut buf = [0u8; CHUNK_SIZE];
+            let mut hashes = Vec::with_capacity((size as usize).div_ceil(CHUNK_SIZE));
+            loop {
+                let mut read_total = 0;
+                while read_total < CHUNK_SIZE {
+                    let n = file.read(&mut buf[read_total..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_total += n;
+                }
+                if read_total == 0 {
+                    break;
+                }
+                let slice = &buf[..read_total];
+                if is_all_zero_safe(slice) {
+                    hashes.push("ZERO".to_string());
+                } else {
+                    hashes.push(blake3::hash(slice).to_hex().to_string());
+                }
+            }
+            Ok((size, hashes))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let descriptor = format!("hanzo-container-disk:{sandbox_id}");
+            let hash = blake3::hash(descriptor.as_bytes()).to_hex().to_string();
+            Ok((CHUNK_SIZE as u64, vec![hash]))
+        }
+        Err(err) => Err(err).with_context(|| {
             format!(
                 "opening rootfs {} for checkpoint digest",
                 assets.rootfs_image_path.display()
             )
-        })?;
-        let size = file.metadata()?.len();
-        if size == 0 {
-            return Ok((0, Vec::new()));
-        }
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        let mut hashes = Vec::with_capacity((size as usize).div_ceil(CHUNK_SIZE));
-        loop {
-            let mut read_total = 0;
-            while read_total < CHUNK_SIZE {
-                let n = file.read(&mut buf[read_total..])?;
-                if n == 0 {
-                    break;
-                }
-                read_total += n;
-            }
-            if read_total == 0 {
-                break;
-            }
-            let slice = &buf[..read_total];
-            if slice.iter().all(|&b| b == 0) {
-                hashes.push("ZERO".to_string());
-            } else {
-                hashes.push(blake3::hash(slice).to_hex().to_string());
-            }
-        }
-        Ok((size, hashes))
-    } else {
-        let descriptor = format!("hanzo-container-disk:{sandbox_id}");
-        let hash = blake3::hash(descriptor.as_bytes()).to_hex().to_string();
-        Ok((CHUNK_SIZE as u64, vec![hash]))
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use crate::oci::{
         OciCpu, OciLinux, OciMemory, OciNamespace, OciProcess, OciResources, OciRoot, OciSpec,
         CRI_CONTAINER_TYPE, CRI_SANDBOX_ID,

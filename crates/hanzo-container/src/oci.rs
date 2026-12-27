@@ -665,24 +665,18 @@ impl VmPlan {
     /// and OCI workload identity.
     pub fn measure(&self, assets: &VmAssets, cache: &mut Cache) -> Result<Measurement> {
         let mut launch = Log::default();
-        if assets.kernel_path.exists() {
-            launch.file("kernel", &assets.kernel_path, cache)?;
-        } else {
-            launch.text("kernel-ref", &assets.kernel_path.display().to_string());
-        }
+        measure_file_or_ref(&mut launch, "kernel", "kernel-ref", &assets.kernel_path, cache)?;
         launch.text("cmdline", &vm::command_line(assets.verbose_console, false));
         if let Some(ref initrd) = assets.initrd_path {
-            if initrd.exists() {
-                launch.file("initrd", initrd, cache)?;
-            } else {
-                launch.text("initrd-ref", &initrd.display().to_string());
-            }
+            measure_file_or_ref(&mut launch, "initrd", "initrd-ref", initrd, cache)?;
         }
-        if assets.rootfs_image_path.exists() {
-            launch.file("root", &assets.rootfs_image_path, cache)?;
-        } else {
-            launch.text("root-ref", &assets.rootfs_image_path.display().to_string());
-        }
+        measure_file_or_ref(
+            &mut launch,
+            "root",
+            "root-ref",
+            &assets.rootfs_image_path,
+            cache,
+        )?;
         launch.text(
             "shape",
             &format!(
@@ -711,6 +705,29 @@ impl VmPlan {
             workload,
             hardware: vm_measure::attest::Status::default(),
         })
+    }
+}
+
+fn measure_file_or_ref(
+    log: &mut Log,
+    file_name: &str,
+    ref_name: &str,
+    path: &Path,
+    cache: &mut Cache,
+) -> Result<()> {
+    match log.file(file_name, path, cache) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                log.text(ref_name, &path.display().to_string());
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -838,11 +855,9 @@ fn translate_process(
     role: ContainerRole,
     policy: &SecurityPolicy,
 ) -> Result<ProcessPlan> {
-    let proc = process.cloned().unwrap_or_default();
-
-    // Check forbidden capabilities (HIP-1146 §R4.1).
+    // Check forbidden capabilities (HIP-1146 §R4.1) without cloning `OciProcess`.
     if policy.deny_privileged_capabilities {
-        if let Some(ref caps) = proc.capabilities {
+        if let Some(caps) = process.and_then(|p| p.capabilities.as_ref()) {
             for cap in caps
                 .effective
                 .iter()
@@ -880,40 +895,41 @@ fn translate_process(
     let no_new_privileges = if policy.enforce_no_new_privileges && role == ContainerRole::Workload {
         true
     } else {
-        proc.no_new_privileges
+        process.is_some_and(|p| p.no_new_privileges)
     };
 
-    let mut env = HashMap::new();
-    for entry in &proc.env {
+    let raw_env = process.map(|p| p.env.as_slice()).unwrap_or(&[]);
+    let mut env = HashMap::with_capacity(raw_env.len());
+    for entry in raw_env {
         if let Some((k, v)) = entry.split_once('=') {
             env.insert(k.to_string(), v.to_string());
         }
     }
 
-    let args = if proc.args.is_empty() {
+    let raw_args = process.map(|p| p.args.as_slice()).unwrap_or(&[]);
+    let args = if raw_args.is_empty() {
         if role == ContainerRole::Sandbox {
             vec!["/pause".to_string()]
         } else {
             bail!("OCI process.args must not be empty for workload container");
         }
     } else {
-        proc.args
+        raw_args.to_vec()
     };
 
-    let cwd = if proc.cwd.is_empty() {
-        "/".to_string()
-    } else {
-        proc.cwd
+    let cwd = match process.map(|p| p.cwd.as_str()) {
+        Some(c) if !c.is_empty() => c.to_string(),
+        _ => "/".to_string(),
     };
 
     Ok(ProcessPlan {
         args,
         env,
         cwd,
-        user: proc.user,
+        user: process.map(|p| p.user.clone()).unwrap_or_default(),
         no_new_privileges,
-        rlimits: proc.rlimits,
-        terminal: proc.terminal,
+        rlimits: process.map(|p| p.rlimits.clone()).unwrap_or_default(),
+        terminal: process.is_some_and(|p| p.terminal),
         seccomp: seccomp_mode,
         rootfs: None,
         mounts: Vec::new(),
@@ -1174,28 +1190,28 @@ fn normalize_absolute_path(raw: &str) -> Result<String> {
         path.is_absolute(),
         "HIP-1146 §R4.3 violation: host mount source must be absolute: '{raw}'"
     );
-    let mut parts: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(raw.len());
     for comp in path.components() {
         match comp {
-            Component::RootDir => {}
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
                 bail!(
                     "HIP-1146 §R4.3 violation: path traversal ('..') forbidden in host mount '{raw}'"
                 );
             }
             Component::Normal(seg) => {
-                parts.push(seg.to_string_lossy().to_string());
+                out.push('/');
+                out.push_str(&seg.to_string_lossy());
             }
             Component::Prefix(_) => {
                 bail!("unsupported path prefix in host mount '{raw}'");
             }
         }
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         bail!("HIP-1146 §R4.3 violation: mounting host root '/' is forbidden");
     }
-    Ok(format!("/{}", parts.join("/")))
+    Ok(out)
 }
 
 fn check_forbidden_path(normalized: &str) -> Result<()> {
@@ -1209,17 +1225,19 @@ fn check_forbidden_path(normalized: &str) -> Result<()> {
     }
 
     // Reject `/etc/cron*` (every immediate entry beginning with `cron`).
-    if normalized == "/etc/cron" || normalized.starts_with("/etc/cron") {
+    if normalized.starts_with("/etc/cron") {
         bail!("HIP-1146 §R4.3 violation: forbidden host path '{normalized}' matches /etc/cron*");
     }
 
-    // Reject exact matches or descendants of every forbidden tree.
+    // Reject exact matches or descendants of every forbidden tree (zero heap allocs).
     for prefix in FORBIDDEN_HOST_PREFIXES {
-        if normalized == *prefix || normalized.starts_with(&format!("{prefix}/")) {
-            bail!(
-                "HIP-1146 §R4.3/§R5 violation: forbidden host mount path '{normalized}' \
-                 (matches forbidden tree '{prefix}')"
-            );
+        if let Some(rest) = normalized.strip_prefix(*prefix) {
+            if rest.is_empty() || rest.starts_with('/') {
+                bail!(
+                    "HIP-1146 §R4.3/§R5 violation: forbidden host mount path '{normalized}' \
+                     (matches forbidden tree '{prefix}')"
+                );
+            }
         }
     }
 

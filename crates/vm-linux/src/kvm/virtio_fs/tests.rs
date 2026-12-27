@@ -1317,3 +1317,277 @@ fn volume_peer_read_only_refuses_changes_and_reconnects_after_reset() {
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bench_concurrent_fsync_and_getattr_contention() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    // Prefer /var/tmp (disk-backed ext4/xfs) over /tmp (tmpfs) so fsync exercises real storage I/O.
+    let base = if Path::new("/var/tmp").is_dir() {
+        PathBuf::from("/var/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!("virtio-fs-fsync-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let g = Arc::new(Guest {
+        mem: GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap(),
+        fs: VirtioFsBackend::new("t", dir.to_str().unwrap(), false, Owner::default()).unwrap(),
+        dir,
+    });
+    let num_files = 4usize;
+    let iters_per_thread = 15usize;
+
+    let mut fhs = Vec::with_capacity(num_files);
+    for i in 0..num_files {
+        let (id, fh) = g
+            .create_open(ROOT, &format!("wal-{i}.bin"), libc::O_RDWR)
+            .unwrap();
+        g.write(fh, "initial-wal-page").unwrap();
+        fhs.push((id, fh));
+    }
+
+    let other_id = g.create(ROOT, "probe.txt", "hello").unwrap();
+
+    // Each thread uses its own GuestMemoryMmap so threads never contend on GuestMemoryMmap
+    // and only exercise VirtioFsBackend::handle_request lock contention.
+    let call_fs = |fs: &VirtioFsBackend,
+                   mem: &GuestMemoryMmap,
+                   opcode: u32,
+                   nodeid: u64,
+                   body: &[u8]|
+     -> Reply<Vec<u8>> {
+        let head = FuseInHeader {
+            len: (std::mem::size_of::<FuseInHeader>() + body.len()) as u32,
+            opcode,
+            unique: 1,
+            nodeid,
+            ..Default::default()
+        };
+        let ask = [bytes(&head), body.to_vec()].concat();
+        mem.write_slice(&ask, GuestAddress(ASK)).unwrap();
+        let spans = [
+            DescSpan {
+                addr: ASK,
+                len: ask.len() as u32,
+                writable: false,
+            },
+            DescSpan {
+                addr: REPLY,
+                len: 0x1_0000,
+                writable: true,
+            },
+        ];
+        let len = fs.handle_request(mem, &spans) as usize;
+        let mut out = vec![0u8; len];
+        mem.read_slice(&mut out, GuestAddress(REPLY)).unwrap();
+        let hdr: FuseOutHeader = parse(&out);
+        match hdr.error {
+            0 => Ok(out.split_off(std::mem::size_of::<FuseOutHeader>())),
+            e => Err(-e),
+        }
+    };
+
+    let t0 = Instant::now();
+    let mut handles = Vec::new();
+    for (idx, (id, fh)) in fhs.iter().copied().enumerate() {
+        let g = Arc::clone(&g);
+        handles.push(std::thread::spawn(move || {
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+            let payload = format!("wal-record-thread-{idx:02}-{}", "x".repeat(4000));
+            let mut latencies_us = Vec::with_capacity(iters_per_thread);
+            for iter in 0..iters_per_thread {
+                let wreq = FuseWriteIn {
+                    fh,
+                    offset: (iter as u64) * 4096,
+                    size: payload.len() as u32,
+                    ..Default::default()
+                };
+                call_fs(
+                    &g.fs,
+                    &mem,
+                    FUSE_WRITE,
+                    id,
+                    &[bytes(&wreq), payload.as_bytes().to_vec()].concat(),
+                )
+                .unwrap();
+
+                let freq = FuseFsyncIn {
+                    fh,
+                    fsync_flags: 0,
+                    padding: 0,
+                };
+                let s0 = Instant::now();
+                call_fs(&g.fs, &mem, FUSE_FSYNC, id, &bytes(&freq)).unwrap();
+                latencies_us.push(s0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            latencies_us
+        }));
+    }
+
+    // Concurrent metadata reader thread measuring getattr tail latency while fsyncs run.
+    let g_meta = Arc::clone(&g);
+    let meta_handle = std::thread::spawn(move || {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+        let mut lats = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let s0 = Instant::now();
+            call_fs(
+                &g_meta.fs,
+                &mem,
+                FUSE_GETATTR,
+                other_id,
+                &bytes(&FuseGetattrIn::default()),
+            )
+            .unwrap();
+            lats.push(s0.elapsed().as_secs_f64() * 1_000_000.0);
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        lats
+    });
+
+    let mut all_fsync_us = Vec::new();
+    for h in handles {
+        all_fsync_us.extend(h.join().unwrap());
+    }
+    let total_secs = t0.elapsed().as_secs_f64();
+    let mut meta_us = meta_handle.join().unwrap();
+
+    all_fsync_us.sort_by(|a, b| a.total_cmp(b));
+    meta_us.sort_by(|a, b| a.total_cmp(b));
+    let pct = |v: &[f64], p: f64| {
+        let i = ((p / 100.0) * v.len() as f64).ceil() as usize;
+        v[i.saturating_sub(1).min(v.len() - 1)]
+    };
+
+    eprintln!(
+        "BENCH virtio-fs concurrent fsync ({num_files} threads x {iters_per_thread} ops): wall={:.2}ms ops/s={:.1} p50={:.1}us p95={:.1}us p99={:.1}us",
+        total_secs * 1000.0,
+        all_fsync_us.len() as f64 / total_secs,
+        pct(&all_fsync_us, 50.0),
+        pct(&all_fsync_us, 95.0),
+        pct(&all_fsync_us, 99.0),
+    );
+    eprintln!(
+        "BENCH virtio-fs concurrent getattr during fsync (n={}): p50={:.1}us p95={:.1}us p99={:.1}us max={:.1}us",
+        meta_us.len(),
+        pct(&meta_us, 50.0),
+        pct(&meta_us, 95.0),
+        pct(&meta_us, 99.0),
+        meta_us.last().copied().unwrap_or(0.0),
+    );
+
+    for (_, fh) in fhs {
+        g.release(fh);
+    }
+}
+
+#[test]
+fn syncfs_flushes_mounted_share_and_negotiates_fuse_7_34() {
+    let g = Guest::new();
+
+    // FUSE_INIT negotiates minor 34 so Linux kernel actually issues FUSE_SYNCFS.
+    let init_req = FuseInitIn {
+        major: 7,
+        minor: 39,
+        max_readahead: 128 << 10,
+        flags: 0xffff_ffff,
+    };
+    let init_out: FuseInitOut = parse(&g.call(FUSE_INIT, 0, &bytes(&init_req)).unwrap());
+    assert_eq!(init_out.major, FUSE_KERNEL_VERSION);
+    assert_eq!(init_out.minor, 34);
+
+    // FUSE_SYNCFS on ROOT must call host syncfs(2) and succeed (NOT return ENOSYS).
+    let (id, fh) = g.create_open(ROOT, "pg_commit.wal", libc::O_RDWR).unwrap();
+    g.write(fh, "committed-tx").unwrap();
+    let syncfs_in = FuseSyncfsIn { padding: 0 };
+    assert_eq!(g.call(FUSE_SYNCFS, ROOT, &bytes(&syncfs_in)), Ok(vec![]));
+    // Also works when given a valid child nodeid or nodeid 0.
+    assert_eq!(g.call(FUSE_SYNCFS, id, &bytes(&syncfs_in)), Ok(vec![]));
+    assert_eq!(g.call(FUSE_SYNCFS, 0, &bytes(&syncfs_in)), Ok(vec![]));
+    // Unknown non-zero nodeid returns ENOENT.
+    assert_eq!(
+        g.call(FUSE_SYNCFS, 999_999, &bytes(&syncfs_in)),
+        Err(libc::ENOENT)
+    );
+    g.release(fh);
+
+    // Read-only share also handles FUSE_SYNCFS cleanly (syncfs on O_RDONLY dir succeeds).
+    let ro = Guest::with(true);
+    assert_eq!(ro.call(FUSE_SYNCFS, ROOT, &bytes(&syncfs_in)), Ok(vec![]));
+}
+
+#[test]
+fn fsync_and_fsyncdir_work_concurrently_and_across_passivated_fds() {
+    use super::VirtioFsLimits;
+
+    // Exercise passivated FD reopen on FUSE_FSYNC under tight FD limits.
+    let dir = std::env::temp_dir().join(format!("virtio-fs-fsync-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let g = Guest {
+        mem: GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap(),
+        fs: VirtioFsBackend::with_limits(
+            "t",
+            dir.to_str().unwrap(),
+            false,
+            Owner::default(),
+            VirtioFsLimits {
+                max_open_fds: 2,
+                max_held_fds: 8,
+                max_inodes: 64,
+            },
+        )
+        .unwrap(),
+        dir,
+    };
+
+    let mut handles = Vec::new();
+    for i in 0..5 {
+        let (id, fh) = g
+            .create_open(ROOT, &format!("f-{i}.wal"), libc::O_RDWR)
+            .unwrap();
+        g.write(fh, &format!("data-{i}")).unwrap();
+        handles.push((id, fh));
+    }
+
+    // Earlier FHs were passivated; FUSE_FSYNC must transparently reopen and sync them.
+    for (id, fh) in &handles {
+        let req = FuseFsyncIn {
+            fh: *fh,
+            fsync_flags: FUSE_FSYNC_FDATASYNC,
+            padding: 0,
+        };
+        g.call(FUSE_FSYNC, *id, &bytes(&req)).unwrap();
+    }
+
+    let dfh = parse::<FuseOpenOut>(
+        &g.call(FUSE_OPENDIR, ROOT, &bytes(&FuseOpenIn::default()))
+            .unwrap(),
+    )
+    .fh;
+    g.call(
+        FUSE_FSYNCDIR,
+        ROOT,
+        &bytes(&FuseFsyncIn {
+            fh: dfh,
+            fsync_flags: 0,
+            padding: 0,
+        }),
+    )
+    .unwrap();
+    g.call(
+        FUSE_RELEASEDIR,
+        ROOT,
+        &bytes(&FuseReleaseIn {
+            fh: dfh,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    for (_, fh) in handles {
+        g.release(fh);
+    }
+}

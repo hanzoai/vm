@@ -194,11 +194,18 @@ pub fn write_zap_frame(
             format!("zap: frame payload exceeds limit: {}", payload.len()),
         ));
     }
-    const STACK_FRAME_LIMIT: usize = 4096;
+    const SMALL_STACK_LIMIT: usize = 512;
+    const LARGE_STACK_LIMIT: usize = 4096;
     let hdr = encode_header(msg_type, flags, req_id, payload);
-    if payload.len() <= STACK_FRAME_LIMIT {
+    if payload.len() <= SMALL_STACK_LIMIT {
         let total = ZAP_HEADER_SIZE + payload.len();
-        let mut stack = [0u8; ZAP_HEADER_SIZE + STACK_FRAME_LIMIT];
+        let mut stack = [0u8; ZAP_HEADER_SIZE + SMALL_STACK_LIMIT];
+        stack[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
+        stack[ZAP_HEADER_SIZE..total].copy_from_slice(payload);
+        w.write_all(&stack[..total])?;
+    } else if payload.len() <= LARGE_STACK_LIMIT {
+        let total = ZAP_HEADER_SIZE + payload.len();
+        let mut stack = [0u8; ZAP_HEADER_SIZE + LARGE_STACK_LIMIT];
         stack[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
         stack[ZAP_HEADER_SIZE..total].copy_from_slice(payload);
         w.write_all(&stack[..total])?;

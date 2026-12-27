@@ -199,6 +199,7 @@ impl InodeTable {
         self.by_id.get(&id).is_some_and(|i| !i.names.is_empty())
     }
 
+    #[allow(dead_code)]
     pub(super) fn stats(&self) -> (usize, usize, u64) {
         (self.by_id.len(), self.held_count, self.evicted_held_fds)
     }
@@ -209,6 +210,15 @@ impl InodeTable {
             return Err(os(libc::EROFS));
         }
         Ok(())
+    }
+
+    /// Validate `nodeid` and clone the share's `O_PATH` root FD so the caller can
+    /// reopen a real directory FD and invoke `syncfs(2)` outside the inode lock.
+    pub(super) fn syncfs_root(&self, nodeid: u64) -> Result<File> {
+        if nodeid != 0 && nodeid != ROOT && !self.by_id.contains_key(&nodeid) {
+            return Err(os(libc::ENOENT));
+        }
+        self.root.try_clone()
     }
 
     /// An `O_PATH` handle on the file `id` stands for, or ESTALE when none of its names

@@ -46,6 +46,7 @@ impl Default for BalloonConfig {
 }
 
 /// Snapshot of host-side memory reclamation performed by the balloon device.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BalloonStats {
     pub target_pages: u32,
@@ -79,6 +80,7 @@ impl BalloonBackend {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> BalloonStats {
         BalloonStats {
             target_pages: self.target_pages.load(Ordering::Relaxed),

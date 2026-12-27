@@ -62,6 +62,7 @@ impl Default for VirtioFsLimits {
 }
 
 /// Live resource accounting for a `VirtioFsBackend` instance.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtioFsStats {
     pub inodes: usize,
@@ -167,14 +168,13 @@ impl<'a> RequestReader<'a> {
     }
 
     fn read_struct<T: Copy + Default>(&mut self) -> Option<T> {
-        let size = std::mem::size_of::<T>();
-        let mut buf = vec![0u8; size];
-        if !self.read_bytes(&mut buf) {
-            return None;
-        }
         let mut val = T::default();
-        unsafe {
-            std::ptr::copy_nonoverlapping(buf.as_ptr(), &mut val as *mut T as *mut u8, size);
+        let size = std::mem::size_of::<T>();
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(&mut val as *mut T as *mut u8, size)
+        };
+        if !self.read_bytes(buf) {
+            return None;
         }
         Some(val)
     }
@@ -297,7 +297,9 @@ struct OpenHandle {
     flags: i32,
     is_dir: bool,
     /// `None` when passivated by LRU eviction; transparently reopened on next I/O.
-    file: Option<std::fs::File>,
+    /// Wrapped in `Arc` so blocking syscalls (`fsync`, `pread`, `pwrite`, `fallocate`)
+    /// can clone the handle and drop all share locks before entering the kernel.
+    file: Option<Arc<std::fs::File>>,
     last_used: u64,
 }
 
@@ -365,7 +367,7 @@ impl FhTable {
                 nodeid,
                 flags: flags & !libc::O_TRUNC,
                 is_dir,
-                file: Some(file),
+                file: Some(Arc::new(file)),
                 last_used: now,
             },
         );
@@ -373,13 +375,23 @@ impl FhTable {
         fh
     }
 
-    /// Borrow the live OS `File` for `fh`, transparently reopening a passivated
+    /// Fast path: return a cloned `Arc<File>` if `fh` currently has a live OS FD,
+    /// avoiding the `inodes` mutex altogether.
+    pub(super) fn get_live(&mut self, fh: u64) -> Option<Arc<std::fs::File>> {
+        let now = self.tick();
+        let h = self.handles.get_mut(&fh)?;
+        let file = h.file.as_ref().map(Arc::clone)?;
+        h.last_used = now;
+        Some(file)
+    }
+
+    /// Return a cloned `Arc<File>` for `fh`, transparently reopening a passivated
     /// regular file if it was evicted under FD pressure.
     fn get_or_reopen(
         &mut self,
         fh: u64,
         inodes: &mut InodeTable,
-    ) -> std::io::Result<&std::fs::File> {
+    ) -> std::io::Result<Arc<std::fs::File>> {
         let (needs_reopen, nodeid, flags) = match self.handles.get(&fh) {
             Some(h) => (h.file.is_none(), h.nodeid, h.flags),
             None => return Err(os(libc::EBADF)),
@@ -387,7 +399,7 @@ impl FhTable {
         if needs_reopen {
             self.reserve_fd(inodes, Some(fh))?;
             let node = inodes.node(nodeid)?;
-            let reopened = ops::open_regular(&node, flags as u32)?;
+            let reopened = Arc::new(ops::open_regular(&node, flags as u32)?);
             if let Some(h) = self.handles.get_mut(&fh) {
                 h.file = Some(reopened);
                 self.active_fds += 1;
@@ -396,7 +408,7 @@ impl FhTable {
         let now = self.tick();
         let h = self.handles.get_mut(&fh).ok_or_else(|| os(libc::EBADF))?;
         h.last_used = now;
-        h.file.as_ref().ok_or_else(|| os(libc::EBADF))
+        h.file.as_ref().map(Arc::clone).ok_or_else(|| os(libc::EBADF))
     }
 
     fn remove(&mut self, fh: u64) {
@@ -412,6 +424,7 @@ impl FhTable {
         self.active_fds = 0;
     }
 
+    #[allow(dead_code)]
     fn stats(&self) -> (usize, usize, u64) {
         let passivated = self.handles.len().saturating_sub(self.active_fds);
         (self.active_fds, passivated, self.evicted_open_fds)
@@ -444,8 +457,24 @@ enum Files {
 struct Dir {
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
+    read_only: bool,
     /// Guest ids to host ids and back.
     owner: Owner,
+}
+
+impl Dir {
+    /// Obtain a cloned `Arc<File>` for `fh` and release all share locks (`inodes` and `fhs`)
+    /// immediately so blocking syscalls (`fsync`, `pread`, `pwrite`, `fallocate`) execute
+    /// concurrently without holding the global share mutexes.
+    pub(super) fn file_for_fh(&self, fh: u64) -> std::io::Result<Arc<std::fs::File>> {
+        if let Some(file) = self.fhs.lock().unwrap().get_live(fh) {
+            return Ok(file);
+        }
+        // Slow path: passivated FD (reopen) or invalid FH. Respect strict `inodes -> fhs` lock order.
+        let mut inodes = self.inodes.lock().unwrap();
+        let mut fhs = self.fhs.lock().unwrap();
+        fhs.get_or_reopen(fh, &mut inodes)
+    }
 }
 
 impl VirtioFsBackend {
@@ -475,6 +504,7 @@ impl VirtioFsBackend {
                 Files::Dir(Dir {
                     inodes: Arc::new(Mutex::new(inodes)),
                     fhs: Arc::new(Mutex::new(FhTable::new(limits.max_open_fds))),
+                    read_only,
                     owner,
                 })
             }
@@ -485,6 +515,7 @@ impl VirtioFsBackend {
         })
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> VirtioFsStats {
         match &self.files {
             Files::Dir(dir) => {
@@ -676,6 +707,7 @@ impl Dir {
             FUSE_READ => self.op_read(&mut reader, &mut writer),
             FUSE_WRITE => self.op_write(&mut reader, &mut writer),
             FUSE_FSYNC | FUSE_FSYNCDIR => self.op_fsync(&mut reader),
+            FUSE_SYNCFS => self.op_syncfs(hdr.nodeid, &mut reader),
             FUSE_FALLOCATE => self.op_fallocate(&mut reader),
             FUSE_STATFS => self.op_statfs(hdr.nodeid, &mut writer),
             _ => Err(os(libc::ENOSYS)),
