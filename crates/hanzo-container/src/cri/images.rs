@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Result};
@@ -36,6 +36,9 @@ fn now_unix_ns() -> i64 {
 pub struct ImageStore {
     images_dir: PathBuf,
     images: Mutex<BTreeMap<String, CriImage>>,
+    /// One pull per image reference: a second pull of the same image waits for
+    /// the first and reuses its rootfs instead of downloading it again.
+    inflight: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl ImageStore {
@@ -44,7 +47,32 @@ impl ImageStore {
         Self {
             images_dir,
             images: Mutex::new(loaded),
+            inflight: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The image id for `raw_ref` when it is indexed and its rootfs is unpacked.
+    fn cached(&self, raw_ref: &str, normalized: &str) -> Option<String> {
+        let map = self.images.lock().unwrap();
+        let existing = map
+            .values()
+            .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
+        existing
+            .id
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() >= 24)
+            .is_some_and(|h| self.images_dir.join(&h[..24]).join("rootfs").is_dir())
+            .then(|| existing.id.clone())
+    }
+
+    /// The gate serialising pulls of one image reference.
+    fn gate(&self, normalized: &str) -> Arc<Mutex<()>> {
+        self.inflight
+            .lock()
+            .unwrap()
+            .entry(normalized.to_string())
+            .or_default()
+            .clone()
     }
 
     pub fn count(&self) -> usize {
@@ -135,23 +163,13 @@ impl ImageStore {
         let normalized = normalize_image_ref(raw_ref);
 
         // Return cached image immediately if already pulled AND unpacked on disk.
-        {
-            let map = self.images.lock().unwrap();
-            if let Some(existing) = map
-                .values()
-                .find(|img| image_matches(img, raw_ref) || image_matches(img, &normalized))
-            {
-                let has_rootfs = existing
-                    .id
-                    .strip_prefix("sha256:")
-                    .filter(|h| h.len() >= 24)
-                    .is_some_and(|h| self.images_dir.join(&h[..24]).join("rootfs").is_dir());
-                if has_rootfs {
-                    return Ok(CriPullImageResult {
-                        image_ref: existing.id.clone(),
-                    });
-                }
-            }
+        if let Some(image_ref) = self.cached(raw_ref, &normalized) {
+            return Ok(CriPullImageResult { image_ref });
+        }
+        let gate = self.gate(&normalized);
+        let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image_ref) = self.cached(raw_ref, &normalized) {
+            return Ok(CriPullImageResult { image_ref });
         }
 
         // Fall back to registries.yaml auth when caller supplies no credentials.
@@ -378,4 +396,32 @@ fn dir_usage(dir: &Path) -> (u64, u64) {
         }
     }
     (bytes, inodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_pulls_of_one_image_share_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ImageStore::open(dir.path().to_path_buf()));
+        let a = store.gate("oci.hanzo.ai/hanzoai/git-runner:9.2.2");
+        let b = store.gate("oci.hanzo.ai/hanzoai/git-runner:9.2.2");
+        let c = store.gate("oci.hanzo.ai/hanzoai/sandbox:1.3.17");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+
+        // The second puller blocks until the first releases its turn.
+        let held = a.lock().unwrap();
+        let s = Arc::clone(&store);
+        let waiter = std::thread::spawn(move || {
+            let g = s.gate("oci.hanzo.ai/hanzoai/git-runner:9.2.2");
+            let _turn = g.lock().unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        drop(held);
+        waiter.join().unwrap();
+    }
 }

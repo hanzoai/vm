@@ -328,7 +328,10 @@ pub fn pull_oci_image_for_arch(
     fs::create_dir_all(images_dir)
         .with_context(|| format!("creating images dir {}", images_dir.display()))?;
     crate::cri::layers::set_dir_0755(images_dir);
-    let staging_dir = images_dir.join(format!(".pull-{short_id}-{}", std::process::id()));
+    // Unique per call: two references to one image may pull at once.
+    static PULL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PULL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging_dir = images_dir.join(format!(".pull-{short_id}-{}-{seq}", std::process::id()));
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
@@ -375,16 +378,22 @@ pub fn pull_oci_image_for_arch(
     }
 
     let final_dir = images_dir.join(&short_id);
-    if final_dir.exists() {
-        let _ = fs::remove_dir_all(&final_dir);
+    if final_dir.join("rootfs").is_dir() {
+        // Another pull committed this image first; its rootfs may already back
+        // running containers, so keep it and drop ours.
+        let _ = fs::remove_dir_all(&staging_dir);
+    } else {
+        if final_dir.exists() {
+            let _ = fs::remove_dir_all(&final_dir);
+        }
+        fs::rename(&staging_dir, &final_dir).with_context(|| {
+            format!(
+                "committing pulled image {} -> {}",
+                staging_dir.display(),
+                final_dir.display()
+            )
+        })?;
     }
-    fs::rename(&staging_dir, &final_dir).with_context(|| {
-        format!(
-            "committing pulled image {} -> {}",
-            staging_dir.display(),
-            final_dir.display()
-        )
-    })?;
 
     Ok(PulledOciImage {
         image_id,
