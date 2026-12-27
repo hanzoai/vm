@@ -66,6 +66,7 @@ pub(crate) struct Plan {
     pub balloon: Option<BalloonConfig>,
     pub disk_size: u64,
     pub no_copy_rootfs: bool,
+    pub immutable_rootfs: bool,
     pub extra_disks: Vec<DiskConfig>,
     pub proxy_config: Option<vm_proxy::config::ProxyConfig>,
     pub net_tap: Option<TapConfig>,
@@ -127,6 +128,20 @@ fn require_capacity(target: u64, current: u64) -> Result<()> {
     Ok(())
 }
 
+/// Detect SquashFS (`hsqs` at offset 0) or EROFS (`0xe2e1f5e0` at offset 1024).
+fn is_immutable_rootfs(path: &str) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 4];
+    if file.read_exact_at(&mut head, 0).is_ok() && &head == b"hsqs" {
+        return true;
+    }
+    let mut sb = [0u8; 4];
+    file.read_exact_at(&mut sb, 1024).is_ok() && sb == [0xe2, 0xe1, 0xf5, 0xe0]
+}
+
 /// Run this before measuring or creating an instance. A checkpoint index
 /// describes a virtual disk, so its file length is not its disk capacity.
 fn validate_source_size(source: &str, indexed: bool, disk_size: u64) -> Result<()> {
@@ -149,7 +164,6 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
     let balloon = Some(BalloonConfig::default());
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
-    let no_copy_rootfs = vm.no_copy_rootfs;
     let allow_net = vm.allow_net || cfg.allow_net.unwrap_or(false);
     let allow_host_writes = vm.allow_host_writes || cfg.allow_host_writes.unwrap_or(false);
     let allow_absolute_mounts = vm.allow_absolute_mounts;
@@ -310,6 +324,10 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         }
     };
 
+    let immutable_rootfs =
+        vm.immutable_rootfs || (cas_index.is_none() && is_immutable_rootfs(&source));
+    let no_copy_rootfs = vm.no_copy_rootfs || immutable_rootfs;
+
     let disk_size = if no_copy_rootfs {
         anyhow::ensure!(
             cas_index.is_none(),
@@ -337,6 +355,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         balloon,
         disk_size,
         no_copy_rootfs,
+        immutable_rootfs,
         extra_disks,
         proxy_config,
         net_tap,
@@ -433,8 +452,8 @@ fn prepare_vm_in_dir(
     // CAS checkpoints don't need a file copy — the NBD server reads from the chunk store.
     // Persistent disks clone once atomically on first creation and boot in-place on subsequent starts.
     // Ephemeral Linux runs avoid copying the entire rootfs into /dev/shm:
-    //   - aarch64 (vm-linux): mounts source_rootfs directly with in-memory 4 KiB CoW overlay
-    //   - x86_64 (vm-ch): creates a 256 KiB qcow2 v3 thin overlay backed by source_rootfs
+    //   - immutable rootfs (SquashFS/EROFS or --immutable-rootfs): mounted read-only directly
+    //   - ext4 (vm-linux): mounts source_rootfs directly with in-memory 4 KiB CoW overlay
     if plan.no_copy_rootfs {
         anyhow::ensure!(
             !persist,
@@ -701,7 +720,8 @@ pub(crate) fn build_sandbox(
     let mut builder = Sandbox::builder()
         .kernel(&prepared.kernel_path)
         .rootfs(&prepared.work_rootfs)
-        .rootfs_read_only(prepared.no_copy_rootfs)
+        .rootfs_read_only(prepared.no_copy_rootfs || prepared.immutable_rootfs)
+        .overlay_rootfs(prepared.immutable_rootfs)
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
         .pin_cpus(prepared.pin_cpus)
@@ -1839,6 +1859,77 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("--no-copy-rootfs"));
+    }
+
+    #[test]
+    fn immutable_rootfs_auto_detects_squashfs_and_erofs_without_copy_or_resize() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("Image");
+        std::fs::write(&kernel, "synthetic kernel").unwrap();
+
+        let sqsh = dir.path().join("golden.sqsh");
+        let mut sqsh_bytes = vec![0u8; 4096];
+        sqsh_bytes[..4].copy_from_slice(b"hsqs");
+        std::fs::write(&sqsh, &sqsh_bytes).unwrap();
+        stamp::grant(sqsh.to_str().unwrap()).unwrap();
+
+        let erofs = dir.path().join("golden.erofs");
+        let mut erofs_bytes = vec![0u8; 4096];
+        erofs_bytes[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+        std::fs::write(&erofs, &erofs_bytes).unwrap();
+        stamp::grant(erofs.to_str().unwrap()).unwrap();
+
+        for img in [&sqsh, &erofs] {
+            let parsed = crate::cli::Cli::try_parse_from([
+                "hanzo-vm",
+                "run",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--rootfs",
+                img.to_str().unwrap(),
+                "true",
+            ])
+            .unwrap();
+            let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+                panic!("expected Run");
+            };
+            let p = plan(&vm, &Config::default(), None).unwrap();
+            assert!(p.immutable_rootfs, "{}", img.display());
+            assert!(p.no_copy_rootfs, "{}", img.display());
+            assert_eq!(p.disk_size, 1);
+
+            let prepared = prepare_vm_with_persist(p, true, None).unwrap();
+            assert_eq!(prepared.work_rootfs, img.to_str().unwrap());
+            assert_eq!(std::fs::metadata(img).unwrap().len(), 4096);
+            let _ = std::fs::remove_dir_all(&prepared.instance_dir);
+        }
+
+        // Explicit --immutable-rootfs on ext4 also avoids copy/resize.
+        let ext4 = dir.path().join("golden.ext4");
+        std::fs::write(&ext4, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        stamp::grant(ext4.to_str().unwrap()).unwrap();
+        let parsed = crate::cli::Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--rootfs",
+            ext4.to_str().unwrap(),
+            "--immutable-rootfs",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Run { vm, .. } = parsed.command else {
+            panic!("expected Run");
+        };
+        let p = plan(&vm, &Config::default(), None).unwrap();
+        assert!(p.immutable_rootfs);
+        assert!(p.no_copy_rootfs);
+        let prepared = prepare_vm_with_persist(p, true, None).unwrap();
+        assert_eq!(prepared.work_rootfs, ext4.to_str().unwrap());
+        assert_eq!(std::fs::metadata(&ext4).unwrap().len(), 2 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&prepared.instance_dir);
     }
 
     #[test]

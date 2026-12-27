@@ -50,12 +50,81 @@ pub fn command_line(verbose: bool, console: bool) -> String {
     }
 }
 
+/// Detected root filesystem format for `/dev/vda`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootfsFormat {
+    Ext4,
+    Squashfs,
+    Erofs,
+}
+
+impl RootfsFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Squashfs => "squashfs",
+            Self::Erofs => "erofs",
+        }
+    }
+
+    pub fn is_immutable(self) -> bool {
+        matches!(self, Self::Squashfs | Self::Erofs)
+    }
+}
+
+/// Detect rootfs filesystem format by magic bytes:
+/// - bytes `0..4 == b"hsqs"` -> `Squashfs`
+/// - bytes `1024..1028 == [0xe2, 0xe1, 0xf5, 0xe0]` -> `Erofs`
+/// - otherwise -> `Ext4`
+pub fn detect_rootfs_fstype(path: &std::path::Path) -> RootfsFormat {
+    use std::os::unix::fs::FileExt;
+    let Ok(file) = std::fs::File::open(path) else {
+        return RootfsFormat::Ext4;
+    };
+    let mut head = [0u8; 4];
+    if file.read_exact_at(&mut head, 0).is_ok() && &head == b"hsqs" {
+        return RootfsFormat::Squashfs;
+    }
+    let mut sb = [0u8; 4];
+    if file.read_exact_at(&mut sb, 1024).is_ok() && sb == [0xe2, 0xe1, 0xf5, 0xe0] {
+        return RootfsFormat::Erofs;
+    }
+    RootfsFormat::Ext4
+}
+
+/// Build the kernel command line for the given rootfs format and overlay mode.
+fn build_rootfs_command_line(
+    verbose: bool,
+    console: bool,
+    format: RootfsFormat,
+    read_only: bool,
+    overlay_rootfs: bool,
+) -> String {
+    let use_overlay = overlay_rootfs || format.is_immutable();
+    let effective_ro = read_only || use_overlay;
+    let mut cmdline = command_line(verbose, console);
+    if format != RootfsFormat::Ext4 {
+        cmdline = cmdline.replacen(
+            "rootfstype=ext4",
+            &format!("rootfstype={}", format.as_str()),
+            1,
+        );
+    }
+    if effective_ro {
+        cmdline = cmdline.replacen("root=/dev/vda rw", "root=/dev/vda ro", 1);
+    }
+    if use_overlay {
+        cmdline.push_str(" hanzo.overlay=tmpfs");
+    }
+    cmdline
+}
+
 // --- Mount, Disk, Balloon, and TAP types ---
 
-/// Per-mount `virtiofsd --cache` policy.
+/// Per-mount virtio-fs cache policy.
 ///
 /// Default is `None` (`Auto`),
-/// preserving commit `3efeaf2`: `--cache never` forces `FOPEN_DIRECT_IO` which
+/// preserving commit `3efeaf2`: `never` forces `FOPEN_DIRECT_IO` which
 /// breaks `MAP_SHARED` mmap (`ENODEV`) for guest databases (zapdb/Badger/SQLite).
 /// Mounts that do not require `MAP_SHARED` mmap can opt into `Never` (`:nocache`
 /// / `:cache=never`) to eliminate duplicate host/guest page-cache RSS.
@@ -143,6 +212,7 @@ pub struct VmConfigBuilder {
     kernel: Option<String>,
     rootfs: Option<String>,
     rootfs_read_only: bool,
+    overlay_rootfs: bool,
     extra_disks: Vec<DiskConfig>,
     initrd: Option<String>,
     cpus: usize,
@@ -169,6 +239,7 @@ impl VmConfigBuilder {
             kernel: None,
             rootfs: None,
             rootfs_read_only: false,
+            overlay_rootfs: false,
             extra_disks: Vec::new(),
             initrd: None,
             cpus: 2,
@@ -285,6 +356,14 @@ impl VmConfigBuilder {
         self
     }
 
+    /// Mount the rootfs strictly read-only and instruct PID 1 to pivot onto a
+    /// writable tmpfs-backed overlayfs root (`hanzo.overlay=tmpfs`). Automatically
+    /// enabled for SquashFS and EROFS rootfs images.
+    pub fn overlay_rootfs(mut self, enabled: bool) -> Self {
+        self.overlay_rootfs = enabled;
+        self
+    }
+
     /// Attach a secondary virtio-blk disk (`/dev/vdb`, `/dev/vdc`, ...).
     pub fn disk(mut self, config: DiskConfig) -> Self {
         self.extra_disks.push(config);
@@ -361,10 +440,17 @@ impl VmConfigBuilder {
             boot_loader.set_initrd(initrd);
         }
 
-        let mut cmdline = command_line(self.verbose, self.console);
-        if self.rootfs_read_only {
-            cmdline = cmdline.replacen("root=/dev/vda rw", "root=/dev/vda ro", 1);
-        }
+        let rootfs_format = detect_rootfs_fstype(std::path::Path::new(&rootfs_path));
+        let use_overlay = self.overlay_rootfs || rootfs_format.is_immutable();
+        let rootfs_read_only = self.rootfs_read_only || use_overlay;
+
+        let mut cmdline = build_rootfs_command_line(
+            self.verbose,
+            self.console,
+            rootfs_format,
+            rootfs_read_only,
+            use_overlay,
+        );
         if self.network_tap.is_some() {
             cmdline.push_str(" hanzo.net=tap");
         } else if let Some(ref cidr) = self.guest_cidr {
@@ -415,10 +501,10 @@ impl VmConfigBuilder {
         let nbd_attachment;
         let disk_attachment;
         let root_device = if let Some(ref uri) = self.nbd_uri {
-            nbd_attachment = NbdAttachment::new(uri, 30.0, self.rootfs_read_only)
+            nbd_attachment = NbdAttachment::new(uri, 30.0, rootfs_read_only)
                 .map_err(|e| anyhow::anyhow!("Failed to create NBD attachment: {}", e))?;
             VirtioBlockDevice::new(&nbd_attachment)
-        } else if self.rootfs_read_only {
+        } else if rootfs_read_only {
             disk_attachment = DiskImageAttachment::new(&rootfs_path, true).map_err(|e| {
                 anyhow::anyhow!("Failed to create read-only rootfs attachment: {}", e)
             })?;
@@ -1662,9 +1748,69 @@ mod tests {
     }
 
     #[test]
-    fn mount_cache_mode_strings_match_virtiofsd_cli() {
+    fn mount_cache_mode_strings_roundtrip() {
         assert_eq!(MountCacheMode::Auto.as_str(), "auto");
         assert_eq!(MountCacheMode::Never.as_str(), "never");
         assert_eq!(MountCacheMode::Always.as_str(), "always");
+    }
+
+    #[test]
+    fn detect_rootfs_fstype_identifies_squashfs_erofs_and_ext4() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vm-fstype-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sqsh = dir.join("root.sqsh");
+        std::fs::write(&sqsh, b"hsqs\x00\x00\x00\x00").unwrap();
+        assert_eq!(detect_rootfs_fstype(&sqsh), RootfsFormat::Squashfs);
+        assert_eq!(RootfsFormat::Squashfs.as_str(), "squashfs");
+
+        let erofs = dir.join("root.erofs");
+        let mut buf = vec![0u8; 2048];
+        buf[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+        std::fs::write(&erofs, &buf).unwrap();
+        assert_eq!(detect_rootfs_fstype(&erofs), RootfsFormat::Erofs);
+        assert_eq!(RootfsFormat::Erofs.as_str(), "erofs");
+
+        let ext4 = dir.join("root.ext4");
+        let mut f = std::fs::File::create(&ext4).unwrap();
+        f.write_all(&vec![0u8; 2048]).unwrap();
+        assert_eq!(detect_rootfs_fstype(&ext4), RootfsFormat::Ext4);
+        assert_eq!(RootfsFormat::Ext4.as_str(), "ext4");
+
+        // Missing or short files fall back to ext4.
+        assert_eq!(detect_rootfs_fstype(&dir.join("missing")), RootfsFormat::Ext4);
+        let short = dir.join("short");
+        std::fs::write(&short, b"ab").unwrap();
+        assert_eq!(detect_rootfs_fstype(&short), RootfsFormat::Ext4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_line_handles_immutable_and_overlay_rootfs() {
+        let rw = build_rootfs_command_line(false, false, RootfsFormat::Ext4, false, false);
+        assert!(rw.contains("root=/dev/vda rw rootfstype=ext4"));
+        assert!(!rw.contains("hanzo.overlay=tmpfs"));
+
+        let ro_ext4 = build_rootfs_command_line(false, false, RootfsFormat::Ext4, true, false);
+        assert!(ro_ext4.contains("root=/dev/vda ro rootfstype=ext4"));
+        assert!(!ro_ext4.contains("hanzo.overlay=tmpfs"));
+
+        let ov_ext4 = build_rootfs_command_line(false, false, RootfsFormat::Ext4, false, true);
+        assert!(ov_ext4.contains("root=/dev/vda ro rootfstype=ext4"));
+        assert!(ov_ext4.contains("hanzo.overlay=tmpfs"));
+
+        let sqsh = build_rootfs_command_line(false, false, RootfsFormat::Squashfs, false, false);
+        assert!(sqsh.contains("root=/dev/vda ro rootfstype=squashfs"));
+        assert!(sqsh.contains("hanzo.overlay=tmpfs"));
+
+        let erofs = build_rootfs_command_line(false, true, RootfsFormat::Erofs, false, false);
+        assert!(erofs.contains("root=/dev/vda ro rootfstype=erofs"));
+        assert!(erofs.contains("hanzo.overlay=tmpfs"));
+
+        let builder = Sandbox::builder().overlay_rootfs(true);
+        assert!(builder.overlay_rootfs);
     }
 }

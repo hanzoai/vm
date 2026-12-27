@@ -216,6 +216,120 @@ mod guest {
         true
     }
 
+    /// Returns true if the kernel command line contains the exact
+    /// whitespace-delimited token `hanzo.overlay=tmpfs`.
+    pub(crate) fn wants_tmpfs_overlay(cmdline: &str) -> bool {
+        cmdline
+            .split_whitespace()
+            .any(|tok| tok == "hanzo.overlay=tmpfs")
+    }
+
+    /// When `hanzo.overlay=tmpfs` is present on `/proc/cmdline`, layer a
+    /// writable tmpfs-backed overlayfs over the read-only root and `pivot_root`
+    /// onto it. Falls back to writable tmpfs mounts on `/tmp`, `/run`, and
+    /// `/var/tmp` if overlay/pivot fails so the guest still boots cleanly.
+    fn setup_tmpfs_root_overlay() {
+        use std::ffi::CString;
+
+        let mounted_proc = if !std::path::Path::new("/proc/cmdline").exists() {
+            mount_fs("proc", "/proc", "proc", None)
+        } else {
+            false
+        };
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        if mounted_proc {
+            let _ = unsafe { libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH) };
+        }
+        if !wants_tmpfs_overlay(&cmdline) {
+            return;
+        }
+
+        let candidates = ["/mnt/.root-overlay", "/run", "/mnt", "/tmp"];
+        let mut base: Option<&str> = None;
+        for dir in candidates {
+            let p = std::path::Path::new(dir);
+            if !p.is_dir() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if p.is_dir() && mount_fs("tmpfs", dir, "tmpfs", Some("mode=0755")) {
+                base = Some(dir);
+                break;
+            }
+        }
+
+        let Some(base) = base else {
+            stage("warning: no mountpoint available for tmpfs root overlay; falling back");
+            fallback_writable_tmpfs();
+            return;
+        };
+
+        let upper = format!("{base}/upper");
+        let work = format!("{base}/work");
+        let merged = format!("{base}/merged");
+        if std::fs::create_dir_all(&upper).is_err()
+            || std::fs::create_dir_all(&work).is_err()
+            || std::fs::create_dir_all(&merged).is_err()
+        {
+            stage("warning: failed to create overlay dirs; falling back to tmpfs mounts");
+            fallback_writable_tmpfs();
+            return;
+        }
+
+        let opts = format!("lowerdir=/,upperdir={upper},workdir={work}");
+        if !mount_fs("overlay", &merged, "overlay", Some(&opts)) {
+            stage("warning: overlayfs root mount failed; falling back to tmpfs mounts");
+            fallback_writable_tmpfs();
+            return;
+        }
+
+        let oldroot = format!("{merged}/.oldroot");
+        if std::fs::create_dir_all(&oldroot).is_err() {
+            let c_merged = CString::new(merged.as_str()).unwrap();
+            unsafe { libc::umount2(c_merged.as_ptr(), libc::MNT_DETACH) };
+            stage("warning: failed to create .oldroot; falling back to tmpfs mounts");
+            fallback_writable_tmpfs();
+            return;
+        }
+
+        let c_merged = CString::new(merged.as_str()).unwrap();
+        let c_oldroot = CString::new(oldroot.as_str()).unwrap();
+        let rc = unsafe {
+            libc::syscall(libc::SYS_pivot_root, c_merged.as_ptr(), c_oldroot.as_ptr())
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = unsafe { libc::umount2(c_merged.as_ptr(), libc::MNT_DETACH) };
+            stage(&format!(
+                "warning: pivot_root failed ({err}); falling back to tmpfs mounts"
+            ));
+            fallback_writable_tmpfs();
+            return;
+        }
+
+        unsafe {
+            let _ = libc::chdir(c"/".as_ptr());
+            // Move kernel-mounted devtmpfs onto the new root if present so
+            // existing device nodes stay live even if the image contains /dev/null.
+            let _ = libc::mount(
+                c"/.oldroot/dev".as_ptr(),
+                c"/dev".as_ptr(),
+                std::ptr::null(),
+                libc::MS_MOVE,
+                std::ptr::null(),
+            );
+            let _ = libc::umount2(c"/.oldroot".as_ptr(), libc::MNT_DETACH);
+        }
+        stage("writable tmpfs overlayfs root active");
+    }
+
+    fn fallback_writable_tmpfs() {
+        for dir in ["/tmp", "/run", "/var/tmp"] {
+            if std::path::Path::new(dir).is_dir() {
+                mount_fs("tmpfs", dir, "tmpfs", None);
+            }
+        }
+    }
+
     fn mount_filesystems() {
         mount_fs("proc", "/proc", "proc", None);
         mount_fs("sysfs", "/sys", "sysfs", None);
@@ -2016,6 +2130,7 @@ mod guest {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         );
 
+        setup_tmpfs_root_overlay();
         mount_filesystems();
         ensure_stdio();
         stage("filesystems mounted");
@@ -2024,10 +2139,8 @@ mod guest {
         // host's clock. The boot RTC is only good to a second.
         vm_guest::clock::set_at_boot();
 
-        match std::fs::read_to_string("/proc/cmdline")
-            .ok()
-            .and_then(|cmdline| auth::from_cmdline(&cmdline))
-        {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        match auth::from_cmdline(&cmdline) {
             Some(token) => {
                 set_token(token);
                 stage(auth::GUEST_AUTH);
@@ -2036,8 +2149,11 @@ mod guest {
         }
 
         // Fill /dev/vda if the host asked for a bigger disk than the image.
+        // Skip for immutable/overlay rootfs (SquashFS/EROFS or hanzo.overlay=tmpfs).
         // Runs off the critical path so the vsock listener opens sooner.
-        std::thread::spawn(grow_rootfs);
+        if !wants_tmpfs_overlay(&cmdline) {
+            std::thread::spawn(grow_rootfs);
+        }
 
         // Keep the clock on the host's for as long as the guest runs.
         std::thread::spawn(|| vm_guest::clock::keep(&std::sync::atomic::AtomicBool::new(false)));
@@ -2120,6 +2236,18 @@ mod guest {
             for cid in [0, 1, 3, 4, u32::MAX] {
                 assert!(!SockaddrVm::new(5000, cid).is_host(FULL), "cid {cid}");
             }
+        }
+
+        #[test]
+        fn wants_tmpfs_overlay_matches_exact_token() {
+            assert!(wants_tmpfs_overlay(
+                "root=/dev/vda ro rootfstype=squashfs hanzo.overlay=tmpfs quiet"
+            ));
+            assert!(wants_tmpfs_overlay("hanzo.overlay=tmpfs"));
+            assert!(!wants_tmpfs_overlay("root=/dev/vda rw rootfstype=ext4 quiet"));
+            assert!(!wants_tmpfs_overlay("hanzo.overlay=tmpfs2"));
+            assert!(!wants_tmpfs_overlay("foo=hanzo.overlay=tmpfs"));
+            assert!(!wants_tmpfs_overlay("hanzo.overlay=other"));
         }
 
         #[test]

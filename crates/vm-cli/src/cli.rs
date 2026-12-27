@@ -38,6 +38,10 @@ pub(crate) struct VmArgs {
     #[arg(long)]
     pub no_copy_rootfs: bool,
 
+    /// Mount the rootfs read-only with a writable tmpfs overlayfs in the guest (automatic for SquashFS/EROFS)
+    #[arg(long = "immutable-rootfs")]
+    pub immutable_rootfs: bool,
+
     /// Path to kernel
     #[arg(long, env = "HANZO_VM_KERNEL")]
     pub kernel: Option<String>,
@@ -534,6 +538,18 @@ mod tests {
 
     #[test]
     fn cli_parses_stage3_system_vm_flags() {
+        let parsed_imm = Cli::try_parse_from([
+            "hanzo-vm",
+            "run",
+            "--immutable-rootfs",
+            "true",
+        ])
+        .expect("immutable-rootfs parses");
+        match parsed_imm.command {
+            Commands::Run { vm, .. } => assert!(vm.immutable_rootfs),
+            _ => panic!("expected Run"),
+        }
+
         let run = Cli::try_parse_from([
             "hanzo-vm",
             "run",
