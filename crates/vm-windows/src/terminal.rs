@@ -71,15 +71,9 @@ impl StdinRelay {
     }
 
     pub fn wait(&self) -> StdinEvent {
-        if self.stopped.load(Ordering::Acquire) {
-            StdinEvent::Shutdown
-        } else {
+        if !self.stopped.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(25));
-            if self.stopped.load(Ordering::Acquire) {
-                StdinEvent::Shutdown
-            } else {
-                StdinEvent::Shutdown
-            }
         }
+        StdinEvent::Shutdown
     }
 }

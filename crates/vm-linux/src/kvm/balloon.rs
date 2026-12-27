@@ -115,7 +115,7 @@ impl BalloonBackend {
         let Ok(hva) = mem.get_host_address(GuestAddress(aligned_start)) else {
             return 0;
         };
-        if (hva as usize) % (page_size as usize) != 0 {
+        if !(hva as usize).is_multiple_of(page_size as usize) {
             return 0;
         }
         let rc =
@@ -150,7 +150,7 @@ impl BalloonBackend {
             let count = (len as usize) / 4;
             let mut buf = vec![0u8; count * 4];
             if count > 0 && mem.read_slice(&mut buf, GuestAddress(addr)).is_ok() {
-                for chunk in buf.chunks_exact(4) {
+                for chunk in buf.as_chunks::<4>().0 {
                     let pfn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
                     if inflate {
                         let gpa = pfn << BALLOON_PAGE_SHIFT;

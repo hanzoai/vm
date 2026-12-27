@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-container"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-vm"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -2020,7 +2020,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vm-core"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "vm-darwin"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -2057,7 +2057,7 @@ checksum = "7e21282841a059bb62627ce8441c491f09603622cd5a21c43bfedc85a2952f23"
 
 [[package]]
 name = "vm-guest"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "flate2",
  "ignore",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "vm-linux"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "crossbeam-channel",
  "kvm-bindings",
@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "vm-measure"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "libc",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "vm-proto"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "crc32fast",
  "serde",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "vm-proxy"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "boring",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "vm-sdk"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "vm-store"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "vm-windows"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "crossbeam-channel",
 ]

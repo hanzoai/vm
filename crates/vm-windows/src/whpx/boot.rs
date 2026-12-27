@@ -374,7 +374,7 @@ pub fn load_bzimage(
     let relocatable = image[BP_RELOCATABLE_KERNEL];
     let alignment = get_u32(image, BP_KERNEL_ALIGNMENT) as u64;
     let mut load_addr = (get_u32(image, BP_CODE32_START) as u64).max(HIMEM_START);
-    if relocatable != 0 && alignment.is_power_of_two() && load_addr % alignment != 0 {
+    if relocatable != 0 && alignment.is_power_of_two() && !load_addr.is_multiple_of(alignment) {
         load_addr = (load_addr + alignment - 1) & !(alignment - 1);
     }
     let init_size = if version >= 0x020a {

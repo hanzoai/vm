@@ -136,7 +136,7 @@ where
     if relocatable != 0
         && alignment.is_power_of_two()
         && alignment > 0
-        && load_addr % alignment != 0
+        && !load_addr.is_multiple_of(alignment)
     {
         load_addr = (load_addr + alignment - 1) & !(alignment - 1);
     }

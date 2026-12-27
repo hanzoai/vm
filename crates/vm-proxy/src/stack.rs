@@ -630,7 +630,7 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let cidr = GuestCidr::default();
-        let stack_cidr = cidr.clone();
+        let stack_cidr = cidr;
 
         let stack_thread = std::thread::spawn(move || {
             let mut stack = NetworkStack::new(host_fd, stack_cidr, event_tx, cmd_rx);
@@ -736,7 +736,7 @@ mod tests {
         let (cmd_tx, cmd_rx, wake_reader) = StackSender::channel_with_waker();
         assert!(wake_reader.is_some());
         let cidr = GuestCidr::default();
-        let stack_cidr = cidr.clone();
+        let stack_cidr = cidr;
 
         let stack_thread = std::thread::spawn(move || {
             let mut stack =

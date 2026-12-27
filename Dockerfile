@@ -1,14 +1,12 @@
 # Multi-arch production image for oci.hanzo.ai/hanzoai/vm (hanzo-container + hanzo-vm).
 #
-#   - linux/amd64: native Rust hanzo-container + pinned Cloud Hypervisor (vm-ch + KVM)
+#   - linux/amd64: native Rust hanzo-container + native Rust KVM VMM (vm-linux, zero external VMM)
 #   - linux/arm64: native Rust hanzo-container + native Rust KVM VMM (vm-linux, zero external VMM)
 #
 # Runs unprivileged (uid 1000, kvm supplemental group) serving native ZAP (zap-v1)
 # on /run/hanzo/vm.sock and :9654 with zero sudo or root containerd shim hacks.
 
 FROM rust:1-bookworm AS builder
-ARG TARGETARCH
-ARG CLOUD_HYPERVISOR_VERSION=v53.0
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -20,12 +18,7 @@ ENV RUSTC_WRAPPER="" \
 
 RUN cargo build --release --locked -p hanzo-container -p hanzo-vm && \
     mkdir -p /out/bin && \
-    cp target/release/hanzo-container target/release/hanzo-vm /out/bin/ && \
-    if [ "${TARGETARCH}" = "amd64" ]; then \
-        curl -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CLOUD_HYPERVISOR_VERSION}/cloud-hypervisor-static" \
-            -o /out/bin/cloud-hypervisor && \
-        chmod 0755 /out/bin/cloud-hypervisor; \
-    fi
+    cp target/release/hanzo-container target/release/hanzo-vm /out/bin/
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/hanzoai/vm" \
@@ -41,7 +34,7 @@ RUN apt-get update && \
     chown -R 1000:1000 /run/hanzo /var/lib/hanzo
 
 COPY --from=builder /out/bin/ /usr/local/bin/
-RUN ln -sf /usr/local/bin/hanzo-container /usr/local/bin/containerd-shim-kvm-v2
+RUN ln -sf /usr/local/bin/hanzo-container /usr/local/bin/hanzo-vm-runtime
 
 USER 1000:1000
 ENV HANZO_VM_HOME=/var/lib/hanzo/vm

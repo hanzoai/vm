@@ -56,7 +56,7 @@ pub(crate) mod b64_bytes {
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
-        if bytes.len() % 4 != 0 {
+        if !bytes.len().is_multiple_of(4) {
             return Err("invalid base64 length".into());
         }
         let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
@@ -90,7 +90,7 @@ pub(crate) mod b64_bytes {
         Ok(out)
     }
 
-    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&encode(bytes))
     }
 

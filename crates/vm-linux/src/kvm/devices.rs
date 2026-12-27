@@ -488,7 +488,7 @@ fn block_rw_iov_slice(
 
     if !is_write && done < total {
         let mut rem_zero = done;
-        for iov in &src_iovs[..] {
+        for iov in src_iovs {
             if rem_zero >= iov.iov_len {
                 rem_zero -= iov.iov_len;
                 continue;
@@ -683,16 +683,7 @@ impl BlockBackend {
         let disk_len = self.disk_len;
         let mut statuses = [VIRTIO_BLK_S_OK; URING_BATCH_MAX];
 
-        if count == 1 || self.uring.is_none() {
-            for (i, req) in self.pending_uring.iter().enumerate() {
-                let iovs = &self.iov_arena[req.iov_start..req.iov_start + req.iov_count];
-                if block_rw_iov_slice(fd, disk_len, req.disk_offset, iovs, req.total_len, req.is_write)
-                    .is_err()
-                {
-                    statuses[i] = VIRTIO_BLK_S_IOERR;
-                }
-            }
-        } else {
+        if let Some(uring) = self.uring.as_mut().filter(|_| count > 1) {
             use super::io_uring::UringOp;
             let mut ops = [UringOp::Fsync {
                 fd,
@@ -720,11 +711,7 @@ impl BlockBackend {
                 };
             }
             let mut cqes = [(0u64, 0i32); URING_BATCH_MAX];
-            let uring_res = self
-                .uring
-                .as_mut()
-                .unwrap()
-                .submit_and_wait(&ops[..count], &mut cqes[..count]);
+            let uring_res = uring.submit_and_wait(&ops[..count], &mut cqes[..count]);
             match uring_res {
                 Ok(n) => {
                     for &(user_data, res) in &cqes[..n] {
@@ -768,6 +755,15 @@ impl BlockBackend {
                             statuses[i] = VIRTIO_BLK_S_IOERR;
                         }
                     }
+                }
+            }
+        } else {
+            for (i, req) in self.pending_uring.iter().enumerate() {
+                let iovs = &self.iov_arena[req.iov_start..req.iov_start + req.iov_count];
+                if block_rw_iov_slice(fd, disk_len, req.disk_offset, iovs, req.total_len, req.is_write)
+                    .is_err()
+                {
+                    statuses[i] = VIRTIO_BLK_S_IOERR;
                 }
             }
         }
@@ -2761,8 +2757,8 @@ mod tests {
     fn net_config_read_byte_window_returns_full_mac() {
         let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x22];
         let mut got = [0u8; 6];
-        for i in 0..6 {
-            got[i] = mac_config_window(&mac, i as u64).to_le_bytes()[0];
+        for (i, slot) in got.iter_mut().enumerate() {
+            *slot = mac_config_window(&mac, i as u64).to_le_bytes()[0];
         }
         assert_eq!(got, mac);
         assert_eq!(

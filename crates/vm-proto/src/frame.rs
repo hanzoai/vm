@@ -255,11 +255,11 @@ pub fn read_zap_frame_into(
     Ok(Some((msg_type, flags, req_id)))
 }
 
+/// Decoded ZAP1 frame tuple: `(msg_type, flags, req_id, payload)`.
+pub type ZapFrame = (u8, u16, u32, Vec<u8>);
+
 /// Read a single CRC-verified ZAP1 frame. Returns `Ok(None)` on clean EOF at frame boundary.
-pub fn read_zap_frame(
-    r: &mut impl Read,
-    max_len: usize,
-) -> io::Result<Option<(u8, u16, u32, Vec<u8>)>> {
+pub fn read_zap_frame(r: &mut impl Read, max_len: usize) -> io::Result<Option<ZapFrame>> {
     let mut payload = Vec::new();
     match read_zap_frame_into(r, max_len, &mut payload)? {
         Some((msg_type, flags, req_id)) => Ok(Some((msg_type, flags, req_id, payload))),

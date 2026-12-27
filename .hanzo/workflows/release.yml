@@ -53,8 +53,9 @@ jobs:
       - name: Run locked security, store, and benchmark tests
         run: |
           set -euo pipefail
-          cargo test --locked --workspace --exclude vm-linux --exclude vm-darwin
+          cargo test --locked --workspace --exclude vm-darwin
           cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
+          cargo check --locked -p vm-windows --target x86_64-pc-windows-gnu
           python3 -m unittest scripts/test_benchmark_boot.py scripts/test_image_profiles.py scripts/test_benchmark_hanzo_container_vs_kvm.py scripts/test_qualify_hanzo_container_r9.py scripts/test_no_qemu_libvirt.py
 
   cli-darwin:
@@ -110,9 +111,7 @@ jobs:
       - name: Test, build, and package linux-${{ matrix.arch }}
         run: |
           set -euo pipefail
-          if [ "${{ matrix.arch }}" = "aarch64" ]; then
-            cargo test --locked --workspace --exclude vm-ch --exclude vm-darwin
-          fi
+          cargo test --locked --workspace --exclude vm-darwin
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/src"
           cargo build --release --locked -p hanzo-vm

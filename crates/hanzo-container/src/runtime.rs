@@ -1936,10 +1936,9 @@ fn resolve_sealing_key(override_key: Option<&str>) -> Result<SealingKey> {
 
 #[inline]
 fn is_all_zero_safe(slice: &[u8]) -> bool {
-    let chunks = slice.chunks_exact(8);
-    let rem = chunks.remainder();
+    let (chunks, rem) = slice.as_chunks::<8>();
     for c in chunks {
-        if u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0 {
+        if u64::from_ne_bytes(*c) != 0 {
             return false;
         }
     }

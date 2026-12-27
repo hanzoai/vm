@@ -2277,8 +2277,8 @@ mod tests {
         assert!(parse_mount_spec(&format!("vfs+unix:{}:relative", sock.display())).is_err());
 
         // Allowed outside CWD, from CWD '/', and without --allow-host-writes.
-        assert!(validate_mounts_policy(&[rw.clone()], false, false, std::path::Path::new("/")).is_ok());
-        assert!(validate_mounts_policy(&[rw.clone()], false, false, std::path::Path::new("/srv/app")).is_ok());
+        assert!(validate_mounts_policy(std::slice::from_ref(&rw), false, false, std::path::Path::new("/")).is_ok());
+        assert!(validate_mounts_policy(std::slice::from_ref(&rw), false, false, std::path::Path::new("/srv/app")).is_ok());
 
         // Host directory guards still apply when paired with a vfs+unix mount.
         let host_rw = MountConfig {

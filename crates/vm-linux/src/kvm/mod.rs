@@ -517,9 +517,7 @@ impl KvmVm {
         let total = self.vcpu_threads.len();
         let (lock, cvar) = &*self.pause_sync;
         let mut st = lock.lock().unwrap();
-        for slot in &mut st.captured {
-            *slot = None;
-        }
+        st.captured.fill(None);
         st.capture_gen = st.capture_gen.wrapping_add(1);
         cvar.notify_all();
 

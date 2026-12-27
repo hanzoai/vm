@@ -3165,10 +3165,12 @@ struct PoolState<T> {
 /// Reuses warm worker threads and per-worker scratch buffers across short-lived
 /// connections while spawning additional workers on demand for concurrent persistent
 /// streams, reclaiming idle workers after [`WORKER_IDLE_TIMEOUT`].
+type PoolHandler<T> = Arc<dyn Fn(T, &mut Vec<u8>, &mut Vec<u8>) + Send + Sync>;
+
 struct WorkerPool<T: Send + 'static> {
     name: &'static str,
     state: Arc<(Mutex<PoolState<T>>, Condvar)>,
-    handler: Arc<dyn Fn(T, &mut Vec<u8>, &mut Vec<u8>) + Send + Sync>,
+    handler: PoolHandler<T>,
 }
 
 impl<T: Send + 'static> WorkerPool<T> {

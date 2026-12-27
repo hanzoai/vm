@@ -45,6 +45,7 @@ impl ChunkJournal {
         let existed = path.try_exists()?;
         let mut file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(path)

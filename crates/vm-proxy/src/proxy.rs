@@ -125,7 +125,7 @@ impl ProxyEngine {
                 conn.id,
                 conn.dst,
                 data_rx,
-                cmd_tx.into(),
+                cmd_tx,
                 &config,
                 ca,
                 secrets,

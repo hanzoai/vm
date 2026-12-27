@@ -2,13 +2,12 @@
 """Regression guard: enforce zero QEMU and zero libvirt across hanzoai/vm.
 
 Hanzo VM uses strictly native hardware virtualization backends:
-  - Linux x86_64: Cloud Hypervisor (`crates/vm-ch`, pure-Rust qcow2 v3 overlay)
-  - Linux aarch64: in-process Rust KVM VMM (`crates/vm-linux`)
+  - Linux x86_64 & aarch64: in-process Rust KVM VMM (`crates/vm-linux`)
   - macOS: Apple Virtualization.framework (`crates/vm-darwin`)
+  - Windows: Windows Hypervisor Platform (`crates/vm-windows`)
 
 Pure-Rust qcow2 v3 thin-overlay header generation in `crates/vm-cli/src/boot.rs`
-and Cloud Hypervisor's native `image_type: "Qcow2"` block configuration are
-intentionally allowed; external QEMU binaries (`qemu-system-*`, `qemu-img`,
+is intentionally allowed; external QEMU binaries (`qemu-system-*`, `qemu-img`,
 `qemu-nbd`) and libvirt (`libvirt`, `go-libvirt`, `virsh`, `libvirtd`) are
 strictly forbidden.
 """
