@@ -1,5 +1,6 @@
 pub mod devices;
 pub mod layout;
+pub mod snapshot;
 pub mod virtio_fs;
 mod virtio_mmio;
 mod vsock;
@@ -13,6 +14,7 @@ mod arch;
 
 pub use self::arch::CONSOLE_DEVICE;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -32,14 +34,13 @@ use crate::error::VzError;
 struct PauseState {
     requested: bool,
     parked: usize,
+    capture_gen: u64,
+    captured: Vec<Option<Result<arch::VcpuSnapshot, VzError>>>,
 }
 
 pub struct KvmVm {
-    #[allow(dead_code)]
-    pub kvm: Kvm,
-    #[allow(dead_code)]
+    pub kvm: Arc<Kvm>,
     pub vm_fd: Arc<VmFd>,
-    #[allow(dead_code)]
     pub mem: GuestMemoryMmap,
     pub bus: Arc<MmioBus>,
     /// x86 I/O ports; empty on aarch64.
@@ -50,7 +51,9 @@ pub struct KvmVm {
     pause_flag: Arc<AtomicBool>,
     pause_sync: Arc<(Mutex<PauseState>, Condvar)>,
     pub(crate) vsock: Option<Arc<vsock::GuestVsock>>,
-    _platform: arch::Platform,
+    virtio_devices: Vec<Arc<VirtioMmioDevice>>,
+    platform: arch::Platform,
+    config: VmCreateConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +63,7 @@ pub struct VmDiskConfig {
     pub ephemeral: bool,
 }
 
+#[derive(Clone)]
 pub struct VmCreateConfig {
     pub cpu_count: usize,
     pub memory_bytes: u64,
@@ -82,8 +86,109 @@ pub struct VmCreateConfig {
 
 impl KvmVm {
     pub fn create(config: VmCreateConfig) -> Result<Self, VzError> {
-        let kvm =
-            Kvm::new().map_err(|e| VzError::new(format!("failed to open /dev/kvm: {}", e)))?;
+        let mut vm = Self::setup_shell(config)?;
+        let virtio_count = vm.virtio_devices.len() as u32;
+        arch::boot(
+            &vm.kvm,
+            &vm.vm_fd,
+            &vm.mem,
+            &vm.vcpus,
+            &vm.config,
+            virtio_count,
+            &mut vm.platform,
+        )?;
+        Ok(vm)
+    }
+
+    /// Restore a VM from a native snapshot directory created by [`Self::snapshot`].
+    pub fn from_snapshot(dir: &Path) -> Result<Self, VzError> {
+        let cfg_bytes = std::fs::read(dir.join("config.json"))
+            .map_err(|e| VzError::new(format!("read snapshot config.json: {e}")))?;
+        let snap_cfg: snapshot::SnapshotConfig = serde_json::from_slice(&cfg_bytes)
+            .map_err(|e| VzError::new(format!("parse snapshot config.json: {e}")))?;
+        if snap_cfg.format_version != snapshot::SNAPSHOT_FORMAT_VERSION {
+            return Err(VzError::new(format!(
+                "unsupported snapshot format_version {}",
+                snap_cfg.format_version
+            )));
+        }
+        if snap_cfg.arch != std::env::consts::ARCH {
+            return Err(VzError::new(format!(
+                "snapshot arch '{}' does not match host '{}'",
+                snap_cfg.arch,
+                std::env::consts::ARCH
+            )));
+        }
+
+        let state_bytes = std::fs::read(dir.join("state.json"))
+            .map_err(|e| VzError::new(format!("read snapshot state.json: {e}")))?;
+        let snap_state: snapshot::SnapshotState = serde_json::from_slice(&state_bytes)
+            .map_err(|e| VzError::new(format!("parse snapshot state.json: {e}")))?;
+
+        let create_config = VmCreateConfig {
+            cpu_count: snap_cfg.cpus,
+            memory_bytes: snap_cfg.memory_bytes,
+            kernel_path: snap_cfg.payload.kernel,
+            initrd_path: snap_cfg.payload.initrd,
+            command_line: snap_cfg.payload.cmdline,
+            serial_write_fd: None,
+            serial_read_fd: None,
+            disks: snap_cfg
+                .disks
+                .into_iter()
+                .map(|d| VmDiskConfig {
+                    path: d.path,
+                    read_only: d.read_only,
+                    ephemeral: d.ephemeral,
+                })
+                .collect(),
+            network_fd: None,
+            network_tap: snap_cfg.network_tap,
+            network_mac: snap_cfg.network_mac,
+            has_vsock: snap_cfg.has_vsock,
+            mounts: snap_cfg
+                .fs
+                .into_iter()
+                .map(|m| (m.tag, m.host_path, m.read_only))
+                .collect(),
+            nested_virt: snap_cfg.nested_virt,
+        };
+
+        let mut vm = Self::setup_shell(create_config)?;
+        snapshot::read_guest_memory(&vm.mem, &dir.join("memory-ranges"))?;
+
+        arch::restore(
+            &vm.kvm,
+            &vm.vm_fd,
+            &vm.vcpus,
+            vm.config.nested_virt,
+            &snap_state.arch,
+            &mut vm.platform,
+        )?;
+
+        if vm.virtio_devices.len() != snap_state.virtio.len() {
+            return Err(VzError::new(format!(
+                "snapshot virtio device count mismatch: expected {}, got {}",
+                snap_state.virtio.len(),
+                vm.virtio_devices.len()
+            )));
+        }
+        for (idx, (dev, dev_snap)) in vm
+            .virtio_devices
+            .iter()
+            .zip(snap_state.virtio.iter())
+            .enumerate()
+        {
+            dev.restore_state(dev_snap, dir, idx)
+                .map_err(|e| VzError::new(format!("restore virtio device {idx}: {e}")))?;
+        }
+        Ok(vm)
+    }
+
+    fn setup_shell(config: VmCreateConfig) -> Result<Self, VzError> {
+        let kvm = Arc::new(
+            Kvm::new().map_err(|e| VzError::new(format!("failed to open /dev/kvm: {}", e)))?,
+        );
         let vm_fd = kvm
             .create_vm()
             .map_err(|e| VzError::new(format!("failed to create VM: {}", e)))?;
@@ -115,7 +220,7 @@ impl KvmVm {
         let running = Arc::new(AtomicBool::new(false));
         let mut bus = MmioBus::new();
         let mut pio = MmioBus::new_pio();
-        arch::add_devices(
+        let platform = arch::add_devices(
             &vm_fd,
             &mut bus,
             &mut pio,
@@ -182,19 +287,15 @@ impl KvmVm {
                 arch::VIRTIO_MAX
             )));
         }
-        let virtio_count = backends.len() as u32;
+        let mut virtio_devices = Vec::with_capacity(backends.len());
         for (i, backend) in backends.into_iter().enumerate() {
             let (base, irq) = arch::virtio_slot(i as u32);
-            bus.add(
-                base,
-                layout::VIRTIO_MMIO_SIZE,
-                virtio_device(VirtioMmioDevice::new(
-                    backend,
-                    irq,
-                    vm_fd.clone(),
-                    mem.clone(),
-                ))?,
+            let dev = Arc::new(
+                VirtioMmioDevice::new(backend, irq, vm_fd.clone(), mem.clone())
+                    .map_err(|e| VzError::new(format!("failed to start a device: {e}")))?,
             );
+            bus.add(base, layout::VIRTIO_MMIO_SIZE, Box::new(dev.clone()));
+            virtio_devices.push(dev);
         }
 
         let mut vcpus = Vec::with_capacity(config.cpu_count);
@@ -206,8 +307,7 @@ impl KvmVm {
             );
         }
 
-        let platform = arch::boot(&kvm, &vm_fd, &mem, &vcpus, &config, virtio_count)?;
-
+        let cpu_count = config.cpu_count;
         Ok(KvmVm {
             kvm,
             vm_fd,
@@ -222,11 +322,15 @@ impl KvmVm {
                 Mutex::new(PauseState {
                     requested: false,
                     parked: 0,
+                    capture_gen: 0,
+                    captured: (0..cpu_count).map(|_| None).collect(),
                 }),
                 Condvar::new(),
             )),
             vsock,
-            _platform: platform,
+            virtio_devices,
+            platform,
+            config,
         })
     }
 
@@ -234,7 +338,8 @@ impl KvmVm {
         self.running.store(true, Ordering::Release);
 
         let vcpus = std::mem::take(&mut self.vcpus);
-        for vcpu in vcpus {
+        for (id, vcpu) in vcpus.into_iter().enumerate() {
+            let kvm = self.kvm.clone();
             let bus = self.bus.clone();
             let pio = self.pio.clone();
             let running = self.running.clone();
@@ -243,9 +348,9 @@ impl KvmVm {
 
             self.vcpu_threads.push(
                 std::thread::Builder::new()
-                    .name("vm-vcpu".into())
+                    .name(format!("vm-vcpu-{id}"))
                     .spawn(move || {
-                        vcpu_run_loop(vcpu, bus, pio, running, pause_flag, pause_sync)
+                        vcpu_run_loop(id, kvm, vcpu, bus, pio, running, pause_flag, pause_sync)
                     })
                     .map_err(|e| VzError::new(format!("failed to spawn vCPU: {}", e)))?,
             );
@@ -292,12 +397,105 @@ impl KvmVm {
         if !self.running.load(Ordering::Acquire) {
             return Err(VzError::new("VM is not running"));
         }
+        for dev in &self.virtio_devices {
+            dev.resume_after_snapshot();
+        }
         self.pause_flag.store(false, Ordering::Release);
         let (lock, cvar) = &*self.pause_sync;
         let mut st = lock.lock().unwrap();
         st.requested = false;
         cvar.notify_all();
         Ok(())
+    }
+
+    /// Snapshot guest RAM, vCPUs, interrupt controller, and virtio devices to `dir`.
+    /// Pauses the VM if not already paused, and leaves it paused on return.
+    pub fn snapshot(&mut self, dir: &Path) -> Result<(), VzError> {
+        snapshot::ensure_private_dir(dir)?;
+        self.pause()?;
+
+        let vcpu_snaps = self.capture_vcpus()?;
+        let arch_snap = arch::save_arch(&self.vm_fd, &self.platform, vcpu_snaps)?;
+
+        let mut virtio_snaps = Vec::with_capacity(self.virtio_devices.len());
+        for (idx, dev) in self.virtio_devices.iter().enumerate() {
+            virtio_snaps.push(
+                dev.snapshot_state(dir, idx)
+                    .map_err(|e| VzError::new(format!("snapshot virtio device {idx}: {e}")))?,
+            );
+        }
+
+        snapshot::write_guest_memory(&self.mem, &dir.join("memory-ranges"))?;
+
+        let snap_cfg = snapshot::SnapshotConfig {
+            format_version: snapshot::SNAPSHOT_FORMAT_VERSION,
+            arch: std::env::consts::ARCH.to_string(),
+            cpus: self.config.cpu_count,
+            memory_bytes: self.config.memory_bytes,
+            nested_virt: self.config.nested_virt,
+            payload: snapshot::SnapshotPayload {
+                cmdline: self.config.command_line.clone(),
+                kernel: self.config.kernel_path.clone(),
+                initrd: self.config.initrd_path.clone(),
+            },
+            disks: self
+                .config
+                .disks
+                .iter()
+                .map(|d| snapshot::SnapshotDisk {
+                    path: d.path.clone(),
+                    read_only: d.read_only,
+                    ephemeral: d.ephemeral,
+                })
+                .collect(),
+            fs: self
+                .config
+                .mounts
+                .iter()
+                .map(|(tag, host_path, read_only)| snapshot::SnapshotMount {
+                    tag: tag.clone(),
+                    host_path: host_path.clone(),
+                    read_only: *read_only,
+                })
+                .collect(),
+            has_vsock: self.config.has_vsock,
+            network_tap: self.config.network_tap.clone(),
+            network_mac: self.config.network_mac,
+        };
+        let snap_state = snapshot::SnapshotState {
+            arch: arch_snap,
+            virtio: virtio_snaps,
+        };
+        snapshot::write_private_json(&dir.join("state.json"), &snap_state)?;
+        snapshot::write_private_json(&dir.join("config.json"), &snap_cfg)?;
+        Ok(())
+    }
+
+    fn capture_vcpus(&self) -> Result<Vec<arch::VcpuSnapshot>, VzError> {
+        let total = self.vcpu_threads.len();
+        let (lock, cvar) = &*self.pause_sync;
+        let mut st = lock.lock().unwrap();
+        for slot in &mut st.captured {
+            *slot = None;
+        }
+        st.capture_gen = st.capture_gen.wrapping_add(1);
+        cvar.notify_all();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while st.captured.iter().take(total).any(Option::is_none) {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(VzError::new("timed out capturing paused vCPU state"));
+            }
+            let (next, _) = cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+
+        let mut out = Vec::with_capacity(total);
+        for slot in st.captured.iter_mut().take(total) {
+            out.push(slot.take().unwrap()?);
+        }
+        Ok(out)
     }
 
     pub fn stop(&mut self) {
@@ -327,20 +525,14 @@ impl Drop for KvmVm {
     }
 }
 
-fn virtio_device(
-    device: std::io::Result<VirtioMmioDevice>,
-) -> Result<Box<dyn MmioDevice>, VzError> {
-    match device {
-        Ok(device) => Ok(Box::new(device)),
-        Err(e) => Err(VzError::new(format!("failed to start a device: {e}"))),
-    }
-}
-
 // ===========================================================================
 // vCPU run loop
 // ===========================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn vcpu_run_loop(
+    id: usize,
+    kvm: Arc<Kvm>,
     mut vcpu: VcpuFd,
     bus: Arc<MmioBus>,
     pio: Arc<MmioBus>,
@@ -356,6 +548,7 @@ fn vcpu_run_loop(
         libc::sigaction(libc::SIGRTMIN(), &sa, std::ptr::null_mut());
     }
 
+    let mut seen_capture_gen = 0u64;
     while running.load(Ordering::Acquire) {
         if pause_flag.load(Ordering::Acquire) {
             let (lock, cvar) = &*pause_sync;
@@ -364,6 +557,17 @@ fn vcpu_run_loop(
                 st.parked += 1;
                 cvar.notify_all();
                 while st.requested && running.load(Ordering::Acquire) {
+                    if st.capture_gen != seen_capture_gen {
+                        seen_capture_gen = st.capture_gen;
+                        drop(st);
+                        let res = arch::save_vcpu(&kvm, &vcpu);
+                        st = lock.lock().unwrap();
+                        if let Some(slot) = st.captured.get_mut(id) {
+                            *slot = Some(res);
+                        }
+                        cvar.notify_all();
+                        continue;
+                    }
                     st = cvar.wait(st).unwrap();
                 }
                 st.parked -= 1;

@@ -8,6 +8,10 @@ mod boot;
 mod cpu;
 mod legacy;
 mod mptable;
+mod snapshot;
+
+pub type ArchSnapshot = snapshot::X86Snapshot;
+pub type VcpuSnapshot = snapshot::X86VcpuSnapshot;
 
 use std::fs::File;
 use std::io::Read;
@@ -41,8 +45,10 @@ pub const VIRTIO_MAX: u32 = VIRTIO_IRQS.len() as u32;
 /// `COMMAND_LINE_SIZE` on x86, terminator included.
 const CMDLINE_MAX: usize = 2048;
 
-/// Nothing outlives creation on x86: the irqchip belongs to the VM fd.
-pub struct Platform;
+/// Machine handles retained for live snapshot/restore.
+pub struct Platform {
+    uart: Arc<Mutex<legacy::Uart>>,
+}
 
 /// Guest RAM: below the MMIO hole, and the rest from 4 GiB.
 pub fn ram_regions(memory_bytes: u64) -> Vec<(GuestAddress, usize)> {
@@ -89,16 +95,13 @@ pub fn add_devices(
     serial_write_fd: Option<RawFd>,
     serial_read_fd: Option<RawFd>,
     running: &Arc<AtomicBool>,
-) {
-    pio.add(
-        legacy::COM1,
-        8,
-        Box::new(Mutex::new(legacy::Uart::new(
-            serial_write_fd,
-            serial_read_fd,
-            vm_fd.clone(),
-        ))),
-    );
+) -> Platform {
+    let uart = Arc::new(Mutex::new(legacy::Uart::new(
+        serial_write_fd,
+        serial_read_fd,
+        vm_fd.clone(),
+    )));
+    pio.add(legacy::COM1, 8, Box::new(uart.clone()));
     pio.add(
         acpi::PM_BASE,
         acpi::PM_LEN,
@@ -109,6 +112,7 @@ pub fn add_devices(
         1,
         Box::new(legacy::PowerPorts::new(running.clone())),
     );
+    Platform { uart }
 }
 
 /// Load the kernel and initrd, write the boot tables, set up the vCPUs.
@@ -119,7 +123,8 @@ pub fn boot(
     vcpus: &[VcpuFd],
     config: &VmCreateConfig,
     virtio_count: u32,
-) -> Result<Platform, VzError> {
+    _platform: &mut Platform,
+) -> Result<(), VzError> {
     let mut kernel_file = File::open(&config.kernel_path)
         .map_err(|e| VzError::new(format!("failed to open kernel: {}", e)))?;
     let kernel = Elf::load(
@@ -173,7 +178,31 @@ pub fn boot(
     if let Some(bsp) = vcpus.first() {
         cpu::enter_long_mode(bsp, kernel.kernel_load.0)?;
     }
-    Ok(Platform)
+    Ok(())
+}
+
+pub fn save_vcpu(kvm: &Kvm, vcpu: &VcpuFd) -> Result<VcpuSnapshot, VzError> {
+    snapshot::save_vcpu(kvm, vcpu)
+}
+
+pub fn save_arch(
+    vm_fd: &VmFd,
+    platform: &Platform,
+    vcpus: Vec<VcpuSnapshot>,
+) -> Result<ArchSnapshot, VzError> {
+    let vm = snapshot::save_vm(vm_fd, &platform.uart)?;
+    Ok(snapshot::X86Snapshot { vm, vcpus })
+}
+
+pub fn restore(
+    kvm: &Kvm,
+    vm_fd: &VmFd,
+    vcpus: &[VcpuFd],
+    nested_virt: bool,
+    snap: &ArchSnapshot,
+    platform: &mut Platform,
+) -> Result<(), VzError> {
+    snapshot::restore_vm_and_vcpus(kvm, vm_fd, vcpus, nested_virt, snap, &platform.uart)
 }
 
 /// The command line the guest is handed, with each virtio-mmio device named

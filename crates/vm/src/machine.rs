@@ -7,7 +7,9 @@
 use std::net::TcpStream;
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
 use crossbeam_channel::Receiver;
 
 use crate::backend::{self, VirtualMachine, VmState};
@@ -74,11 +76,11 @@ impl Machine {
         Self::Ch { vm, state_rx }
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn from_snapshot(dir: &Path) -> Result<Self> {
-        let vm = vm_ch::VirtualMachine::from_snapshot(dir)
+        let vm = VirtualMachine::from_snapshot(dir)
             .map_err(|e| anyhow!("Failed to restore snapshot: {}", e))?;
-        Ok(Self::from_ch(vm))
+        Ok(Self::from_native(vm))
     }
 
     pub(crate) fn start(&self) -> Result<()> {
@@ -193,19 +195,20 @@ impl Machine {
     }
 
     pub(crate) fn snapshot(&self, dir: &Path) -> Result<()> {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(target_os = "linux")]
         match self {
+            Self::Native(vm) => vm
+                .snapshot(dir)
+                .map_err(|e| anyhow!("Failed to snapshot VM: {}", e)),
+            #[cfg(target_arch = "x86_64")]
             Self::Ch { vm, .. } => vm
                 .snapshot(dir)
                 .map_err(|e| anyhow!("Failed to snapshot VM: {}", e)),
-            Self::Native(_) => bail!(
-                "live memory snapshot requires --live-snapshot (or VmConfigBuilder::live_snapshot(true)) on x86_64 Linux"
-            ),
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = dir;
-            bail!("live memory snapshot is currently supported on linux x86_64 (use checkpoint for disk snapshots)")
+            bail!("live memory snapshot is currently supported on Linux (use checkpoint for disk snapshots)")
         }
     }
 }

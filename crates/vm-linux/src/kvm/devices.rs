@@ -1,5 +1,6 @@
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{fence, AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_ioctls::VmFd;
@@ -220,6 +221,32 @@ pub trait VirtioBackend: Send {
         irq: u32,
     ) -> bool;
     fn reset(&mut self);
+
+    /// Quiesce device for a live snapshot, optionally persisting sidecar state
+    /// into `dir` and returning vhost/backend queue base indices to save.
+    fn pause_snapshot(&mut self, _dir: &Path, _dev_idx: usize) -> std::io::Result<Vec<u32>> {
+        Ok(Vec::new())
+    }
+
+    /// Undo any quiesce done by [`pause_snapshot`] when the original VM resumes.
+    fn resume_after_snapshot(&mut self) {}
+
+    /// Re-activate an already-negotiated device during snapshot restore.
+    #[allow(clippy::too_many_arguments)]
+    fn restore_activate(
+        &mut self,
+        queues: &mut [VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        vm_fd: &Arc<VmFd>,
+        irq: u32,
+        irq_state: Arc<IrqState>,
+        _vhost_bases: &[u32],
+        _dir: &Path,
+        _dev_idx: usize,
+    ) -> std::io::Result<()> {
+        self.activate(queues, mem, vm_fd, irq, irq_state);
+        Ok(())
+    }
 }
 
 // ===========================================================================
@@ -563,6 +590,59 @@ impl VirtioBackend for BlockBackend {
     }
 
     fn reset(&mut self) {}
+
+    fn pause_snapshot(&mut self, dir: &Path, dev_idx: usize) -> std::io::Result<Vec<u32>> {
+        use std::io::Write;
+        if let Some(ref cow) = self.cow_pages {
+            if !cow.is_empty() {
+                let cow_path = dir.join(format!("disk-{dev_idx}.cow"));
+                let mut f = super::snapshot::create_private_file(&cow_path)?;
+                f.write_all(&(cow.len() as u64).to_le_bytes())?;
+                for (&page_idx, page) in cow {
+                    f.write_all(&page_idx.to_le_bytes())?;
+                    f.write_all(&page[..])?;
+                }
+                f.sync_data()?;
+            }
+        } else if !self.read_only {
+            self.disk.sync_data()?;
+        }
+        Ok(Vec::new())
+    }
+
+    fn restore_activate(
+        &mut self,
+        _queues: &mut [VirtioQueueState],
+        _mem: &GuestMemoryMmap,
+        _vm_fd: &Arc<VmFd>,
+        _irq: u32,
+        _irq_state: Arc<IrqState>,
+        _vhost_bases: &[u32],
+        dir: &Path,
+        dev_idx: usize,
+    ) -> std::io::Result<()> {
+        use std::io::Read;
+        let cow_path = dir.join(format!("disk-{dev_idx}.cow"));
+        if cow_path.exists() {
+            if let Some(ref mut cow) = self.cow_pages {
+                let mut f = File::open(&cow_path)?;
+                let mut hdr = [0u8; 8];
+                f.read_exact(&mut hdr)?;
+                let count = u64::from_le_bytes(hdr) as usize;
+                cow.clear();
+                cow.reserve(count);
+                for _ in 0..count {
+                    let mut idx_buf = [0u8; 8];
+                    f.read_exact(&mut idx_buf)?;
+                    let page_idx = u64::from_le_bytes(idx_buf);
+                    let mut page = Box::new([0u8; COW_PAGE_SIZE]);
+                    f.read_exact(&mut page[..])?;
+                    cow.insert(page_idx, page);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ===========================================================================
@@ -883,10 +963,11 @@ impl VhostNetState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn activate(
+    fn activate_with_bases(
         &mut self,
         tap_fd: RawFd,
         queues: &[VirtioQueueState],
+        bases: &[u32],
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
@@ -955,7 +1036,7 @@ impl VhostNetState {
 
                 let vring_base = VhostVringState {
                     index: i as u32,
-                    num: 0,
+                    num: bases.get(i).copied().unwrap_or(0),
                 };
                 ioctl_check(VHOST_SET_VRING_BASE, (&raw const vring_base).cast())?;
 
@@ -1081,6 +1162,10 @@ pub struct NetBackend {
     shutdown_evt: EventFd,
     /// The guest has put buffers in its receive queue.
     refill_evt: EventFd,
+    /// Current userspace RX ring avail cursor for live snapshot.
+    rx_last_avail: Arc<AtomicU16>,
+    /// Saved queue state if paused for snapshot with vhost-net.
+    paused_vhost_bases: Vec<u32>,
 }
 
 impl NetBackend {
@@ -1097,6 +1182,8 @@ impl NetBackend {
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
             refill_evt: EventFd::new(libc::EFD_NONBLOCK).expect("eventfd"),
+            rx_last_avail: Arc::new(AtomicU16::new(0)),
+            paused_vhost_bases: Vec::new(),
         }
     }
 
@@ -1159,6 +1246,8 @@ impl NetBackend {
             rx_thread: None,
             shutdown_evt: EventFd::new(0).expect("eventfd"),
             refill_evt: EventFd::new(libc::EFD_NONBLOCK).expect("eventfd"),
+            rx_last_avail: Arc::new(AtomicU16::new(0)),
+            paused_vhost_bases: Vec::new(),
         })
     }
 }
@@ -1205,9 +1294,10 @@ impl VirtioBackend for NetBackend {
         }
 
         if let Some(ref mut vhost) = self.vhost {
-            match vhost.activate(
+            match vhost.activate_with_bases(
                 self.fd,
                 queues,
+                &[],
                 mem,
                 vm_fd,
                 irq,
@@ -1234,12 +1324,15 @@ impl VirtioBackend for NetBackend {
             _ => return,
         };
 
+        self.rx_last_avail
+            .store(rx_q.last_avail_idx, Ordering::Release);
         self.rx_running.store(true, Ordering::Release);
         let running = self.rx_running.clone();
         let fd = self.fd;
         let is_tap = self.is_tap;
         let shutdown_fd = self.shutdown_evt.as_raw_fd();
         let refill_fd = self.refill_evt.as_raw_fd();
+        let rx_last_avail = self.rx_last_avail.clone();
         let mem = mem.clone();
         let vm_fd = vm_fd.clone();
 
@@ -1254,6 +1347,7 @@ impl VirtioBackend for NetBackend {
                         refill_fd,
                         mem,
                         rx_q,
+                        rx_last_avail,
                         vm_fd,
                         irq,
                         irq_state,
@@ -1309,6 +1403,101 @@ impl VirtioBackend for NetBackend {
             vhost.call_evts.clear();
         }
     }
+
+    fn pause_snapshot(&mut self, _dir: &Path, _dev_idx: usize) -> std::io::Result<Vec<u32>> {
+        if let Some(ref mut vhost) = self.vhost {
+            if vhost.active {
+                let vhost_fd = vhost.file.as_raw_fd();
+                vhost.detach_backends();
+                let mut bases = Vec::with_capacity(2);
+                for index in 0..2u32 {
+                    let mut st = VhostVringState { index, num: 0 };
+                    if unsafe { libc::ioctl(vhost_fd, VHOST_GET_VRING_BASE, &mut st) } < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    bases.push(st.num);
+                }
+                self.paused_vhost_bases = bases.clone();
+                return Ok(bases);
+            }
+        }
+        Ok(vec![self.rx_last_avail.load(Ordering::Acquire) as u32])
+    }
+
+    fn resume_after_snapshot(&mut self) {
+        if !self.paused_vhost_bases.is_empty() {
+            if let Some(ref mut vhost) = self.vhost {
+                let vhost_fd = vhost.file.as_raw_fd();
+                for (i, &num) in self.paused_vhost_bases.iter().enumerate() {
+                    let st = VhostVringState {
+                        index: i as u32,
+                        num,
+                    };
+                    let backend = VhostVringFile {
+                        index: i as u32,
+                        fd: self.fd,
+                    };
+                    unsafe {
+                        libc::ioctl(vhost_fd, VHOST_SET_VRING_BASE, &st);
+                        if let Some(call) = vhost.call_evts.get(i) {
+                            let f = VhostVringFile {
+                                index: i as u32,
+                                fd: call.as_raw_fd(),
+                            };
+                            libc::ioctl(vhost_fd, VHOST_SET_VRING_CALL, &f);
+                        }
+                        if let Some(kick) = vhost.kick_evts.get(i) {
+                            let f = VhostVringFile {
+                                index: i as u32,
+                                fd: kick.as_raw_fd(),
+                            };
+                            libc::ioctl(vhost_fd, VHOST_SET_VRING_KICK, &f);
+                        }
+                        libc::ioctl(vhost_fd, VHOST_NET_SET_BACKEND, &backend);
+                    }
+                }
+            }
+            self.paused_vhost_bases.clear();
+        }
+    }
+
+    fn restore_activate(
+        &mut self,
+        queues: &mut [VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        vm_fd: &Arc<VmFd>,
+        irq: u32,
+        irq_state: Arc<IrqState>,
+        vhost_bases: &[u32],
+        _dir: &Path,
+        _dev_idx: usize,
+    ) -> std::io::Result<()> {
+        if let Some(q0) = queues.first_mut() {
+            if let Some(&b0) = vhost_bases.first() {
+                q0.last_avail_idx = b0 as u16;
+            }
+        }
+        if let Some(ref mut vhost) = self.vhost {
+            if vhost_bases.len() >= 2 {
+                if let Ok(handle) = vhost.activate_with_bases(
+                    self.fd,
+                    queues,
+                    vhost_bases,
+                    mem,
+                    vm_fd,
+                    irq,
+                    irq_state.clone(),
+                    self.rx_running.clone(),
+                    self.shutdown_evt.as_raw_fd(),
+                ) {
+                    self.rx_thread = Some(handle);
+                    return Ok(());
+                }
+            }
+        }
+        self.activate(queues, mem, vm_fd, irq, irq_state);
+        Ok(())
+    }
 }
 
 impl Drop for NetBackend {
@@ -1327,12 +1516,14 @@ fn net_rx_loop(
     refill_fd: RawFd,
     mem: GuestMemoryMmap,
     rx_q: VirtioQueueState,
+    rx_last_avail: Arc<AtomicU16>,
     vm_fd: Arc<VmFd>,
     irq: u32,
     irq_state: Arc<IrqState>,
     running: Arc<AtomicBool>,
 ) {
     let mut last_avail = rx_q.last_avail_idx;
+    rx_last_avail.store(last_avail, Ordering::Release);
     let mut used_idx: u16 = mem
         .read_obj::<u16>(GuestAddress(rx_q.used_addr + 2))
         .unwrap_or(0);
@@ -1406,6 +1597,7 @@ fn net_rx_loop(
         }
 
         if delivered > 0 {
+            rx_last_avail.store(last_avail, Ordering::Release);
             irq_state.raise(&vm_fd, irq, 1);
         }
     }
@@ -1492,6 +1684,10 @@ const fn vhost_iow_size(nr: u64, size: usize) -> u64 {
     (1u64 << 30) | ((size as u64) << 16) | (VHOST_VIRTIO << 8) | nr
 }
 
+const fn vhost_iowr_size(nr: u64, size: usize) -> u64 {
+    (3u64 << 30) | ((size as u64) << 16) | (VHOST_VIRTIO << 8) | nr
+}
+
 const VHOST_GET_FEATURES: u64 = vhost_ior_size(0x00, 8);
 const VHOST_SET_OWNER: u64 = vhost_io(0x01);
 const VHOST_SET_FEATURES: u64 = vhost_iow_size(0x00, 8); // sizeof(u64)
@@ -1499,6 +1695,7 @@ const VHOST_SET_MEM_TABLE: u64 = vhost_iow_size(0x03, 8); // sizeof(vhost_memory
 const VHOST_SET_VRING_NUM: u64 = vhost_iow_size(0x10, 8); // sizeof(vhost_vring_state)
 const VHOST_SET_VRING_ADDR: u64 = vhost_iow_size(0x11, 40); // sizeof(vhost_vring_addr) = 4+4+8+8+8+8
 const VHOST_SET_VRING_BASE: u64 = vhost_iow_size(0x12, 8);
+const VHOST_GET_VRING_BASE: u64 = vhost_iowr_size(0x12, 8);
 const VHOST_SET_VRING_KICK: u64 = vhost_iow_size(0x20, 8); // sizeof(vhost_vring_file)
 const VHOST_SET_VRING_CALL: u64 = vhost_iow_size(0x21, 8);
 const VHOST_NET_SET_BACKEND: u64 = vhost_iow_size(0x30, 8);
@@ -1589,41 +1786,17 @@ fn vhost_mem_table(mem: &GuestMemoryMmap) -> Option<VhostMemTable> {
     (table.header.nregions > 0).then_some(table)
 }
 
-impl VirtioBackend for VhostVsockBackend {
-    fn device_id(&self) -> u32 {
-        19
-    }
-
-    fn device_features(&self) -> u64 {
-        VIRTIO_F_VERSION_1
-    }
-
-    fn queue_count(&self) -> usize {
-        3
-    }
-    fn queue_max_size(&self) -> u16 {
-        256
-    }
-
-    fn config_read(&self, offset: u64) -> u32 {
-        match offset {
-            0 => self.claim.cid(),
-            _ => 0,
-        }
-    }
-
-    fn config_write(&mut self, _: u64, _: u32) {}
-
-    fn activate(
+impl VhostVsockBackend {
+    fn activate_with_bases(
         &mut self,
         queues: &[VirtioQueueState],
+        bases: &[u32],
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
         irq_state: Arc<IrqState>,
     ) {
         let vhost_fd = self.claim.file.as_raw_fd();
-        // A partially programmed queue must not become a client endpoint.
         macro_rules! configure {
             ($request:expr, $arg:expr) => {
                 if libc::ioctl(vhost_fd, $request, $arg) < 0 {
@@ -1637,8 +1810,6 @@ impl VirtioBackend for VhostVsockBackend {
             };
         }
         unsafe {
-            // Negotiate features — get supported, intersect, set
-            // _IOR(VHOST_VIRTIO, 0, u64): dir=read<<30, size=8<<16, type<<8, nr=0.
             let get_features: u64 = (2u64 << 30) | (8u64 << 16) | (VHOST_VIRTIO << 8);
             let mut avail_features: u64 = 0;
             configure!(get_features, &mut avail_features);
@@ -1650,7 +1821,6 @@ impl VirtioBackend for VhostVsockBackend {
             };
             configure!(VHOST_SET_MEM_TABLE, &mem_table);
 
-            // Set up vrings — only RX (0) and TX (1)
             if queues.len() < 2 || queues[..2].iter().any(|q| !q.ready || q.size == 0) {
                 return;
             }
@@ -1673,7 +1843,7 @@ impl VirtioBackend for VhostVsockBackend {
 
                 let vring_base = VhostVringState {
                     index: i as u32,
-                    num: 0,
+                    num: bases.get(i).copied().unwrap_or(0),
                 };
                 configure!(VHOST_SET_VRING_BASE, &vring_base);
 
@@ -1686,7 +1856,6 @@ impl VirtioBackend for VhostVsockBackend {
                 };
                 configure!(VHOST_SET_VRING_CALL, &call_file);
 
-                // KICK last — starts the vhost data plane
                 let kick_file = VhostVringFile {
                     index: i as u32,
                     fd: kick_evt.as_raw_fd(),
@@ -1700,8 +1869,6 @@ impl VirtioBackend for VhostVsockBackend {
             let running: libc::c_int = 1;
             configure!(VHOST_VSOCK_SET_RUNNING, &running);
 
-            // Can't use KVM_IRQFD because we need to set InterruptStatus
-            // BEFORE the interrupt reaches the guest.
             self.irq_running.store(true, Ordering::Release);
             let irq_running = self.irq_running.clone();
             let vm_fd_clone = vm_fd.clone();
@@ -1738,14 +1905,81 @@ impl VirtioBackend for VhostVsockBackend {
                                     irq_state.raise(&vm_fd_clone, irq, 1);
                                 }
                             }
-                            // shutdown_evt readable → the flag flipped;
-                            // the loop condition exits on the next check.
                         }
                     }
                 })
                 .ok();
             self.claim.set_ready(self.irq_thread.is_some());
         }
+    }
+
+    /// Inject `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` (`id = 0`) into the event
+    /// queue (queue 2) so a restored guest re-reads its new `guest_cid` from
+    /// config space and resets any stale pre-snapshot sockets.
+    fn send_transport_reset(
+        queues: &mut [VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        vm_fd: &Arc<VmFd>,
+        irq: u32,
+        irq_state: &Arc<IrqState>,
+    ) {
+        let Some(q) = queues.get_mut(2) else { return };
+        if !q.ready || q.size == 0 {
+            return;
+        }
+        let cur_avail = avail_idx(mem, q.avail_addr);
+        if q.last_avail_idx == cur_avail {
+            return;
+        }
+        let head = avail_ring_entry(mem, q.avail_addr, q.size, q.last_avail_idx);
+        let desc = read_desc(mem, q.desc_addr, head);
+        if (desc.flags & VRING_DESC_F_WRITE) == 0 || desc.len < 4 {
+            return;
+        }
+        let _ = mem.write_obj::<u32>(0, GuestAddress(desc.addr));
+        let used_idx = mem
+            .read_obj::<u16>(GuestAddress(q.used_addr + 2))
+            .unwrap_or(0);
+        write_used(mem, q.used_addr, q.size, used_idx, head as u32, 4);
+        q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
+        irq_state.raise(vm_fd, irq, 1);
+    }
+}
+
+impl VirtioBackend for VhostVsockBackend {
+    fn device_id(&self) -> u32 {
+        19
+    }
+
+    fn device_features(&self) -> u64 {
+        VIRTIO_F_VERSION_1
+    }
+
+    fn queue_count(&self) -> usize {
+        3
+    }
+    fn queue_max_size(&self) -> u16 {
+        256
+    }
+
+    fn config_read(&self, offset: u64) -> u32 {
+        match offset {
+            0 => self.claim.cid(),
+            _ => 0,
+        }
+    }
+
+    fn config_write(&mut self, _: u64, _: u32) {}
+
+    fn activate(
+        &mut self,
+        queues: &[VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        vm_fd: &Arc<VmFd>,
+        irq: u32,
+        irq_state: Arc<IrqState>,
+    ) {
+        self.activate_with_bases(queues, &[], mem, vm_fd, irq, irq_state);
     }
 
     fn process_queue(
@@ -1756,7 +1990,6 @@ impl VirtioBackend for VhostVsockBackend {
         _vm_fd: &Arc<VmFd>,
         _irq: u32,
     ) -> bool {
-        // Signal the kick eventfd so the vhost kernel module processes the queue.
         if let Some(evt) = self.kick_evts.get(queue_idx as usize) {
             let _ = evt.write(1);
         }
@@ -1767,8 +2000,6 @@ impl VirtioBackend for VhostVsockBackend {
         self.claim.set_ready(false);
         if self.irq_running.swap(false, Ordering::AcqRel) {
             let stopped: libc::c_int = 0;
-            // Stop queue processing without releasing (and racing to reclaim)
-            // the guest address. Closing the device on drop releases it.
             unsafe {
                 libc::ioctl(
                     self.claim.file.as_raw_fd(),
@@ -1781,9 +2012,58 @@ impl VirtioBackend for VhostVsockBackend {
         if let Some(h) = self.irq_thread.take() {
             let _ = h.join();
         }
-        let _ = self.shutdown_evt.read(); // drain for the next activate
+        let _ = self.shutdown_evt.read();
         self.kick_evts.clear();
         self.call_evts.clear();
+    }
+
+    fn pause_snapshot(&mut self, _dir: &Path, _dev_idx: usize) -> std::io::Result<Vec<u32>> {
+        if !self.irq_running.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let vhost_fd = self.claim.file.as_raw_fd();
+        let stopped: libc::c_int = 0;
+        if unsafe { libc::ioctl(vhost_fd, VHOST_VSOCK_SET_RUNNING, &stopped) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut bases = Vec::with_capacity(2);
+        for index in 0..2u32 {
+            let mut st = VhostVringState { index, num: 0 };
+            if unsafe { libc::ioctl(vhost_fd, VHOST_GET_VRING_BASE, &mut st) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            bases.push(st.num);
+        }
+        Ok(bases)
+    }
+
+    fn resume_after_snapshot(&mut self) {
+        if self.irq_running.load(Ordering::Acquire) {
+            let running: libc::c_int = 1;
+            unsafe {
+                libc::ioctl(
+                    self.claim.file.as_raw_fd(),
+                    VHOST_VSOCK_SET_RUNNING,
+                    &running,
+                );
+            }
+        }
+    }
+
+    fn restore_activate(
+        &mut self,
+        queues: &mut [VirtioQueueState],
+        mem: &GuestMemoryMmap,
+        vm_fd: &Arc<VmFd>,
+        irq: u32,
+        irq_state: Arc<IrqState>,
+        vhost_bases: &[u32],
+        _dir: &Path,
+        _dev_idx: usize,
+    ) -> std::io::Result<()> {
+        self.activate_with_bases(queues, vhost_bases, mem, vm_fd, irq, irq_state.clone());
+        Self::send_transport_reset(queues, mem, vm_fd, irq, &irq_state);
+        Ok(())
     }
 }
 

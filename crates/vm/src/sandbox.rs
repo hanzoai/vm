@@ -781,7 +781,7 @@ fn redacted_console() -> Result<std::io::PipeWriter> {
 
 /// Write `token` into the kernel command line of the snapshot in `dir`, which
 /// is where a restore reads it from.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 fn record_token(dir: &std::path::Path, token: &Token) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join("config.json");
@@ -840,7 +840,7 @@ impl Sandbox {
 
     /// Restore a live memory+device snapshot from `dir` and resume execution.
     pub fn from_snapshot(dir: &std::path::Path) -> Result<Sandbox> {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(target_os = "linux")]
         {
             let cfg_bytes = std::fs::read(dir.join("config.json"))
                 .with_context(|| format!("reading snapshot config.json in {}", dir.display()))?;
@@ -877,16 +877,16 @@ impl Sandbox {
             }
             Ok(sandbox)
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = dir;
-            bail!("cold snapshot restore is currently supported on linux x86_64")
+            bail!("cold snapshot restore is currently supported on Linux")
         }
     }
 
     /// Replace the guest's run token with a fresh one, over a connection that
     /// presents the old. Afterwards only the fresh one is accepted.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     fn rekey(&mut self) -> Result<()> {
         let fresh = new_token()?;
         let mut stream = self.connect_vsock()?;
@@ -964,7 +964,7 @@ impl Sandbox {
 
     pub fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
         self.vm.snapshot(dir)?;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(target_os = "linux")]
         {
             // The guest's memory holds the token it holds now, which is not
             // the one the VMM was started with if the run was restored.

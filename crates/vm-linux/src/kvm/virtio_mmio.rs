@@ -5,6 +5,7 @@
 //! wakes the device's own thread, which does the work, and the two interrupt
 //! registers are answered without the lock that work holds.
 
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -12,6 +13,7 @@ use kvm_ioctls::VmFd;
 use vm_memory::GuestMemoryMmap;
 
 use super::devices::*;
+use super::snapshot::{VirtioMmioSnapshot, VirtioQueueSnapshot};
 
 /// Registers, queues and backend: everything the device's work needs.
 struct State {
@@ -113,6 +115,103 @@ impl VirtioMmioDevice {
             kick,
             worker: Some(worker),
         })
+    }
+
+    /// Snapshot this virtio-mmio transport and its backend while all vCPUs are parked.
+    pub fn snapshot_state(&self, dir: &Path, dev_idx: usize) -> std::io::Result<VirtioMmioSnapshot> {
+        let mut st = lock(&self.state);
+        let vhost_bases = st.backend.pause_snapshot(dir, dev_idx)?;
+        Ok(VirtioMmioSnapshot {
+            device_id: st.backend.device_id(),
+            dev_features_sel: st.dev_features_sel,
+            drv_features: st.drv_features,
+            drv_features_sel: st.drv_features_sel,
+            queue_sel: st.queue_sel,
+            status: st.status,
+            activated: st.activated,
+            irq_bits: self.irq_state.load(),
+            queues: st
+                .queues
+                .iter()
+                .map(|q| VirtioQueueSnapshot {
+                    max_size: q.max_size,
+                    size: q.size,
+                    ready: q.ready,
+                    desc_addr: q.desc_addr,
+                    avail_addr: q.avail_addr,
+                    used_addr: q.used_addr,
+                    last_avail_idx: q.last_avail_idx,
+                })
+                .collect(),
+            vhost_bases,
+        })
+    }
+
+    pub fn resume_after_snapshot(&self) {
+        lock(&self.state).backend.resume_after_snapshot();
+    }
+
+    /// Restore transport registers, queues, IRQ line state, and backend worker.
+    pub fn restore_state(
+        &self,
+        snap: &VirtioMmioSnapshot,
+        dir: &Path,
+        dev_idx: usize,
+    ) -> std::io::Result<()> {
+        let mut st = lock(&self.state);
+        if st.backend.device_id() != snap.device_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "virtio device {dev_idx} id mismatch: expected {}, got {}",
+                    snap.device_id,
+                    st.backend.device_id()
+                ),
+            ));
+        }
+        st.dev_features_sel = snap.dev_features_sel;
+        st.drv_features = snap.drv_features;
+        st.drv_features_sel = snap.drv_features_sel;
+        st.queue_sel = snap.queue_sel;
+        st.status = snap.status;
+        st.activated = snap.activated;
+        st.queues = snap
+            .queues
+            .iter()
+            .map(|q| VirtioQueueState {
+                max_size: q.max_size,
+                size: q.size,
+                ready: q.ready,
+                desc_addr: q.desc_addr,
+                avail_addr: q.avail_addr,
+                used_addr: q.used_addr,
+                last_avail_idx: q.last_avail_idx,
+            })
+            .collect();
+
+        if snap.irq_bits != 0 {
+            self.irq_state.raise(&self.vm_fd, self.irq, snap.irq_bits);
+        }
+
+        if snap.activated {
+            let mem = st.mem.clone();
+            let vm_fd = st.vm_fd.clone();
+            let irq = st.irq;
+            let irq_state = st.irq_state.clone();
+            let mut queues = st.queues.clone();
+            st.backend.restore_activate(
+                &mut queues,
+                &mem,
+                &vm_fd,
+                irq,
+                irq_state,
+                &snap.vhost_bases,
+                dir,
+                dev_idx,
+            )?;
+            st.queues = queues;
+        }
+        Ok(())
     }
 }
 
@@ -243,6 +342,16 @@ fn set_low(addr: &mut u64, val: u32) {
 
 fn set_high(addr: &mut u64, val: u32) {
     *addr = (*addr & 0xFFFF_FFFF) | ((val as u64) << 32);
+}
+
+impl MmioDevice for Arc<VirtioMmioDevice> {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        (**self).read(offset, data);
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) {
+        (**self).write(offset, data);
+    }
 }
 
 impl MmioDevice for VirtioMmioDevice {

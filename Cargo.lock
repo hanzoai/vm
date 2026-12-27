@@ -2204,6 +2204,8 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "linux-loader",
+ "serde",
+ "serde_json",
  "vm-fdt",
  "vm-memory 0.15.0",
  "vm-proto",

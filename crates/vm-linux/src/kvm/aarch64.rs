@@ -3,14 +3,18 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3;
-use kvm_bindings::{KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CTRL};
+use kvm_bindings::{
+    kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_mp_state, KVM_DEV_ARM_VGIC_GRP_ADDR,
+    KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+    KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT,
+};
 use kvm_ioctls::{DeviceFd, Kvm, VcpuFd, VmFd};
 use linux_loader::loader::{pe::PE, KernelLoader};
+use serde::{Deserialize, Serialize};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::devices::{MmioBus, MmioDevice};
@@ -80,7 +84,50 @@ pub const KVM_ARM_VCPU_POWER_OFF: u32 = 0;
 
 /// What the machine keeps alive for as long as it runs.
 pub struct Platform {
-    _gic: DeviceFd,
+    gic: Option<DeviceFd>,
+    pl011: Arc<Mutex<Pl011>>,
+    pl031: Arc<Mutex<Pl031>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pl011Snapshot {
+    pub lcr: u32,
+    pub cr: u32,
+    pub imsc: u32,
+    pub ibrd: u32,
+    pub fbrd: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pl031Snapshot {
+    pub mr: u32,
+    pub cr: u32,
+    pub imsc: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VcpuSnapshot {
+    pub mp_state: u32,
+    pub mpidr: u64,
+    pub regs: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GicV3Snapshot {
+    pub dist_u32: Vec<(u32, u32)>,
+    pub dist_irouter: Vec<(u32, u64)>,
+    pub dist_ctlr: u32,
+    pub redist_u32: Vec<(u64, Vec<(u32, u32)>)>,
+    pub redist_u64: Vec<(u64, Vec<(u32, u64)>)>,
+    pub cpu_sysregs: Vec<(u64, Vec<(u32, u64)>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchSnapshot {
+    pub gic: GicV3Snapshot,
+    pub pl011: Pl011Snapshot,
+    pub pl031: Pl031Snapshot,
+    pub vcpus: Vec<VcpuSnapshot>,
 }
 
 /// Guest RAM: one region at `DRAM_BASE`.
@@ -108,15 +155,18 @@ pub fn add_devices(
     serial_write_fd: Option<RawFd>,
     serial_read_fd: Option<RawFd>,
     _running: &Arc<AtomicBool>,
-) {
-    mmio.add(
-        UART_BASE,
-        UART_SIZE,
-        Box::new(Mutex::new(Pl011::new(serial_write_fd, serial_read_fd))),
-    );
+) -> Platform {
+    let pl011 = Arc::new(Mutex::new(Pl011::new(serial_write_fd, serial_read_fd)));
+    let pl031 = Arc::new(Mutex::new(Pl031::new()));
+    mmio.add(UART_BASE, UART_SIZE, Box::new(pl011.clone()));
     // PL031 RTC - needed so the guest boots with the host wall clock
     // (otherwise TLS certs are "not yet valid" since 1970-01-01).
-    mmio.add(RTC_BASE, RTC_SIZE, Box::new(Mutex::new(Pl031::new())));
+    mmio.add(RTC_BASE, RTC_SIZE, Box::new(pl031.clone()));
+    Platform {
+        gic: None,
+        pl011,
+        pl031,
+    }
 }
 
 /// Load the kernel and initrd, create the GIC, point the boot vCPU at the
@@ -128,7 +178,8 @@ pub fn boot(
     vcpus: &[VcpuFd],
     config: &VmCreateConfig,
     virtio_count: u32,
-) -> Result<Platform, VzError> {
+    platform: &mut Platform,
+) -> Result<(), VzError> {
     let mut kernel_file = File::open(&config.kernel_path)
         .map_err(|e| VzError::new(format!("failed to open kernel: {}", e)))?;
     // kernel_offset must be 2MB-aligned. The PE loader adds text_offset
@@ -173,7 +224,338 @@ pub fn boot(
     if let Some(vcpu) = vcpus.first() {
         set_reg(vcpu, REG_X0, fdt_addr)?;
     }
-    Ok(Platform { _gic: gic })
+    platform.gic = Some(gic);
+    Ok(())
+}
+
+const REG_MPIDR_EL1: u64 = 0x6030_0000_0013_c005;
+const REG_CNTV_CVAL_EL0: u64 = 0x6030_0000_0013_df02;
+const REG_CNTV_CTL_EL0: u64 = 0x6030_0000_0013_df01;
+const GIC_NR_IRQS: u32 = 128;
+
+const fn arm64_sysreg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+
+const GIC_CPU_SYSREGS: [u32; 9] = [
+    arm64_sysreg(3, 0, 12, 12, 5), // ICC_SRE_EL1
+    arm64_sysreg(3, 0, 4, 6, 0),   // ICC_PMR_EL1
+    arm64_sysreg(3, 0, 12, 8, 3),  // ICC_BPR0_EL1
+    arm64_sysreg(3, 0, 12, 12, 3), // ICC_BPR1_EL1
+    arm64_sysreg(3, 0, 12, 12, 4), // ICC_CTLR_EL1
+    arm64_sysreg(3, 0, 12, 12, 6), // ICC_IGRPEN0_EL1
+    arm64_sysreg(3, 0, 12, 12, 7), // ICC_IGRPEN1_EL1
+    arm64_sysreg(3, 0, 12, 8, 4),  // ICC_AP0R0_EL1
+    arm64_sysreg(3, 0, 12, 9, 0),  // ICC_AP1R0_EL1
+];
+
+fn mpidr_to_vgic_attr(mpidr: u64) -> u64 {
+    (((mpidr & 0xff_0000_0000) >> 8) | (mpidr & 0x00ff_ffff)) << 32
+}
+
+fn reg_size_bytes(reg_id: u64) -> usize {
+    let shift = ((reg_id & KVM_REG_SIZE_MASK) >> KVM_REG_SIZE_SHIFT) as u32;
+    1usize.checked_shl(shift).unwrap_or(8)
+}
+
+fn get_vcpu_reg_list(vcpu: &VcpuFd) -> Result<Vec<u64>, VzError> {
+    // _IOWR(0xAE, 0xb0, struct kvm_reg_list { __u64 n; __u64 reg[]; })
+    const KVM_GET_REG_LIST: libc::c_ulong = (3u64 << 30) | (8u64 << 16) | (0xae << 8) | 0xb0;
+    let mut buf = vec![0u64; 1];
+    let ret = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_GET_REG_LIST as _, buf.as_mut_ptr()) };
+    if ret < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::E2BIG) {
+            return Err(VzError::new(format!("KVM_GET_REG_LIST(probe): {err}")));
+        }
+    }
+    let count = buf[0] as usize;
+    buf.resize(1 + count, 0);
+    buf[0] = count as u64;
+    let ret = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_GET_REG_LIST as _, buf.as_mut_ptr()) };
+    if ret < 0 {
+        return Err(VzError::new(format!(
+            "KVM_GET_REG_LIST({count}): {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let actual = (buf[0] as usize).min(count);
+    Ok(buf[1..1 + actual].to_vec())
+}
+
+pub fn save_vcpu(_kvm: &Kvm, vcpu: &VcpuFd) -> Result<VcpuSnapshot, VzError> {
+    let mp_state = vcpu
+        .get_mp_state()
+        .map_err(|e| VzError::new(format!("KVM_GET_MP_STATE: {e}")))?
+        .mp_state;
+    let mut mpidr_bytes = [0u8; 8];
+    vcpu.get_one_reg(REG_MPIDR_EL1, &mut mpidr_bytes)
+        .map_err(|e| VzError::new(format!("KVM_GET_ONE_REG(MPIDR_EL1): {e}")))?;
+    let mpidr = u64::from_le_bytes(mpidr_bytes);
+
+    let reg_ids = get_vcpu_reg_list(vcpu)?;
+    let mut regs = Vec::with_capacity(reg_ids.len());
+    for reg_id in reg_ids {
+        let size = reg_size_bytes(reg_id);
+        let mut buf = vec![0u8; size];
+        if vcpu.get_one_reg(reg_id, &mut buf).is_ok() {
+            regs.push((reg_id, buf));
+        }
+    }
+    Ok(VcpuSnapshot {
+        mp_state,
+        mpidr,
+        regs,
+    })
+}
+
+pub fn save_arch(
+    _vm_fd: &VmFd,
+    platform: &Platform,
+    vcpus: Vec<VcpuSnapshot>,
+) -> Result<ArchSnapshot, VzError> {
+    let gic = platform
+        .gic
+        .as_ref()
+        .ok_or_else(|| VzError::new("GICv3 not initialized"))?;
+    let mpidrs: Vec<u64> = vcpus.iter().map(|v| v.mpidr).collect();
+    let gic_snap = save_gic(gic, &mpidrs)?;
+    let pl011 = {
+        let u = platform.pl011.lock().unwrap();
+        Pl011Snapshot {
+            lcr: u.lcr,
+            cr: u.cr,
+            imsc: u.imsc,
+            ibrd: u.ibrd,
+            fbrd: u.fbrd,
+        }
+    };
+    let pl031 = {
+        let r = platform.pl031.lock().unwrap();
+        Pl031Snapshot {
+            mr: r.mr,
+            cr: r.cr,
+            imsc: r.imsc,
+        }
+    };
+    Ok(ArchSnapshot {
+        gic: gic_snap,
+        pl011,
+        pl031,
+        vcpus,
+    })
+}
+
+pub fn restore(
+    _kvm: &Kvm,
+    vm_fd: &VmFd,
+    vcpus: &[VcpuFd],
+    _nested_virt: bool,
+    snap: &ArchSnapshot,
+    platform: &mut Platform,
+) -> Result<(), VzError> {
+    if vcpus.len() != snap.vcpus.len() {
+        return Err(VzError::new(format!(
+            "snapshot vCPU count mismatch: expected {}, got {}",
+            snap.vcpus.len(),
+            vcpus.len()
+        )));
+    }
+
+    // 1. Initialize every vCPU with PSCI_0_2 (without POWER_OFF; MP_STATE restores it).
+    for (id, vcpu) in vcpus.iter().enumerate() {
+        let mut kvi = kvm_bindings::kvm_vcpu_init::default();
+        vm_fd
+            .get_preferred_target(&mut kvi)
+            .map_err(|e| VzError::new(format!("KVM_ARM_PREFERRED_TARGET: {e}")))?;
+        kvi.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
+        vcpu.vcpu_init(&kvi)
+            .map_err(|e| VzError::new(format!("KVM_ARM_VCPU_INIT({id}): {e}")))?;
+    }
+
+    // 2. Create and restore GICv3.
+    let gic = create_gic(vm_fd, vcpus.len() as u64)?;
+    restore_gic(&gic, &snap.gic)?;
+    platform.gic = Some(gic);
+
+    // 3. Restore PL011 and PL031 device registers.
+    {
+        let mut u = platform.pl011.lock().unwrap();
+        u.lcr = snap.pl011.lcr;
+        u.cr = snap.pl011.cr;
+        u.imsc = snap.pl011.imsc;
+        u.ibrd = snap.pl011.ibrd;
+        u.fbrd = snap.pl011.fbrd;
+    }
+    {
+        let mut r = platform.pl031.lock().unwrap();
+        r.mr = snap.pl031.mr;
+        r.cr = snap.pl031.cr;
+        r.imsc = snap.pl031.imsc;
+    }
+
+    // 4. Restore vCPU registers (deferring timer CVAL/CTL until after CNT) and MP state.
+    for (id, (vcpu, vs)) in vcpus.iter().zip(snap.vcpus.iter()).enumerate() {
+        let mut deferred_timer: Vec<(u64, &[u8])> = Vec::new();
+        for (reg_id, bytes) in &vs.regs {
+            if *reg_id == REG_CNTV_CVAL_EL0 || *reg_id == REG_CNTV_CTL_EL0 {
+                deferred_timer.push((*reg_id, bytes.as_slice()));
+                continue;
+            }
+            // Ignore immutable ID/read-only registers that KVM rejects.
+            let _ = vcpu.set_one_reg(*reg_id, bytes);
+        }
+        for (reg_id, bytes) in deferred_timer {
+            let _ = vcpu.set_one_reg(reg_id, bytes);
+        }
+        vcpu.set_mp_state(kvm_mp_state {
+            mp_state: vs.mp_state,
+        })
+        .map_err(|e| VzError::new(format!("KVM_SET_MP_STATE({id}): {e}")))?;
+    }
+
+    Ok(())
+}
+
+fn gic_get_u32(gic: &DeviceFd, group: u32, attr: u64) -> Result<u32, VzError> {
+    let mut val: u32 = 0;
+    let mut da = kvm_bindings::kvm_device_attr {
+        group,
+        attr,
+        addr: &mut val as *mut u32 as u64,
+        flags: 0,
+    };
+    gic.get_device_attr(&mut da)
+        .map_err(|e| VzError::new(format!("GIC get(grp={group}, attr={attr:#x}): {e}")))?;
+    Ok(val)
+}
+
+fn gic_set_u32(gic: &DeviceFd, group: u32, attr: u64, val: u32) -> Result<(), VzError> {
+    let da = kvm_bindings::kvm_device_attr {
+        group,
+        attr,
+        addr: &val as *const u32 as u64,
+        flags: 0,
+    };
+    gic.set_device_attr(&da)
+        .map_err(|e| VzError::new(format!("GIC set(grp={group}, attr={attr:#x}): {e}")))
+}
+
+fn gic_get_u64(gic: &DeviceFd, group: u32, attr: u64) -> Result<u64, VzError> {
+    let mut val: u64 = 0;
+    let mut da = kvm_bindings::kvm_device_attr {
+        group,
+        attr,
+        addr: &mut val as *mut u64 as u64,
+        flags: 0,
+    };
+    gic.get_device_attr(&mut da)
+        .map_err(|e| VzError::new(format!("GIC get64(grp={group}, attr={attr:#x}): {e}")))?;
+    Ok(val)
+}
+
+fn gic_set_u64(gic: &DeviceFd, group: u32, attr: u64, val: u64) -> Result<(), VzError> {
+    let da = kvm_bindings::kvm_device_attr {
+        group,
+        attr,
+        addr: &val as *const u64 as u64,
+        flags: 0,
+    };
+    gic.set_device_attr(&da)
+        .map_err(|e| VzError::new(format!("GIC set64(grp={group}, attr={attr:#x}): {e}")))
+}
+
+fn save_gic(gic: &DeviceFd, mpidrs: &[u64]) -> Result<GicV3Snapshot, VzError> {
+    let dist_ctlr = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000)?;
+    let mut dist_u32 = Vec::new();
+    dist_u32.push((0x0010, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0010)?));
+    for base in [0x0080u32, 0x0100, 0x0200, 0x0300] {
+        for word in 1..(GIC_NR_IRQS / 32) {
+            let off = base + word * 4;
+            dist_u32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?));
+        }
+    }
+    for off in (0x0420u32..0x0400 + GIC_NR_IRQS).step_by(4) {
+        dist_u32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?));
+    }
+    for off in (0x0c08u32..0x0c00 + (GIC_NR_IRQS / 4)).step_by(4) {
+        dist_u32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?));
+    }
+    let mut dist_irouter = Vec::new();
+    for spi in 32..GIC_NR_IRQS {
+        let off = 0x6000 + spi * 8;
+        dist_irouter.push((off, gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?));
+    }
+
+    let mut redist_u32 = Vec::with_capacity(mpidrs.len());
+    let mut redist_u64 = Vec::with_capacity(mpidrs.len());
+    let mut cpu_sysregs = Vec::with_capacity(mpidrs.len());
+    for &mpidr in mpidrs {
+        let hi = mpidr_to_vgic_attr(mpidr);
+        let mut r32 = Vec::new();
+        for off in [
+            0x0000u32, 0x0010, 0x0014, 0x10080, 0x10100, 0x10200, 0x10300, 0x10c00, 0x10c04,
+        ] {
+            r32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, hi | off as u64)?));
+        }
+        for off in (0x10400u32..0x10420).step_by(4) {
+            r32.push((off, gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, hi | off as u64)?));
+        }
+        redist_u32.push((mpidr, r32));
+
+        let mut r64 = Vec::new();
+        for off in [0x0070u32, 0x0078] {
+            r64.push((off, gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, hi | off as u64)?));
+        }
+        redist_u64.push((mpidr, r64));
+
+        let mut sys = Vec::new();
+        for &sr in &GIC_CPU_SYSREGS {
+            if let Ok(v) = gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, hi | sr as u64) {
+                sys.push((sr, v));
+            }
+        }
+        cpu_sysregs.push((mpidr, sys));
+    }
+
+    Ok(GicV3Snapshot {
+        dist_u32,
+        dist_irouter,
+        dist_ctlr,
+        redist_u32,
+        redist_u64,
+        cpu_sysregs,
+    })
+}
+
+fn restore_gic(gic: &DeviceFd, snap: &GicV3Snapshot) -> Result<(), VzError> {
+    for &(off, val) in &snap.dist_u32 {
+        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+    }
+    for &(off, val) in &snap.dist_irouter {
+        gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+    }
+    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000, snap.dist_ctlr)?;
+
+    for (mpidr, regs) in &snap.redist_u64 {
+        let hi = mpidr_to_vgic_attr(*mpidr);
+        for &(off, val) in regs {
+            gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, hi | off as u64, val)?;
+        }
+    }
+    for (mpidr, regs) in &snap.redist_u32 {
+        let hi = mpidr_to_vgic_attr(*mpidr);
+        for &(off, val) in regs {
+            gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, hi | off as u64, val)?;
+        }
+    }
+    for (mpidr, regs) in &snap.cpu_sysregs {
+        let hi = mpidr_to_vgic_attr(*mpidr);
+        for &(sr, val) in regs {
+            let _ = gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, hi | sr as u64, val);
+        }
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -267,7 +649,7 @@ impl Pl011 {
     }
 }
 
-impl MmioDevice for Mutex<Pl011> {
+impl MmioDevice for Arc<Mutex<Pl011>> {
     fn read(&self, offset: u64, data: &mut [u8]) {
         let val = self.lock().unwrap().read_u32(offset);
         let len = data.len().min(4);
@@ -330,7 +712,7 @@ impl Pl031 {
     }
 }
 
-impl MmioDevice for Mutex<Pl031> {
+impl MmioDevice for Arc<Mutex<Pl031>> {
     fn read(&self, offset: u64, data: &mut [u8]) {
         let rtc = self.lock().unwrap();
         let val: u32 = match offset {
@@ -378,14 +760,26 @@ impl MmioDevice for Mutex<Pl031> {
 // ===========================================================================
 
 fn create_gic(vm_fd: &VmFd, _vcpu_count: u64) -> Result<DeviceFd, VzError> {
+    // Call KVM_CREATE_DEVICE directly with a mutable pointer: kvm-ioctls 0.18
+    // passes `&device` via `ioctl_with_ref`, allowing LLVM LTO to fold
+    // `gic_device.fd` back to 0.
+    const KVM_CREATE_DEVICE: libc::c_ulong =
+        (3u64 << 30) | ((std::mem::size_of::<kvm_bindings::kvm_create_device>() as u64) << 16)
+            | (0xae << 8)
+            | 0xe0;
     let mut gic_device = kvm_bindings::kvm_create_device {
         type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
         fd: 0,
         flags: 0,
     };
-    let gic_fd = vm_fd
-        .create_device(&mut gic_device)
-        .map_err(|e| VzError::new(format!("KVM_CREATE_DEVICE(GIC): {}", e)))?;
+    let ret = unsafe { libc::ioctl(vm_fd.as_raw_fd(), KVM_CREATE_DEVICE as _, &mut gic_device) };
+    if ret < 0 {
+        return Err(VzError::new(format!(
+            "KVM_CREATE_DEVICE(GIC): {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let gic_fd = unsafe { DeviceFd::from_raw_fd(gic_device.fd as RawFd) };
 
     let dist_addr: u64 = GIC_DIST_BASE;
     gic_fd

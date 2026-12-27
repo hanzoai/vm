@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_ioctls::VmFd;
+use serde::{Deserialize, Serialize};
 
 use super::acpi;
 use crate::kvm::devices::MmioDevice;
@@ -24,6 +25,18 @@ const LSR_DR: u8 = 0x01;
 const LSR_THRE: u8 = 0x20;
 const LSR_TEMT: u8 = 0x40;
 const MSR_DEFAULT: u8 = 0xb0; // DCD | DSR | CTS
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UartSnapshot {
+    pub dll: u8,
+    pub dlm: u8,
+    pub ier: u8,
+    pub fcr: u8,
+    pub lcr: u8,
+    pub mcr: u8,
+    pub scr: u8,
+    pub thr_empty_irq: bool,
+}
 
 /// Minimal 16550A UART for COM1 (`ttyS0`).
 pub struct Uart {
@@ -57,6 +70,30 @@ impl Uart {
             thr_empty_irq: false,
             rx_buf: VecDeque::new(),
         }
+    }
+
+    pub fn snapshot_state(&self) -> UartSnapshot {
+        UartSnapshot {
+            dll: self.dll,
+            dlm: self.dlm,
+            ier: self.ier,
+            fcr: self.fcr,
+            lcr: self.lcr,
+            mcr: self.mcr,
+            scr: self.scr,
+            thr_empty_irq: self.thr_empty_irq,
+        }
+    }
+
+    pub fn restore_state(&mut self, s: &UartSnapshot) {
+        self.dll = s.dll;
+        self.dlm = s.dlm;
+        self.ier = s.ier;
+        self.fcr = s.fcr;
+        self.lcr = s.lcr;
+        self.mcr = s.mcr;
+        self.scr = s.scr;
+        self.thr_empty_irq = s.thr_empty_irq;
     }
 
     fn pulse_irq(&self) {
@@ -196,7 +233,7 @@ impl Uart {
     }
 }
 
-impl MmioDevice for Mutex<Uart> {
+impl MmioDevice for Arc<Mutex<Uart>> {
     fn read(&self, offset: u64, data: &mut [u8]) {
         if let Some(slot) = data.first_mut() {
             *slot = self.lock().unwrap().read_byte(offset);

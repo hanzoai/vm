@@ -1,5 +1,6 @@
 use std::net::TcpStream;
 use std::os::unix::io::FromRawFd;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -71,6 +72,34 @@ impl VirtualMachine {
             paused,
             stop_signal,
         }
+    }
+
+    /// Restore a live memory+device snapshot from `dir` and resume execution.
+    pub fn from_snapshot(dir: &Path) -> Result<Self> {
+        let kvm_vm = kvm::KvmVm::from_snapshot(dir)?;
+        let (state_tx, state_rx) = bounded(4);
+        let vm = VirtualMachine {
+            vm: Mutex::new(Ok(kvm_vm)),
+            state_tx,
+            state_rx,
+            running: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        vm.start()?;
+        Ok(vm)
+    }
+
+    /// Snapshot guest RAM, vCPU registers, interrupt controller, and virtio
+    /// devices into `dir`. Pauses the VM if running and leaves it paused.
+    pub fn snapshot(&self, dir: &Path) -> Result<()> {
+        let mut vm = self.vm.lock().unwrap();
+        let kvm_vm = vm.as_mut().map_err(|e| e.clone())?;
+        kvm_vm.snapshot(dir)?;
+        if !self.paused.swap(true, Ordering::AcqRel) {
+            let _ = self.state_tx.try_send(VmState::Paused);
+        }
+        Ok(())
     }
 
     pub fn supported() -> bool {
