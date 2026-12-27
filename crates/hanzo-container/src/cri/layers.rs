@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -186,9 +186,12 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                 if dest.symlink_metadata().is_ok() {
                     remove_path_any(&dest)?;
                 }
-                let mut f = File::create(&dest)
+                let f = File::create(&dest)
                     .with_context(|| format!("creating unpacked file {}", dest.display()))?;
-                io::copy(&mut entry, &mut f)?;
+                let mut bw = BufWriter::with_capacity(IO_BUF_BYTES, f);
+                io::copy(&mut entry, &mut bw)?;
+                bw.flush()?;
+                drop(bw);
                 #[cfg(unix)]
                 {
                     let _ = std::os::unix::fs::chown(&dest, uid, gid);

@@ -119,6 +119,11 @@ enum Commands {
         /// Path to OCI bundle directory (overrides --bundle).
         bundle_path: Option<PathBuf>,
     },
+    /// Pre-pull an OCI image into `--state-dir`/cri/images (for warm node cutovers).
+    Pull {
+        /// OCI image reference (e.g. `oci.hanzo.ai/hanzoai/kv:9.2.2@sha256:...`).
+        image: String,
+    },
     /// Internal safe chroot + chdir + uid/gid/groups exec trampoline (zero unsafe).
     #[command(name = "__chroot-exec", hide = true)]
     ChrootExec {
@@ -207,6 +212,18 @@ fn main() -> Result<()> {
         Some(Commands::Benchmark { iterations }) => {
             let report = run_benchmark(iterations.max(1))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Commands::Pull { image }) => {
+            let store = hanzo_container::cri::ImageStore::open(cli.state_dir.join("cri/images"));
+            let res = store.pull(
+                hanzo_container::cri::CriImageSpec {
+                    image,
+                    annotations: std::collections::BTreeMap::new(),
+                },
+                None,
+                None,
+            )?;
+            println!("{}", res.image_ref);
         }
         Some(Commands::ChrootExec { .. }) => unreachable!("handled before tracing init"),
         None => {
@@ -913,6 +930,19 @@ mod cli_tests {
 
         let ver_cli = Cli::try_parse_from(["hanzo-container", "--version"]).unwrap();
         assert!(ver_cli.version);
+
+        let pull_cli = Cli::try_parse_from([
+            "hanzo-container",
+            "--state-dir",
+            "/tmp/test",
+            "pull",
+            "oci.hanzo.ai/hanzoai/kv:9.2.2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pull_cli.command,
+            Some(Commands::Pull { image }) if image == "oci.hanzo.ai/hanzoai/kv:9.2.2"
+        ));
 
         let serve_cli = Cli::try_parse_from([
             "hanzo-container",
