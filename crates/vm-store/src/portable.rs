@@ -101,7 +101,7 @@ impl CompatSpec {
         let vmm = if cfg!(target_os = "macos") {
             "vz".to_string()
         } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            "cloud-hypervisor".to_string()
+            "kvm-x86_64".to_string()
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             "kvm-aarch64".to_string()
         } else {

@@ -17,25 +17,17 @@ pub enum VmmBackend {
 impl VmmBackend {
     /// Select the native `hanzoai/vm` backend for the current compilation target.
     pub const fn host_default() -> Self {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(target_os = "linux")]
         {
             Self::VmLinux
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            Self::VmCh
         }
         #[cfg(target_os = "macos")]
         {
             Self::VmDarwin
         }
-        #[cfg(not(any(
-            all(target_os = "linux", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64"),
-            target_os = "macos"
-        )))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            Self::VmCh
+            Self::VmLinux
         }
     }
 
@@ -49,7 +41,7 @@ impl VmmBackend {
 
     /// Whether this backend supports live memory+device snapshot restore.
     pub const fn supports_memory_snapshot_restore(self) -> bool {
-        matches!(self, Self::VmCh)
+        matches!(self, Self::VmLinux | Self::VmCh)
     }
 
     /// Whether this backend supports in-place vCPU pause/resume.
@@ -191,15 +183,9 @@ mod tests {
         assert!(caps.hip_1146.forbidden_mount_rejection);
         assert!(caps.hip_1146.annotation_stripping);
 
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(target_os = "linux")]
         {
             assert_eq!(caps.vmm_backend, VmmBackend::VmLinux);
-            assert!(caps.exclusive_guest_cid);
-            assert!(caps.hip_1146.exclusive_guest_cid);
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            assert_eq!(caps.vmm_backend, VmmBackend::VmCh);
             assert!(caps.exclusive_guest_cid);
             assert!(caps.hip_1146.exclusive_guest_cid);
             assert!(caps.hip_1146.memory_snapshot_restore);

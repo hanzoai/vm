@@ -3,7 +3,6 @@
 #[cfg(target_os = "linux")]
 mod clone;
 pub mod gpu;
-mod machine;
 mod private;
 mod sandbox;
 
@@ -29,8 +28,7 @@ pub use vm_proto::{
 };
 
 // The platform backend: Virtualization.framework on macOS, native KVM on
-// Linux (arm64 and x86_64). On x86_64 Linux, cloud-hypervisor (vm-ch) remains
-// available solely for live memory snapshots and restore via `machine`.
+// Linux (arm64 and x86_64).
 #[cfg(target_os = "macos")]
 pub(crate) use vm_darwin as backend;
 #[cfg(target_os = "linux")]

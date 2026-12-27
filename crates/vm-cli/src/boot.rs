@@ -61,7 +61,6 @@ pub(crate) struct Plan {
     pub initrd_path: Option<String>,
     pub cpus: usize,
     pub nested_virt: bool,
-    pub live_snapshot: bool,
     pub memory: u64,
     pub balloon: Option<BalloonConfig>,
     pub disk_size: u64,
@@ -145,7 +144,6 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     trace_boot("plan start");
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
-    let live_snapshot = vm.live_snapshot;
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
     let balloon = Some(BalloonConfig::default());
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
@@ -332,7 +330,6 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         initrd_path,
         cpus,
         nested_virt,
-        live_snapshot,
         memory,
         balloon,
         disk_size,
@@ -454,13 +451,7 @@ fn prepare_vm_in_dir(
             }
         } else if discard
             && !persist
-            && try_ephemeral_cow(
-                &plan.source_rootfs,
-                &instance_dir,
-                &mut work_rootfs,
-                target,
-                plan.live_snapshot,
-            )?
+            && try_ephemeral_cow(&plan.source_rootfs, &mut work_rootfs, target)?
         {
             skip_resize = true;
         } else {
@@ -543,98 +534,27 @@ fn prepare_vm_in_dir(
 
 /// Zero-copy ephemeral disk setup on Linux.
 /// Native KVM (`vm-linux`) uses an in-memory 4 KiB CoW overlay over the raw
-/// backing image; Cloud Hypervisor (`--live-snapshot`) uses a 256 KiB qcow2 v3
-/// thin overlay. Returns `Ok(true)` when `work_rootfs` is ready without cloning.
+/// backing image. Returns `Ok(true)` when `work_rootfs` is ready without cloning.
 #[cfg(target_os = "linux")]
 fn try_ephemeral_cow(
     source: &str,
-    instance_dir: &str,
     work_rootfs: &mut String,
     target_bytes: u64,
-    live_snapshot: bool,
 ) -> Result<bool> {
     let current = std::fs::metadata(source)?.len();
     require_capacity(target_bytes, current)?;
-    if !live_snapshot {
-        if target_bytes == current {
-            *work_rootfs = source.to_string();
-            return Ok(true);
-        }
-        return Ok(false);
+    if target_bytes == current {
+        *work_rootfs = source.to_string();
+        return Ok(true);
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        write_qcow2_overlay(source, instance_dir, work_rootfs, target_bytes)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = instance_dir;
-        Ok(false)
-    }
-}
-
-/// Write a minimal valid 256 KiB qcow2 v3 thin overlay pointing at `source` so
-/// Cloud Hypervisor boots directly from the shared backing image page cache in
-/// ~0.2 ms without copying 150+ MiB into `/dev/shm`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn write_qcow2_overlay(
-    source: &str,
-    instance_dir: &str,
-    work_rootfs: &mut String,
-    target_bytes: u64,
-) -> Result<bool> {
-    let backing =
-        std::fs::canonicalize(source).unwrap_or_else(|_| std::path::PathBuf::from(source));
-    let backing_bytes = backing.to_string_lossy().into_owned().into_bytes();
-    const CLUSTER_BITS: u32 = 16;
-    const CLUSTER_SIZE: usize = 1 << CLUSTER_BITS; // 64 KiB
-    const HEADER_LEN: u32 = 104;
-    if HEADER_LEN as usize + backing_bytes.len() > CLUSTER_SIZE {
-        return Ok(false);
-    }
-    let l2_entries = (CLUSTER_SIZE / 8) as u64;
-    let l1_size = target_bytes.div_ceil(l2_entries * CLUSTER_SIZE as u64) as u32;
-    let refcount_table_off = CLUSTER_SIZE as u64;
-    let refcount_block_off = (CLUSTER_SIZE * 2) as u64;
-    let l1_table_off = (CLUSTER_SIZE * 3) as u64;
-    let mut buf = vec![0u8; CLUSTER_SIZE * 4];
-
-    buf[0..4].copy_from_slice(b"QFI\xfb");
-    buf[4..8].copy_from_slice(&3u32.to_be_bytes());
-    buf[8..16].copy_from_slice(&(HEADER_LEN as u64).to_be_bytes());
-    buf[16..20].copy_from_slice(&(backing_bytes.len() as u32).to_be_bytes());
-    buf[20..24].copy_from_slice(&CLUSTER_BITS.to_be_bytes());
-    buf[24..32].copy_from_slice(&target_bytes.to_be_bytes());
-    buf[32..36].copy_from_slice(&0u32.to_be_bytes()); // crypt_method = none
-    buf[36..40].copy_from_slice(&l1_size.to_be_bytes());
-    buf[40..48].copy_from_slice(&l1_table_off.to_be_bytes());
-    buf[48..56].copy_from_slice(&refcount_table_off.to_be_bytes());
-    buf[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters
-    buf[96..100].copy_from_slice(&4u32.to_be_bytes()); // refcount_order (16-bit)
-    buf[100..104].copy_from_slice(&HEADER_LEN.to_be_bytes());
-    buf[HEADER_LEN as usize..HEADER_LEN as usize + backing_bytes.len()]
-        .copy_from_slice(&backing_bytes);
-    // refcount_table[0] -> refcount_block_off
-    buf[CLUSTER_SIZE..CLUSTER_SIZE + 8].copy_from_slice(&refcount_block_off.to_be_bytes());
-    // Mark clusters 0..4 (header, ref_table, ref_block, l1_table) allocated (refcount = 1).
-    for i in 0..4usize {
-        let off = CLUSTER_SIZE * 2 + i * 2;
-        buf[off..off + 2].copy_from_slice(&1u16.to_be_bytes());
-    }
-
-    let overlay_path = format!("{}/overlay.qcow2", instance_dir);
-    std::fs::write(&overlay_path, &buf)?;
-    *work_rootfs = overlay_path;
-    Ok(true)
+    Ok(false)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn try_ephemeral_cow(
     _source: &str,
-    _instance_dir: &str,
     _work_rootfs: &mut String,
     _target_bytes: u64,
-    _live_snapshot: bool,
 ) -> Result<bool> {
     Ok(false)
 }
@@ -781,7 +701,6 @@ pub(crate) fn build_sandbox(
         .rootfs_read_only(prepared.no_copy_rootfs)
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
-        .live_snapshot(prepared.live_snapshot)
         .memory_mb(prepared.memory)
         .balloon_config(prepared.balloon.clone())
         .console(console)

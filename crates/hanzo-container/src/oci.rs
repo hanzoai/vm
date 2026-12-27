@@ -641,7 +641,6 @@ impl VmPlan {
             .rootfs(assets.rootfs_image_path.to_string_lossy().to_string())
             .cpus(self.cpus)
             .memory_mb(self.memory_mb)
-            .live_snapshot(self.backend.supports_memory_snapshot_restore())
             .console(false)
             .verbose(assets.verbose_console)
             .sync_disk(false);

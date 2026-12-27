@@ -13,7 +13,6 @@ use crate::backend::network::FileHandleNetworkAttachment;
 use crate::backend::terminal;
 use crate::backend::*;
 use crate::gpu::{detect_host_gpu_capability, resolve_gpu_plan, GpuBridgeHandle, GpuMode, GpuPlan};
-use crate::machine::Machine;
 
 use vm_proto::auth::{self, Token};
 use vm_proto::frame::{self, BinCodec};
@@ -148,7 +147,6 @@ pub struct VmConfigBuilder {
     initrd: Option<String>,
     cpus: usize,
     nested_virt: bool,
-    live_snapshot: bool,
     memory_mb: u64,
     balloon: Option<BalloonConfig>,
     console: bool,
@@ -174,7 +172,6 @@ impl VmConfigBuilder {
             initrd: None,
             cpus: 2,
             nested_virt: false,
-            live_snapshot: false,
             memory_mb: 2048,
             balloon: Some(BalloonConfig::default()),
             console: true,
@@ -238,12 +235,6 @@ impl VmConfigBuilder {
     /// Enable nested hardware virtualization (KVM inside guest) when supported by the backend.
     pub fn nested_virt(mut self, enabled: bool) -> Self {
         self.nested_virt = enabled;
-        self
-    }
-
-    /// Opt into Cloud Hypervisor on x86_64 Linux so live memory snapshots can be taken.
-    pub fn live_snapshot(mut self, enabled: bool) -> Self {
-        self.live_snapshot = enabled;
         self
     }
 
@@ -353,17 +344,6 @@ impl VmConfigBuilder {
         };
 
         let token = new_token()?;
-        if self.live_snapshot {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
-                return self.build_ch(&kernel_path, &rootfs_path, token, gpu_plan);
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            {
-                bail!("--live-snapshot is only supported on x86_64 Linux");
-            }
-        }
-
         if !VirtualMachine::supported() {
             bail!("Virtualization is not supported on this machine");
         }
@@ -546,184 +526,7 @@ impl VmConfigBuilder {
             .map_err(|e| anyhow::anyhow!("VM configuration invalid: {}", e))?;
 
         Ok(Sandbox {
-            vm: Arc::new(Machine::from_native(VirtualMachine::new(&config))),
-            token,
-            mounts: Mutex::new(mount_requests),
-            _console: shown,
-            gpu_plan,
-            gpu_bridge: Mutex::new(None),
-        })
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn build_ch(
-        self,
-        kernel_path: &str,
-        rootfs_path: &str,
-        token: Token,
-        gpu_plan: GpuPlan,
-    ) -> Result<Sandbox> {
-        use vm_ch as ch;
-
-        if !ch::VirtualMachine::supported() {
-            bail!("Cloud Hypervisor live-snapshot backend is not supported on this machine");
-        }
-
-        let boot_loader = ch::LinuxBootLoader::new_with_kernel(kernel_path);
-        if let Some(ref initrd) = self.initrd {
-            boot_loader.set_initrd(initrd);
-        }
-
-        let mut cmdline = command_line(self.verbose, self.console)
-            .replacen(&format!("console={}", CONSOLE_DEVICE), &format!("console={}", ch::CONSOLE_DEVICE), 1);
-        if self.rootfs_read_only {
-            cmdline = cmdline.replacen("root=/dev/vda rw", "root=/dev/vda ro", 1);
-        }
-        if self.network_tap.is_some() {
-            cmdline.push_str(" hanzo.net=tap");
-        } else if let Some(ref cidr) = self.guest_cidr {
-            cmdline.push_str(&format!(" hanzo.guest_cidr={cidr}"));
-        }
-        cmdline.push(' ');
-        cmdline.push_str(&auth::cmdline_arg(&token));
-        boot_loader.set_command_line(&cmdline);
-
-        let memory_bytes = self.memory_mb * 1024 * 1024;
-        let config = ch::VirtualMachineConfiguration::new(&boot_loader, self.cpus, memory_bytes);
-        if self.nested_virt {
-            config.set_nested_virt(true);
-        }
-
-        let mut shown = None;
-        if self.console || self.verbose {
-            let serial_attachment = if self.console {
-                ch::FileHandleSerialAttachment::new(
-                    std::io::stdin().as_raw_fd(),
-                    std::io::stdout().as_raw_fd(),
-                )
-            } else {
-                let console = redacted_console().context("opening the verbose console")?;
-                let attachment = ch::FileHandleSerialAttachment::new_write_only(console.as_raw_fd());
-                shown = Some(console);
-                attachment
-            };
-            let serial = ch::VirtioConsoleSerialPort::new_with_attachment(&serial_attachment);
-            config.set_serial_ports(&[serial]);
-        }
-
-        let nbd_attachment;
-        let disk_attachment;
-        let root_device = if let Some(ref uri) = self.nbd_uri {
-            nbd_attachment = ch::NbdAttachment::new(uri, 30.0, self.rootfs_read_only)
-                .map_err(|e| anyhow::anyhow!("Failed to create NBD attachment: {}", e))?;
-            ch::VirtioBlockDevice::new(&nbd_attachment)
-        } else if self.rootfs_read_only {
-            disk_attachment = ch::DiskImageAttachment::new(rootfs_path, true).map_err(|e| {
-                anyhow::anyhow!("Failed to create read-only rootfs attachment: {}", e)
-            })?;
-            ch::VirtioBlockDevice::new(&disk_attachment)
-        } else {
-            let sync_mode = if self.sync_disk {
-                ch::DiskImageSynchronizationMode::Fsync
-            } else {
-                ch::DiskImageSynchronizationMode::None
-            };
-            disk_attachment = ch::DiskImageAttachment::new_with_options(
-                rootfs_path,
-                false,
-                ch::DiskImageCachingMode::Cached,
-                sync_mode,
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to create disk attachment: {}", e))?;
-            ch::VirtioBlockDevice::new(&disk_attachment)
-        };
-        let mut extra_attachments = Vec::with_capacity(self.extra_disks.len());
-        for d in &self.extra_disks {
-            let att = if d.read_only && d.cache_mode == DiskCacheMode::Auto {
-                ch::DiskImageAttachment::new(&d.path, true)
-            } else {
-                let caching_mode = match d.cache_mode {
-                    DiskCacheMode::Direct => ch::DiskImageCachingMode::Uncached,
-                    DiskCacheMode::Cached => ch::DiskImageCachingMode::Cached,
-                    DiskCacheMode::Auto => ch::DiskImageCachingMode::Automatic,
-                };
-                ch::DiskImageAttachment::new_with_options(
-                    &d.path,
-                    d.read_only,
-                    caching_mode,
-                    ch::DiskImageSynchronizationMode::Fsync,
-                )
-            }
-            .map_err(|e| anyhow::anyhow!("Failed to attach disk '{}': {}", d.path, e))?
-            .with_sparse(d.discard);
-            extra_attachments.push(att);
-        }
-        let extra_devices: Vec<ch::VirtioBlockDevice> = extra_attachments
-            .iter()
-            .map(|att| ch::VirtioBlockDevice::new(att))
-            .collect();
-        let mut storage_refs: Vec<&dyn ch::StorageDevice> =
-            Vec::with_capacity(1 + extra_devices.len());
-        storage_refs.push(&root_device);
-        for dev in &extra_devices {
-            storage_refs.push(dev);
-        }
-        config.set_storage_devices(&storage_refs);
-
-        if let Some(ref tap) = self.network_tap {
-            let tap_attachment = ch::TapNetworkAttachment::new(&tap.iface);
-            let net_device = ch::VirtioNetworkDevice::new_with_tap(&tap_attachment);
-            let mac = tap
-                .mac
-                .map(ch::MACAddress::from_bytes)
-                .unwrap_or_else(ch::MACAddress::random_local);
-            net_device.set_mac_address(&mac);
-            config.set_network_devices(&[net_device]);
-        } else if let Some(fd) = self.network_fd {
-            let net_attachment = ch::network::FileHandleNetworkAttachment::new(fd);
-            let net_device = ch::VirtioNetworkDevice::new_with_attachment(&net_attachment);
-            net_device.set_mac_address(&ch::MACAddress::random_local());
-            config.set_network_devices(&[net_device]);
-        }
-
-        let mut fs_devices: Vec<ch::VirtioFileSystemDevice> = Vec::new();
-        let mut mount_requests: Vec<MountRequest> = Vec::new();
-        for (i, m) in self.mounts.iter().enumerate() {
-            if vm_proto::volume::socket(&m.host_path).is_some() {
-                bail!("vfs+unix: mounts require the native KVM backend");
-            }
-            let tag = format!("mount{}", i);
-            let mut shared_dir = ch::SharedDirectory::new(&m.host_path, m.read_only);
-            if let Some(cache) = m.cache_mode {
-                shared_dir = shared_dir.with_cache_mode(cache.as_str());
-            }
-            fs_devices.push(ch::VirtioFileSystemDevice::new(&tag, &shared_dir));
-            mount_requests.push(MountRequest {
-                tag,
-                guest_path: m.guest_path.clone(),
-                read_only: m.read_only,
-            });
-        }
-        if !fs_devices.is_empty() {
-            config.set_directory_sharing_devices(&fs_devices);
-        }
-
-        if let Some(ref balloon) = self.balloon {
-            config.set_memory_balloon_devices(&[ch::VirtioMemoryBalloonDevice::with_options(
-                balloon.size_bytes,
-                balloon.deflate_on_oom,
-                balloon.free_page_reporting,
-            )]);
-        }
-
-        config.set_socket_devices(&[ch::VirtioSocketDevice::new()]);
-        config.set_entropy_devices(&[ch::VirtioEntropyDevice::new()]);
-        config
-            .validate()
-            .map_err(|e| anyhow::anyhow!("VM configuration invalid: {}", e))?;
-
-        Ok(Sandbox {
-            vm: Arc::new(Machine::from_ch(ch::VirtualMachine::new(&config))),
+            vm: Arc::new(VirtualMachine::new(&config)),
             token,
             mounts: Mutex::new(mount_requests),
             _console: shown,
@@ -820,7 +623,7 @@ fn keep_trying(err: &anyhow::Error, since: &mut Option<std::time::Instant>) -> b
 // --- Sandbox ---
 
 pub struct Sandbox {
-    vm: Arc<Machine>,
+    vm: Arc<VirtualMachine>,
     /// The write end of the verbose console's filter, kept open as long as
     /// the machine may write to it.
     _console: Option<std::io::PipeWriter>,
@@ -857,7 +660,8 @@ impl Sandbox {
                     dir.display()
                 )
             })?;
-            let vm = Machine::from_snapshot(dir)?;
+            let vm = VirtualMachine::from_snapshot(dir)
+                .map_err(|e| anyhow::anyhow!("Failed to restore snapshot: {}", e))?;
             let mut sandbox = Sandbox {
                 vm: Arc::new(vm),
                 token,
@@ -914,7 +718,9 @@ impl Sandbox {
     }
 
     pub fn start(&self) -> Result<()> {
-        self.vm.start()?;
+        self.vm
+            .start()
+            .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
         if self.gpu_plan.uses_vsock_bridge() {
             match GpuBridgeHandle::start(&self.vm, &self.gpu_plan) {
                 Ok(handle) => {
@@ -931,15 +737,35 @@ impl Sandbox {
 
     pub fn stop(&self) -> Result<()> {
         self.gpu_bridge.lock().unwrap().take();
-        self.vm.stop()
+        self.vm
+            .stop()
+            .map_err(|e| anyhow::anyhow!("Failed to stop VM: {}", e))
     }
 
     pub fn pause(&self) -> Result<()> {
-        self.vm.pause()
+        #[cfg(target_os = "linux")]
+        {
+            self.vm
+                .pause()
+                .map_err(|e| anyhow::anyhow!("Failed to pause VM: {}", e))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("pause is not implemented on this backend")
+        }
     }
 
     pub fn resume(&self) -> Result<()> {
-        self.vm.resume()
+        #[cfg(target_os = "linux")]
+        {
+            self.vm
+                .resume()
+                .map_err(|e| anyhow::anyhow!("Failed to resume VM: {}", e))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("resume is not implemented on this backend")
+        }
     }
 
     pub fn can_pause(&self) -> bool {
@@ -955,23 +781,33 @@ impl Sandbox {
     }
 
     /// The guest's exclusive vsock CID while it runs, on Linux: no other guest
-    /// of its backend's arbiter holds it. That is every guest of the host for
-    /// the KVM backend with a vhost-vsock device and the user's own guests for
-    /// cloud-hypervisor.
+    /// on the host holds it while the kernel vhost-vsock claim is active.
     pub fn guest_cid(&self) -> Option<u32> {
-        self.vm.guest_cid()
+        #[cfg(target_os = "linux")]
+        {
+            self.vm.guest_cid()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     pub fn snapshot(&self, dir: &std::path::Path) -> Result<()> {
-        self.vm.snapshot(dir)?;
         #[cfg(target_os = "linux")]
         {
+            self.vm
+                .snapshot(dir)
+                .map_err(|e| anyhow::anyhow!("Failed to snapshot VM: {}", e))?;
             // The guest's memory holds the token it holds now, which is not
             // the one the VMM was started with if the run was restored.
-            return record_token(dir, &self.token);
+            record_token(dir, &self.token)
         }
-        #[allow(unreachable_code)]
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            bail!("live memory snapshot is currently supported on Linux (use checkpoint for disk snapshots)")
+        }
     }
 
     /// Block until the guest control server accepts vsock connections.
@@ -1721,7 +1557,7 @@ impl Drop for PortForwardHandle {
 
 fn handle_forward_connection(
     tcp_stream: TcpStream,
-    vm: &Machine,
+    vm: &VirtualMachine,
     token: &Token,
     guest_port: u16,
 ) -> Result<()> {
@@ -1734,7 +1570,7 @@ fn handle_forward_connection(
 /// Open a vsock forward channel to a TCP port inside the guest and complete
 /// the forward handshake, returning the connected stream. The stream is a raw
 /// bidirectional pipe to `127.0.0.1:guest_port` inside the guest.
-fn open_forward_stream(vm: &Machine, token: &Token, guest_port: u16) -> Result<TcpStream> {
+fn open_forward_stream(vm: &VirtualMachine, token: &Token, guest_port: u16) -> Result<TcpStream> {
     let mut cut_off = None;
     let mut vsock_stream = loop {
         let vsock_stream = vm
