@@ -312,8 +312,14 @@ fn to_oci_resources(res: &CriLinuxResources) -> Option<OciResources> {
 }
 
 pub(crate) fn write_oci_bundle(bundle_dir: &Path, spec: &OciSpec) -> Result<()> {
-    std::fs::create_dir_all(bundle_dir.join("rootfs"))
+    let rootfs = bundle_dir.join("rootfs");
+    std::fs::create_dir_all(&rootfs)
         .with_context(|| format!("creating OCI bundle {}", bundle_dir.display()))?;
+    if let Some(parent) = bundle_dir.parent() {
+        crate::cri::layers::set_dir_0755(parent);
+    }
+    crate::cri::layers::set_dir_0755(bundle_dir);
+    crate::cri::layers::set_dir_0755(&rootfs);
     let raw = serde_json::to_vec_pretty(spec).context("serializing OCI spec")?;
     std::fs::write(bundle_dir.join("config.json"), raw)
         .with_context(|| format!("writing OCI config.json in {}", bundle_dir.display()))?;

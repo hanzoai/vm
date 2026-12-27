@@ -234,7 +234,11 @@ impl ImageStore {
         let repo_digest = format!("{repo}@{image_id}");
 
         let img_dir = self.images_dir.join(&hex[..24]);
-        std::fs::create_dir_all(img_dir.join("rootfs"))?;
+        let rootfs = img_dir.join("rootfs");
+        std::fs::create_dir_all(&rootfs)?;
+        crate::cri::layers::set_dir_0755(&self.images_dir);
+        crate::cri::layers::set_dir_0755(&img_dir);
+        crate::cri::layers::set_dir_0755(&rootfs);
         let manifest_bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -290,6 +294,7 @@ impl ImageStore {
 
     pub fn fs_info(&self) -> Result<CriImageFsInfoResult> {
         std::fs::create_dir_all(&self.images_dir)?;
+        crate::cri::layers::set_dir_0755(&self.images_dir);
         let (used_bytes, inodes_used) = dir_usage(&self.images_dir);
         let usage = CriFilesystemUsage {
             timestamp: now_unix_ns(),

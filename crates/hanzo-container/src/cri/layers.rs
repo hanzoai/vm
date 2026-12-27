@@ -106,6 +106,8 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
         let dest = rootfs.join(&rel_path);
         let entry_type = entry.header().entry_type();
         let mode = entry.header().mode().ok();
+        let uid = entry.header().uid().ok().map(|u| u as u32);
+        let gid = entry.header().gid().ok().map(|g| g as u32);
 
         match entry_type {
             tar::EntryType::Directory => {
@@ -116,12 +118,15 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                 }
                 fs::create_dir_all(&dest)?;
                 #[cfg(unix)]
-                if let Some(m) = mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(
-                        &dest,
-                        fs::Permissions::from_mode((m & 0o7777) | 0o700),
-                    );
+                {
+                    let _ = std::os::unix::fs::chown(&dest, uid, gid);
+                    if let Some(m) = mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(
+                            &dest,
+                            fs::Permissions::from_mode((m & 0o7777) | 0o700),
+                        );
+                    }
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
@@ -135,9 +140,12 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                     .with_context(|| format!("creating unpacked file {}", dest.display()))?;
                 io::copy(&mut entry, &mut f)?;
                 #[cfg(unix)]
-                if let Some(m) = mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(m & 0o7777));
+                {
+                    let _ = std::os::unix::fs::chown(&dest, uid, gid);
+                    if let Some(m) = mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(m & 0o7777));
+                    }
                 }
             }
             tar::EntryType::Symlink => {
@@ -149,7 +157,10 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                         remove_path_any(&dest)?;
                     }
                     #[cfg(unix)]
-                    std::os::unix::fs::symlink(link_target.as_ref(), &dest)?;
+                    {
+                        std::os::unix::fs::symlink(link_target.as_ref(), &dest)?;
+                        let _ = std::os::unix::fs::lchown(&dest, uid, gid);
+                    }
                 }
             }
             tar::EntryType::Link => {
@@ -180,15 +191,29 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ensure `dir` exists with world-traversable `0755` mode (clearing inherited `0750`/setgid).
+pub(crate) fn set_dir_0755(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Recursively populate `dest` from an unpacked image `src` rootfs directory.
-/// Preserves regular files, subdirectories, symlinks, and Unix mode bits.
+/// Preserves regular files, subdirectories, symlinks, ownership, and Unix mode bits.
 pub fn copy_rootfs_dir(src: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)
         .with_context(|| format!("creating container rootfs {}", dest.display()))?;
+    set_dir_0755(dest);
     if !src.exists() {
         return Ok(());
     }
-    copy_dir_recursive(src, dest)
+    copy_dir_recursive(src, dest)?;
+    set_dir_0755(dest);
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
@@ -200,17 +225,23 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
         if file_type.is_symlink() {
             #[cfg(unix)]
             {
+                use std::os::unix::fs::MetadataExt;
                 let target = fs::read_link(&src_path)?;
                 if dst_path.symlink_metadata().is_ok() {
                     let _ = remove_path_any(&dst_path);
                 }
                 std::os::unix::fs::symlink(&target, &dst_path)?;
+                if let Ok(meta) = fs::symlink_metadata(&src_path) {
+                    let _ = std::os::unix::fs::lchown(&dst_path, Some(meta.uid()), Some(meta.gid()));
+                }
             }
         } else if file_type.is_dir() {
             fs::create_dir_all(&dst_path)?;
             copy_dir_recursive(&src_path, &dst_path)?;
             #[cfg(unix)]
             if let Ok(meta) = fs::metadata(&src_path) {
+                use std::os::unix::fs::MetadataExt;
+                let _ = std::os::unix::fs::chown(&dst_path, Some(meta.uid()), Some(meta.gid()));
                 let _ = fs::set_permissions(&dst_path, meta.permissions());
             }
         } else if file_type.is_file() {
@@ -220,6 +251,8 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
             fs::copy(&src_path, &dst_path)?;
             #[cfg(unix)]
             if let Ok(meta) = fs::metadata(&src_path) {
+                use std::os::unix::fs::MetadataExt;
+                let _ = std::os::unix::fs::chown(&dst_path, Some(meta.uid()), Some(meta.gid()));
                 let _ = fs::set_permissions(&dst_path, meta.permissions());
             }
         }
@@ -302,5 +335,22 @@ mod tests {
             fs::read_to_string(rootfs.join("etc/zstd.txt")).unwrap(),
             "zstd-pure-rust-ok\n"
         );
+    }
+
+    #[test]
+    fn copy_rootfs_dir_sets_0755_on_rootfs_root() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            let dst = tmp.path().join("dst");
+            fs::create_dir_all(&src).unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+            fs::write(src.join("ok"), b"ok").unwrap();
+            copy_rootfs_dir(&src, &dst).unwrap();
+            let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o755);
+        }
     }
 }

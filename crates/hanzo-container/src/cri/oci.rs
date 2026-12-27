@@ -327,12 +327,15 @@ pub fn pull_oci_image_for_arch(
 
     fs::create_dir_all(images_dir)
         .with_context(|| format!("creating images dir {}", images_dir.display()))?;
+    crate::cri::layers::set_dir_0755(images_dir);
     let staging_dir = images_dir.join(format!(".pull-{short_id}-{}", std::process::id()));
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
     let staging_rootfs = staging_dir.join("rootfs");
     fs::create_dir_all(&staging_rootfs)?;
+    crate::cri::layers::set_dir_0755(&staging_dir);
+    crate::cri::layers::set_dir_0755(&staging_rootfs);
 
     let mut total_bytes = manifest_bytes.len() as u64 + config_bytes.len() as u64;
     let unpack_result: Result<()> = (|| {

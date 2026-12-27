@@ -41,6 +41,7 @@ HC_BIN="$7"
 NMOUNTS="$8"
 shift 8
 
+chmod 0755 "$ROOTFS" 2>/dev/null || true
 mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
 mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
 
@@ -75,6 +76,9 @@ while [ "$i" -lt "$NMOUNTS" ]; do
     mount --bind "$SRC" "$TARGET"
   elif [ -e "$SRC" ]; then
     mkdir -p "$(dirname "$TARGET")"
+    if [ -L "$TARGET" ] && [ ! -e "$TARGET" ]; then
+      rm -f "$TARGET"
+    fi
     [ -e "$TARGET" ] || : > "$TARGET"
     mount --bind "$SRC" "$TARGET"
   else
@@ -110,6 +114,12 @@ if [ "$UID_VAL" != "0" ] || [ "$GID_VAL" != "0" ]; then
 fi
 exec "$UNSHARE_BIN" --root="$ROOTFS" --wd="$CWD" -- "$@"
 "#;
+
+fn is_hanzo_container_exe(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("hanzo-container"))
+}
 
 fn now_unix_ns() -> u64 {
     SystemTime::now()
@@ -512,7 +522,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
         let (uid_arg, gid_arg, groups_arg) = format_user_spec(&process.user);
         let hc_bin = std::env::current_exe()
             .ok()
-            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("hanzo-container"))
+            .filter(|p| is_hanzo_container_exe(p))
             .unwrap_or_default();
         cmd.args([
             "--mount",
@@ -763,5 +773,15 @@ mod tests {
         assert!(CONTAINER_BOOTSTRAP_SH.contains("bind mount source missing"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("exit 1"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("__chroot-exec"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("chmod 0755 \"$ROOTFS\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("[ -L \"$TARGET\" ] && [ ! -e \"$TARGET\" ]"));
+    }
+
+    #[test]
+    fn hc_bin_matcher_accepts_arch_suffixed_binaries_only() {
+        assert!(is_hanzo_container_exe(Path::new("/opt/hanzo-stage3/hanzo-container")));
+        assert!(is_hanzo_container_exe(Path::new("/opt/hanzo-stage3/bin-zap/hanzo-container-amd64")));
+        assert!(is_hanzo_container_exe(Path::new("/opt/hanzo-stage3/bin-zap/hanzo-container-arm64")));
+        assert!(!is_hanzo_container_exe(Path::new("/tmp/target/deps/hanzo_container-abc123")));
     }
 }
