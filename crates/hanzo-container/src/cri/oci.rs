@@ -378,22 +378,7 @@ pub fn pull_oci_image_for_arch(
     }
 
     let final_dir = images_dir.join(&short_id);
-    if final_dir.join("rootfs").is_dir() {
-        // Another pull committed this image first; its rootfs may already back
-        // running containers, so keep it and drop ours.
-        let _ = fs::remove_dir_all(&staging_dir);
-    } else {
-        if final_dir.exists() {
-            let _ = fs::remove_dir_all(&final_dir);
-        }
-        fs::rename(&staging_dir, &final_dir).with_context(|| {
-            format!(
-                "committing pulled image {} -> {}",
-                staging_dir.display(),
-                final_dir.display()
-            )
-        })?;
-    }
+    publish_image(&staging_dir, &final_dir)?;
 
     Ok(PulledOciImage {
         image_id,
@@ -405,6 +390,24 @@ pub fn pull_oci_image_for_arch(
         size_bytes: total_bytes,
         rootfs_dir: final_dir.join("rootfs"),
     })
+}
+
+// Tags can share a digest. Rename cannot replace a nonempty directory, so the
+// first complete rootfs wins even when another process pulls a different tag.
+fn publish_image(staging: &Path, dest: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+
+    if let Err(err) = fs::rename(staging, dest) {
+        let _ = fs::remove_dir_all(staging);
+        if !matches!(
+            err.kind(),
+            ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+        ) || !dest.join("rootfs").is_dir()
+        {
+            return Err(err).with_context(|| format!("publishing image {}", dest.display()));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +570,47 @@ mod tests {
     use flate2::Compression;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn parallel_tags_publish_one_complete_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("digest");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for tag in ["a", "b"] {
+                let staging = dir.path().join(tag);
+                fs::create_dir_all(staging.join("rootfs")).unwrap();
+                fs::write(staging.join("rootfs/tag"), tag).unwrap();
+                fs::write(staging.join("config.json"), tag).unwrap();
+                let (start, dest) = (&start, &dest);
+                scope.spawn(move || {
+                    start.wait();
+                    publish_image(&staging, dest).unwrap();
+                    assert!(!staging.exists());
+                });
+            }
+        });
+        let winner = fs::read(dest.join("rootfs/tag")).unwrap();
+        let late = dir.path().join("late");
+        fs::create_dir_all(late.join("rootfs")).unwrap();
+        publish_image(&late, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("rootfs/tag")).unwrap(), winner);
+        assert_eq!(fs::read(dest.join("config.json")).unwrap(), winner);
+        assert!(!late.exists());
+    }
+
+    #[test]
+    fn failed_publish_preserves_an_incomplete_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("digest");
+        let staging = dir.path().join("pull");
+        fs::create_dir_all(staging.join("rootfs")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("config.json"), "existing").unwrap();
+        assert!(publish_image(&staging, &dest).is_err());
+        assert_eq!(fs::read(dest.join("config.json")).unwrap(), b"existing");
+        assert!(!staging.exists());
+    }
 
     #[test]
     fn parses_bare_docker_hub_and_private_registry_refs() {
