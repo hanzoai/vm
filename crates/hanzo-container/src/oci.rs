@@ -1086,14 +1086,18 @@ fn validate_host_mount_source_for_sandbox(
     // Permit ONLY paths strictly scoped to this container's own Pod UID or Sandbox ID while
     // continuing to reject root dirs, PKI, kubeconfig, runtime sockets, and cross-pod paths.
     let pod_scoped = is_pod_scoped_kubelet_mount(&normalized, sandbox_uid)
-        || is_sandbox_scoped_cri_mount(&normalized, sandbox_id);
+        || is_sandbox_scoped_cri_mount(&normalized, sandbox_id)
+        || is_k3s_pvc_storage_mount(&normalized)
+        || is_ptp_clock_device(&normalized);
     if !pod_scoped {
         check_forbidden_path(&normalized)?;
     }
     if let Ok(canonical) = std::fs::canonicalize(&normalized) {
         let canon_str = canonical.to_string_lossy();
         let canon_scoped = is_pod_scoped_kubelet_mount(&canon_str, sandbox_uid)
-            || is_sandbox_scoped_cri_mount(&canon_str, sandbox_id);
+            || is_sandbox_scoped_cri_mount(&canon_str, sandbox_id)
+            || is_k3s_pvc_storage_mount(&canon_str)
+            || is_ptp_clock_device(&canon_str);
         if !canon_scoped {
             check_forbidden_path(&canon_str)?;
         }
@@ -1150,6 +1154,38 @@ fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> b
         }
     }
     false
+}
+
+fn is_k3s_pvc_storage_mount(normalized: &str) -> bool {
+    for sock in FORBIDDEN_SOCKET_NAMES {
+        if normalized.ends_with(sock) {
+            return false;
+        }
+    }
+    for root_prefix in [
+        "/var/lib/rancher/k3s/storage/",
+        "/var/lib/hanzo/k3s/storage/",
+    ] {
+        if let Some(rest) = normalized.strip_prefix(root_prefix) {
+            let first = rest.split('/').next().unwrap_or("");
+            if first.starts_with("pvc-")
+                && first.len() > 4
+                && first
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ptp_clock_device(normalized: &str) -> bool {
+    let Some(suffix) = normalized.strip_prefix("/dev/ptp") else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.len() <= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_sandbox_scoped_cri_mount(normalized: &str, sandbox_id: Option<&str>) -> bool {
@@ -1739,6 +1775,40 @@ mod tests {
             let raw = serde_json::to_vec(&spec).unwrap();
             assert!(
                 VmPlan::from_oci_spec("c1", &b, &spec, &raw, &policy).is_err(),
+                "expected deny for {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_k3s_pvc_storage_and_ptp_clock_only() {
+        for src in [
+            "/var/lib/rancher/k3s/storage/pvc-6affcb31-3206-4208-a4ee-1477e4c7b130_hanzo_kv-data-kv-2",
+            "/var/lib/rancher/k3s/storage/pvc-6affcb31-3206-4208-a4ee-1477e4c7b130_hanzo_kv-data-kv-2/data",
+            "/var/lib/hanzo/k3s/storage/pvc-abc123_hanzo_db/pgdata",
+            "/dev/ptp0",
+            "/dev/ptp12",
+        ] {
+            assert!(
+                validate_host_mount_source(src, &[]).is_ok(),
+                "expected allow for {src}"
+            );
+        }
+        for src in [
+            "/var/lib/rancher/k3s/server/token",
+            "/var/lib/rancher/k3s/storage",
+            "/var/lib/rancher/k3s/storage/other",
+            "/var/lib/rancher/k3s/storage/pvc-",
+            "/var/lib/rancher/k3s/storage/pvc-x/../server/token",
+            "/var/lib/rancher/k3s/storage/pvc-x/docker.sock",
+            "/dev/mem",
+            "/dev/kvm",
+            "/dev/ptp",
+            "/dev/ptp1234",
+            "/dev/ptp0a",
+        ] {
+            assert!(
+                validate_host_mount_source(src, &[]).is_err(),
                 "expected deny for {src}"
             );
         }

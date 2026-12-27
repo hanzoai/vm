@@ -1,6 +1,6 @@
 [package]
 name = "vm-darwin"
-version = "2.2.7"
+version = "2.2.8"
 edition = "2021"
 description = "Virtualization.framework bindings for Hanzo VM"
 license = "Apache-2.0"
