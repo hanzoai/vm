@@ -1173,15 +1173,33 @@ fn parse_mount_parts(host: &str, guest: &str, opts: Option<&str>) -> Result<Moun
         }
     }
 
+    let default_read_only = vm_proto::volume::socket(host).is_none();
     Ok(MountConfig {
         host_path: host.to_string(),
         guest_path: guest.to_string(),
-        read_only: read_only.unwrap_or(true),
+        read_only: read_only.unwrap_or(default_read_only),
         cache_mode,
     })
 }
 
 fn parse_mount_spec(s: &str) -> Result<MountConfig> {
+    if let Some(rest) = vm_proto::volume::socket(s) {
+        let parts: Vec<&str> = rest.splitn(3, ':').collect();
+        if parts.len() < 2 || parts[0].is_empty() {
+            bail!(
+                "expected {}SOCKET:GUEST[:ro|rw] format (e.g. {}./vol.sock:/mnt/v)",
+                vm_proto::volume::SCHEME,
+                vm_proto::volume::SCHEME,
+            );
+        }
+        let canon = std::fs::canonicalize(parts[0])
+            .with_context(|| format!("vfs socket does not exist: '{}'", parts[0]))?
+            .to_string_lossy()
+            .to_string();
+        let host_path = format!("{}{}", vm_proto::volume::SCHEME, canon);
+        return parse_mount_parts(&host_path, parts[1], parts.get(2).copied());
+    }
+
     let parts: Vec<&str> = s.splitn(3, ':').collect();
     if parts.len() < 2 {
         bail!("expected HOST:GUEST[:ro|rw][:nocache|cache=never|auto|always] format (e.g. ./src:/workspace:rw)");
@@ -1227,7 +1245,10 @@ fn validate_mounts_policy(
     allow_absolute_mounts: bool,
     cwd: &std::path::Path,
 ) -> Result<()> {
-    if !allow_absolute_mounts && cwd == std::path::Path::new("/") {
+    let has_host_dir = mounts
+        .iter()
+        .any(|mc| vm_proto::volume::socket(&mc.host_path).is_none());
+    if has_host_dir && !allow_absolute_mounts && cwd == std::path::Path::new("/") {
         bail!(
             "cannot use mounts when the current working directory is '/'. \
              Change to a project directory first."
@@ -1235,6 +1256,12 @@ fn validate_mounts_policy(
     }
 
     for mc in mounts {
+        // A vfs+unix:<socket> share is served by an external `vfs serve` process
+        // and neither exposes nor writes the host filesystem.
+        if vm_proto::volume::socket(&mc.host_path).is_some() {
+            continue;
+        }
+
         let host = std::path::Path::new(&mc.host_path);
 
         if host == std::path::Path::new("/") {
@@ -2170,5 +2197,49 @@ mod tests {
                 .to_string();
             assert!(err.contains("vfio"), "{err}");
         }
+    }
+
+    #[test]
+    fn parse_and_validate_vfs_unix_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("vol.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let canon = std::fs::canonicalize(&sock).unwrap();
+
+        // Default is rw; explicit :ro and :rw both parse.
+        let rw = parse_mount_spec(&format!("vfs+unix:{}:/mnt/v", sock.display())).unwrap();
+        assert_eq!(rw.host_path, format!("vfs+unix:{}", canon.display()));
+        assert_eq!(rw.guest_path, "/mnt/v");
+        assert!(!rw.read_only);
+
+        let ro = parse_mount_spec(&format!("vfs+unix:{}:/mnt/v:ro", sock.display())).unwrap();
+        assert!(ro.read_only);
+
+        let exp_rw = parse_mount_spec(&format!("vfs+unix:{}:/mnt/v:rw", sock.display())).unwrap();
+        assert!(!exp_rw.read_only);
+
+        // Missing or malformed socket rejected.
+        assert!(parse_mount_spec("vfs+unix::/mnt/v").is_err());
+        assert!(parse_mount_spec("vfs+unix:/nonexistent/vol.sock:/mnt/v").is_err());
+        assert!(parse_mount_spec(&format!("vfs+unix:{}:relative", sock.display())).is_err());
+
+        // Allowed outside CWD, from CWD '/', and without --allow-host-writes.
+        assert!(validate_mounts_policy(&[rw.clone()], false, false, std::path::Path::new("/")).is_ok());
+        assert!(validate_mounts_policy(&[rw.clone()], false, false, std::path::Path::new("/srv/app")).is_ok());
+
+        // Host directory guards still apply when paired with a vfs+unix mount.
+        let host_rw = MountConfig {
+            host_path: "/srv/app/data".to_string(),
+            guest_path: "/data".to_string(),
+            read_only: false,
+            cache_mode: None,
+        };
+        assert!(validate_mounts_policy(
+            &[rw, host_rw],
+            false,
+            false,
+            std::path::Path::new("/srv/app"),
+        )
+        .is_err());
     }
 }

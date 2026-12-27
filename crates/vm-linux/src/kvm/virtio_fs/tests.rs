@@ -12,7 +12,7 @@ use vm_proto::owner::{Owner, Range};
 
 use super::inodes::ROOT;
 use super::wire::*;
-use super::{DescSpan, VirtioFsBackend};
+use super::{DescSpan, Dir, Files, VirtioFsBackend};
 
 const ASK: u64 = 0x1000;
 const REPLY: u64 = 0x8_0000;
@@ -247,12 +247,19 @@ impl Guest {
         assert_eq!(len, 0);
     }
 
+    fn dir(&self) -> &Dir {
+        match &self.fs.files {
+            Files::Dir(dir) => dir,
+            Files::Volume(_) => unreachable!("a directory share"),
+        }
+    }
+
     fn known(&self) -> usize {
-        self.fs.inodes.lock().unwrap().len()
+        self.dir().inodes.lock().unwrap().len()
     }
 
     fn held_fds(&self) -> usize {
-        self.fs.inodes.lock().unwrap().held_fds()
+        self.dir().inodes.lock().unwrap().held_fds()
     }
 }
 
@@ -972,4 +979,341 @@ fn a_range_maps_each_id_by_its_offset() {
     setattr_owner(&g, id, FATTR_UID | FATTR_GID, want.0, want.1).unwrap();
     let host = std::fs::metadata(g.dir.join("f")).unwrap();
     assert_eq!((host.uid(), host.gid()), (uid, gid));
+}
+
+#[test]
+fn volume_peer_translates_owners_clamps_init_and_forgets() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = std::env::temp_dir().join(format!("virtio-fs-vol-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("v.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let read_req = |s: &mut std::os::unix::net::UnixStream| -> Option<(FuseInHeader, Vec<u8>)> {
+            let mut hdr_buf = [0u8; std::mem::size_of::<FuseInHeader>()];
+            if s.read_exact(&mut hdr_buf).is_err() {
+                return None;
+            }
+            let hdr: FuseInHeader = parse(&hdr_buf);
+            let mut body = vec![0u8; hdr.len as usize - hdr_buf.len()];
+            s.read_exact(&mut body).unwrap();
+            Some((hdr, body))
+        };
+        let send_reply =
+            |s: &mut std::os::unix::net::UnixStream, unique: u64, error: i32, body: &[u8]| {
+                let out = FuseOutHeader {
+                    len: (std::mem::size_of::<FuseOutHeader>() + body.len()) as u32,
+                    error,
+                    unique,
+                };
+                s.write_all(&bytes(&out)).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+        while let Some((hdr, body)) = read_req(&mut s) {
+            match hdr.opcode {
+                FUSE_FORGET | FUSE_BATCH_FORGET => continue,
+                FUSE_INIT => {
+                    let init = FuseInitOut {
+                        major: FUSE_KERNEL_VERSION,
+                        minor: FUSE_KERNEL_MINOR_VERSION,
+                        max_write: 2 << 20,
+                        max_pages: 512,
+                        ..Default::default()
+                    };
+                    send_reply(&mut s, hdr.unique, 0, &bytes(&init));
+                }
+                FUSE_CREATE => {
+                    assert_eq!((hdr.uid, hdr.gid), (996, 980));
+                    let mut entry = FuseEntryOut {
+                        nodeid: 42,
+                        ..Default::default()
+                    };
+                    entry.attr.ino = 42;
+                    entry.attr.uid = hdr.uid;
+                    entry.attr.gid = hdr.gid;
+                    let open = FuseOpenOut {
+                        fh: 9,
+                        ..Default::default()
+                    };
+                    send_reply(&mut s, hdr.unique, 0, &[bytes(&entry), bytes(&open)].concat());
+                }
+                FUSE_SETATTR => {
+                    assert_eq!((hdr.uid, hdr.gid), (996, 980));
+                    let req: FuseSetattrIn = parse(&body);
+                    assert_eq!((req.uid, req.gid), (996, 980));
+                    let mut attr = FuseAttrOut::default();
+                    attr.attr.uid = req.uid;
+                    attr.attr.gid = req.gid;
+                    send_reply(&mut s, hdr.unique, 0, &bytes(&attr));
+                }
+                FUSE_GETATTR => {
+                    let mut attr = FuseAttrOut::default();
+                    // node 1 -> host owner (996:980), node 2 -> root (0:0)
+                    if hdr.nodeid == 1 {
+                        attr.attr.uid = 996;
+                        attr.attr.gid = 980;
+                    }
+                    send_reply(&mut s, hdr.unique, 0, &bytes(&attr));
+                }
+                FUSE_READDIRPLUS => {
+                    let mut out = Vec::new();
+                    // "." with nodeid 0
+                    out.extend_from_slice(&bytes(&FuseEntryOut::default()));
+                    out.extend_from_slice(&bytes(&FuseDirent {
+                        ino: 1,
+                        off: 1,
+                        namelen: 1,
+                        kind: 4,
+                    }));
+                    out.extend_from_slice(b".\0\0\0\0\0\0\0");
+                    // "f" with nodeid 42, uid 996, gid 980
+                    let mut e = FuseEntryOut {
+                        nodeid: 42,
+                        ..Default::default()
+                    };
+                    e.attr.uid = 996;
+                    e.attr.gid = 980;
+                    out.extend_from_slice(&bytes(&e));
+                    out.extend_from_slice(&bytes(&FuseDirent {
+                        ino: 42,
+                        off: 2,
+                        namelen: 1,
+                        kind: 8,
+                    }));
+                    out.extend_from_slice(b"f\0\0\0\0\0\0\0");
+                    send_reply(&mut s, hdr.unique, 0, &out);
+                }
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    });
+
+    let owner = Owner::of(996, 980).unwrap();
+    let spec = format!("{}{}", vm_proto::volume::SCHEME, sock.display());
+    let fs = VirtioFsBackend::new("v", &spec, false, owner).unwrap();
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+
+    let call_as = |opcode: u32, nodeid: u64, uid: u32, gid: u32, body: &[u8]| -> Reply<Vec<u8>> {
+        let head = FuseInHeader {
+            len: (std::mem::size_of::<FuseInHeader>() + body.len()) as u32,
+            opcode,
+            unique: 11,
+            nodeid,
+            uid,
+            gid,
+            ..Default::default()
+        };
+        let ask = [bytes(&head), body.to_vec()].concat();
+        mem.write_slice(&ask, GuestAddress(ASK)).unwrap();
+        let spans = [
+            DescSpan {
+                addr: ASK,
+                len: ask.len() as u32,
+                writable: false,
+            },
+            DescSpan {
+                addr: REPLY,
+                len: 0x4_0000,
+                writable: true,
+            },
+        ];
+        let len = fs.handle_request(&mem, &spans) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; len];
+        mem.read_slice(&mut out, GuestAddress(REPLY)).unwrap();
+        let hdr: FuseOutHeader = parse(&out);
+        match hdr.error {
+            0 => Ok(out.split_off(std::mem::size_of::<FuseOutHeader>())),
+            e => Err(-e),
+        }
+    };
+
+    // INIT clamps max_write to 1 MiB and max_pages to 256.
+    let init_req = FuseInitIn {
+        major: 7,
+        minor: 31,
+        max_readahead: 128 << 10,
+        flags: 0xffffffff,
+    };
+    let init_out: FuseInitOut = parse(&call_as(FUSE_INIT, 0, 0, 0, &bytes(&init_req)).unwrap());
+    assert_eq!(init_out.max_write, 1 << 20);
+    assert_eq!(init_out.max_pages, 256);
+
+    // CREATE translates caller 1000:1000 -> 996:980 and reply 996:980 -> 1000:1000.
+    let create_req = FuseCreateIn {
+        flags: libc::O_RDWR as u32,
+        mode: 0o644,
+        ..Default::default()
+    };
+    let out = call_as(
+        FUSE_CREATE,
+        1,
+        1000,
+        1000,
+        &[bytes(&create_req), cstr("f")].concat(),
+    )
+    .unwrap();
+    let entry: FuseEntryOut = parse(&out);
+    assert_eq!((entry.nodeid, entry.attr.uid, entry.attr.gid), (42, 1000, 1000));
+
+    // SETATTR translates uid/gid both ways.
+    let set = FuseSetattrIn {
+        valid: FATTR_UID | FATTR_GID,
+        uid: 1000,
+        gid: 1000,
+        ..Default::default()
+    };
+    let attr: FuseAttrOut = parse(&call_as(FUSE_SETATTR, 42, 1000, 1000, &bytes(&set)).unwrap());
+    assert_eq!((attr.attr.uid, attr.attr.gid), (1000, 1000));
+
+    // FORGET with zero writable spans is one-way and does not desync the next call.
+    let forget_hdr = FuseInHeader {
+        len: (std::mem::size_of::<FuseInHeader>() + std::mem::size_of::<FuseForgetIn>()) as u32,
+        opcode: FUSE_FORGET,
+        unique: 12,
+        nodeid: 42,
+        ..Default::default()
+    };
+    let forget_msg = [bytes(&forget_hdr), bytes(&FuseForgetIn { nlookup: 1 })].concat();
+    mem.write_slice(&forget_msg, GuestAddress(ASK)).unwrap();
+    assert_eq!(
+        fs.handle_request(
+            &mem,
+            &[DescSpan {
+                addr: ASK,
+                len: forget_msg.len() as u32,
+                writable: false,
+            }]
+        ),
+        0
+    );
+
+    // GETATTR translates 996:980 -> 1000:1000, leaves 0:0 as 0:0.
+    let a1: FuseAttrOut = parse(
+        &call_as(FUSE_GETATTR, 1, 0, 0, &bytes(&FuseGetattrIn::default())).unwrap(),
+    );
+    assert_eq!((a1.attr.uid, a1.attr.gid), (1000, 1000));
+    let a2: FuseAttrOut = parse(
+        &call_as(FUSE_GETATTR, 2, 0, 0, &bytes(&FuseGetattrIn::default())).unwrap(),
+    );
+    assert_eq!((a2.attr.uid, a2.attr.gid), (0, 0));
+
+    // READDIRPLUS translates non-zero nodeid entry.
+    let rd = call_as(FUSE_READDIRPLUS, 1, 0, 0, &bytes(&FuseReadIn::default())).unwrap();
+    let stride = std::mem::size_of::<FuseEntryOut>() + std::mem::size_of::<FuseDirent>() + 8;
+    let e0: FuseEntryOut = parse(&rd[0..]);
+    let e1: FuseEntryOut = parse(&rd[stride..]);
+    assert_eq!((e0.nodeid, e0.attr.uid, e0.attr.gid), (0, 0, 0));
+    assert_eq!((e1.nodeid, e1.attr.uid, e1.attr.gid), (42, 1000, 1000));
+
+    drop(fs);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn volume_peer_read_only_refuses_changes_and_reconnects_after_reset() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use super::super::devices::VirtioBackend;
+
+    let dir = std::env::temp_dir().join(format!("virtio-fs-vol-ro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("v.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        // Expect two connections: before and after reset().
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hdr_buf = [0u8; std::mem::size_of::<FuseInHeader>()];
+            while s.read_exact(&mut hdr_buf).is_ok() {
+                let hdr: FuseInHeader = parse(&hdr_buf);
+                let mut body = vec![0u8; hdr.len as usize - hdr_buf.len()];
+                s.read_exact(&mut body).unwrap();
+                assert!(
+                    matches!(hdr.opcode, FUSE_GETATTR | FUSE_OPEN),
+                    "mutating opcode {} reached read-only server",
+                    hdr.opcode
+                );
+                let reply_body = if hdr.opcode == FUSE_OPEN {
+                    bytes(&FuseOpenOut {
+                        fh: 5,
+                        ..Default::default()
+                    })
+                } else {
+                    bytes(&FuseAttrOut::default())
+                };
+                let out = FuseOutHeader {
+                    len: (std::mem::size_of::<FuseOutHeader>() + reply_body.len()) as u32,
+                    error: 0,
+                    unique: hdr.unique,
+                };
+                s.write_all(&bytes(&out)).unwrap();
+                s.write_all(&reply_body).unwrap();
+            }
+        }
+    });
+
+    let spec = format!("{}{}", vm_proto::volume::SCHEME, sock.display());
+    let mut fs = VirtioFsBackend::new("v", &spec, true, Owner::default()).unwrap();
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+
+    let call = |fs: &VirtioFsBackend, opcode: u32, body: &[u8]| -> Reply<Vec<u8>> {
+        let head = FuseInHeader {
+            len: (std::mem::size_of::<FuseInHeader>() + body.len()) as u32,
+            opcode,
+            unique: 3,
+            nodeid: 1,
+            ..Default::default()
+        };
+        let ask = [bytes(&head), body.to_vec()].concat();
+        mem.write_slice(&ask, GuestAddress(ASK)).unwrap();
+        let spans = [
+            DescSpan {
+                addr: ASK,
+                len: ask.len() as u32,
+                writable: false,
+            },
+            DescSpan {
+                addr: REPLY,
+                len: 0x1_0000,
+                writable: true,
+            },
+        ];
+        let len = fs.handle_request(&mem, &spans) as usize;
+        let mut out = vec![0u8; len];
+        mem.read_slice(&mut out, GuestAddress(REPLY)).unwrap();
+        let hdr: FuseOutHeader = parse(&out);
+        match hdr.error {
+            0 => Ok(out.split_off(std::mem::size_of::<FuseOutHeader>())),
+            e => Err(-e),
+        }
+    };
+
+    assert_eq!(call(&fs, FUSE_MKDIR, &[bytes(&FuseMkdirIn::default()), cstr("d")].concat()), Err(libc::EROFS));
+    assert_eq!(call(&fs, FUSE_UNLINK, &cstr("f")), Err(libc::EROFS));
+    assert_eq!(call(&fs, FUSE_SETATTR, &bytes(&FuseSetattrIn::default())), Err(libc::EROFS));
+    assert_eq!(
+        call(&fs, FUSE_OPEN, &bytes(&FuseOpenIn { flags: libc::O_WRONLY as u32, unused: 0 })),
+        Err(libc::EROFS)
+    );
+    assert!(call(&fs, FUSE_OPEN, &bytes(&FuseOpenIn { flags: libc::O_RDONLY as u32, unused: 0 })).is_ok());
+
+    // reset() drops the connection; next read-only op reconnects cleanly.
+    fs.reset();
+    assert!(call(&fs, FUSE_GETATTR, &bytes(&FuseGetattrIn::default())).is_ok());
+
+    drop(fs);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

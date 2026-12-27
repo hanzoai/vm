@@ -39,12 +39,16 @@ pub(super) const FUSE_RELEASEDIR: u32 = 29;
 pub(super) const FUSE_FSYNCDIR: u32 = 30;
 pub(super) const FUSE_ACCESS: u32 = 34;
 pub(super) const FUSE_CREATE: u32 = 35;
+pub(super) const FUSE_INTERRUPT: u32 = 36;
 pub(super) const FUSE_DESTROY: u32 = 38;
 pub(super) const FUSE_BATCH_FORGET: u32 = 42;
 pub(super) const FUSE_FALLOCATE: u32 = 43;
 pub(super) const FUSE_READDIRPLUS: u32 = 44;
 pub(super) const FUSE_RENAME2: u32 = 45;
 pub(super) const FUSE_LSEEK: u32 = 46;
+pub(super) const FUSE_COPY_FILE_RANGE: u32 = 47;
+pub(super) const FUSE_SYNCFS: u32 = 50;
+pub(super) const FUSE_TMPFILE: u32 = 51;
 
 // Init flags
 pub(super) const FUSE_ASYNC_READ: u32 = 1 << 0;

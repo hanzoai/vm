@@ -19,6 +19,9 @@ pub mod cid;
 /// Who owns a shared file in the guest: one id translation for every backend.
 pub mod owner;
 
+/// A share served by a hanzoai/vfs Volume: `vfs+unix:<socket>`.
+pub mod volume;
+
 /// OS-native GPU acceleration modes, host capabilities, and bridge protocol constants.
 pub mod gpu;
 

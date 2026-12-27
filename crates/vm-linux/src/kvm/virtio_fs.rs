@@ -8,6 +8,9 @@
 //! Coverage is what the Linux virtio-fs client drives during ordinary file I/O.
 //! Extended attributes and LSEEK return ENOSYS; the kernel falls back gracefully.
 //!
+//! A share whose host side is `vfs+unix:<socket>` is a hanzoai/vfs Volume: the
+//! device hands each request to `vfs serve` on that socket instead (`volume`).
+//!
 //! `wire` holds the protocol, `inodes` which file a nodeid stands for, `ops` one
 //! handler per operation.
 
@@ -15,6 +18,7 @@ mod inodes;
 mod ops;
 #[cfg(test)]
 mod tests;
+mod volume;
 mod wire;
 
 use std::collections::HashMap;
@@ -285,9 +289,23 @@ impl FhTable {
 
 const VIRTIO_ID_FS: u32 = 26;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+pub(super) const QUEUE_SIZE: u16 = 1024;
 
 pub struct VirtioFsBackend {
     tag: String,
+    files: Files,
+}
+
+/// What answers the guest's requests.
+enum Files {
+    /// A host directory, served here (`ops`, `inodes`).
+    Dir(Dir),
+    /// A hanzoai/vfs Volume, served by `vfs serve` on a Unix socket (`volume`).
+    Volume(volume::Peer),
+}
+
+/// A host directory: which file each nodeid stands for, and the open files.
+struct Dir {
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
     /// Guest ids to host ids and back, the same as `virtiofsd --translate-uid/gid`.
@@ -295,15 +313,32 @@ pub struct VirtioFsBackend {
 }
 
 impl VirtioFsBackend {
+    /// A share of `host_path`: a directory, or `vfs+unix:<socket>` for a Volume
+    /// (`vm_proto::volume`), whose server must be listening.
     pub fn new(tag: &str, host_path: &str, read_only: bool, owner: Owner) -> std::io::Result<Self> {
-        let canon = std::fs::canonicalize(host_path)?;
-        let inodes = InodeTable::new(&canon, read_only)?;
+        let files = match vm_proto::volume::socket(host_path) {
+            Some(socket) => Files::Volume(volume::Peer::connect(socket, read_only, owner)?),
+            None => {
+                let canon = std::fs::canonicalize(host_path)?;
+                Files::Dir(Dir {
+                    inodes: Arc::new(Mutex::new(InodeTable::new(&canon, read_only)?)),
+                    fhs: Arc::new(Mutex::new(FhTable::new())),
+                    owner,
+                })
+            }
+        };
         Ok(VirtioFsBackend {
             tag: tag.to_string(),
-            inodes: Arc::new(Mutex::new(inodes)),
-            fhs: Arc::new(Mutex::new(FhTable::new())),
-            owner,
+            files,
         })
+    }
+
+    /// Answer one request; the length of the answer written, 0 for none.
+    fn handle_request(&self, mem: &GuestMemoryMmap, spans: &[DescSpan]) -> u32 {
+        match &self.files {
+            Files::Dir(dir) => dir.handle_request(mem, spans),
+            Files::Volume(peer) => peer.handle_request(mem, spans),
+        }
     }
 }
 
@@ -322,7 +357,7 @@ impl VirtioBackend for VirtioFsBackend {
     }
 
     fn queue_max_size(&self) -> u16 {
-        128
+        QUEUE_SIZE
     }
 
     fn config_read(&self, offset: u64) -> u32 {
@@ -389,9 +424,14 @@ impl VirtioBackend for VirtioFsBackend {
     }
 
     fn reset(&mut self) {
-        self.fhs.lock().unwrap().files.clear();
-        if let Err(e) = self.inodes.lock().unwrap().reset() {
-            eprintln!("virtio-fs {}: reset: {e}", self.tag);
+        match &self.files {
+            Files::Dir(dir) => {
+                dir.fhs.lock().unwrap().files.clear();
+                if let Err(e) = dir.inodes.lock().unwrap().reset() {
+                    eprintln!("virtio-fs {}: reset: {e}", self.tag);
+                }
+            }
+            Files::Volume(peer) => peer.reset(),
         }
     }
 }
@@ -400,7 +440,7 @@ impl VirtioBackend for VirtioFsBackend {
 // Request dispatch + per-op handlers
 // ===========================================================================
 
-impl VirtioFsBackend {
+impl Dir {
     fn handle_request(&self, mem: &GuestMemoryMmap, spans: &[DescSpan]) -> u32 {
         let mut reader = RequestReader::new(mem, spans);
         let mut writer = ResponseWriter::new(mem, spans);

@@ -74,7 +74,7 @@ pub(crate) struct VmArgs {
     #[arg(short = 'p', long = "port", value_name = "HOST:GUEST")]
     pub port: Vec<String>,
 
-    /// Mount a host directory into the VM (HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always], default ro + cache=auto)
+    /// Mount a host directory or VFS socket into the VM (HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always] or vfs+unix:SOCKET:GUEST[:ro|:rw])
     #[arg(
         long = "mount",
         value_name = "HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]"

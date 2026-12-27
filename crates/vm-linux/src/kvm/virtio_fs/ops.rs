@@ -10,7 +10,7 @@ use vm_proto::owner::Owner;
 
 use super::inodes::{at, check, handle_path, os, own, reopen, InodeTable};
 use super::wire::*;
-use super::{RequestReader, ResponseWriter, VirtioFsBackend};
+use super::{Dir, RequestReader, ResponseWriter};
 
 /// Open flags that belong to the guest's own open call. Replies go through a buffer that
 /// is not aligned, so `O_DIRECT` cannot be passed on.
@@ -134,7 +134,7 @@ fn time(valid: u32, now: u32, set: u32, sec: u64, nsec: u32) -> libc::timespec {
     libc::timespec { tv_sec, tv_nsec }
 }
 
-impl VirtioFsBackend {
+impl Dir {
     pub(super) fn op_init(
         &self,
         reader: &mut RequestReader,

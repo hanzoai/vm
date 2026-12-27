@@ -487,6 +487,10 @@ impl VmConfigBuilder {
         let mut mount_requests: Vec<MountRequest> = Vec::new();
 
         for (i, m) in self.mounts.iter().enumerate() {
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if vm_proto::volume::socket(&m.host_path).is_some() {
+                bail!("vfs+unix: mounts require the native KVM backend");
+            }
             let tag = format!("mount{}", i);
             let mut shared_dir = SharedDirectory::new(&m.host_path, m.read_only);
             if let Some(cache) = m.cache_mode {

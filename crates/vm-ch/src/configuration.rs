@@ -193,6 +193,15 @@ impl VirtualMachineConfiguration {
                 )));
             }
         }
+        if inner
+            .mounts
+            .iter()
+            .any(|m| vm_proto::volume::socket(&m.host_path).is_some())
+        {
+            return Err(VzError::new(
+                "vfs+unix: mounts require the native KVM backend",
+            ));
+        }
         Ok(())
     }
 }
