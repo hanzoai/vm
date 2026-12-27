@@ -134,7 +134,7 @@ fn basic_auth_header(auth: Option<&CriAuthConfig>) -> Option<String> {
 // Back off for 1, 2, 4 and 8 seconds, respecting longer Retry-After values.
 // An unsupported date or a delay beyond our deadline leaves retry to kubelet.
 fn retry_delay(status: u16, attempt: u32, retry_after: Option<&str>) -> Option<Duration> {
-    if !matches!(status, 502..=504) || attempt >= 4 {
+    if !matches!(status, 502..=504 | 524) || attempt >= 4 {
         return None;
     }
     let seconds = retry_after.unwrap_or("0").trim().parse::<u64>().ok()?;
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn registry_retries_only_transient_gateway_responses() {
-        for status in [502, 503, 504] {
+        for status in [502, 503, 504, 524] {
             for attempt in 0..4 {
                 assert_eq!(
                     retry_delay(status, attempt, None),
