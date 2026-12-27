@@ -10,7 +10,7 @@
 //! No descriptor is kept for a file that has a name, so a directory with a million
 //! files costs memory and not a million open files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io::{Error, Result};
@@ -136,7 +136,9 @@ pub(super) struct InodeTable {
     next_id: u64,
     max_held_fds: usize,
     max_inodes: usize,
-    held_count: usize,
+    reclaim_at: usize,
+    // Order only pinned descriptors, independent of the guest's live inode count.
+    held_lru: BTreeSet<(u64, u64)>,
     held_clock: u64,
     evicted_held_fds: u64,
 }
@@ -161,7 +163,8 @@ impl InodeTable {
             next_id: ROOT + 1,
             max_held_fds: max_held_fds.max(1),
             max_inodes: max_inodes.max(2),
-            held_count: 0,
+            reclaim_at: max_inodes.max(2),
+            held_lru: BTreeSet::new(),
             held_clock: 0,
             evicted_held_fds: 0,
         };
@@ -174,7 +177,9 @@ impl InodeTable {
         let key = Key::of(&self.root.metadata()?);
         self.by_id.clear();
         self.by_key.clear();
-        self.held_count = 0;
+        self.reclaim_at = self.max_inodes;
+        self.held_lru.clear();
+        self.held_clock = 0;
         self.by_id.insert(
             ROOT,
             Inode {
@@ -201,7 +206,7 @@ impl InodeTable {
 
     #[allow(dead_code)]
     pub(super) fn stats(&self) -> (usize, usize, u64) {
-        (self.by_id.len(), self.held_count, self.evicted_held_fds)
+        (self.by_id.len(), self.held_lru.len(), self.evicted_held_fds)
     }
 
     /// Fails with EROFS on a read-only share.
@@ -231,6 +236,8 @@ impl InodeTable {
             self.held_clock = self.held_clock.wrapping_add(1);
             let tick = self.held_clock;
             let inode = self.by_id.get_mut(&id).unwrap();
+            self.held_lru.remove(&(inode.held_last_used, id));
+            self.held_lru.insert((tick, id));
             inode.held_last_used = tick;
             return inode.held.as_ref().unwrap().try_clone();
         }
@@ -313,7 +320,7 @@ impl InodeTable {
             return;
         };
         if inode.held.take().is_some() {
-            self.held_count = self.held_count.saturating_sub(1);
+            self.held_lru.remove(&(inode.held_last_used, id));
         }
         let known = inode
             .names
@@ -361,41 +368,23 @@ impl InodeTable {
         }
         if let Some(inode) = self.by_id.remove(&id) {
             if inode.held.is_some() {
-                self.held_count = self.held_count.saturating_sub(1);
+                self.held_lru.remove(&(inode.held_last_used, id));
             }
             self.by_key.remove(&inode.key);
+            if self.by_id.len() <= self.max_inodes / 2 {
+                self.reclaim_at = self.max_inodes;
+            }
             for (dir, _) in inode.names {
                 self.orphaned(dir);
             }
         }
     }
 
-    /// Reclaim least-recently-used `held` O_PATH descriptors if unlinked files
-    /// awaiting FUSE_FORGET exceed `max_held_fds`. Keeps the table bounded so a
-    /// burst of unlinks without immediate guest FORGET cannot exhaust host FDs.
-    fn evict_held_if_needed(&mut self, keep_id: u64) {
-        while self.held_count > self.max_held_fds {
-            let victim = self
-                .by_id
-                .iter()
-                .filter(|(&id, i)| id != keep_id && i.held.is_some())
-                .min_by_key(|(_, i)| i.held_last_used)
-                .map(|(&id, _)| id);
-            let Some(victim_id) = victim else {
-                break;
-            };
-            if let Some(inode) = self.by_id.get_mut(&victim_id) {
-                if inode.held.take().is_some() {
-                    self.held_count = self.held_count.saturating_sub(1);
-                    self.evicted_held_fds += 1;
-                }
-            }
-        }
-    }
-
-    /// Reclaim unreferenced idle inodes if table size reaches `max_inodes`.
+    /// A guest extracting a large layer can hold more than the soft limit.
+    /// Scan at geometric growth boundaries, never on each lookup of a live
+    /// file. FORGET and removal of the last child still reap immediately.
     pub(super) fn reclaim_if_over_cap(&mut self) {
-        if self.by_id.len() <= self.max_inodes {
+        if self.by_id.len() <= self.reclaim_at {
             return;
         }
         let idle: Vec<u64> = self
@@ -407,6 +396,7 @@ impl InodeTable {
         for id in idle {
             self.reap(id);
         }
+        self.reclaim_at = self.max_inodes.max(self.by_id.len().saturating_mul(2));
     }
 
     /// The file at `name` in `dir`, if the guest knows it.
@@ -420,22 +410,28 @@ impl InodeTable {
     /// open for as long as the guest refers to it, bounded by `max_held_fds`.
     fn lost(&mut self, (id, file): (u64, File), dir: u64, name: &CStr) {
         self.unname(id, dir, name);
-        let mut attached = false;
-        if let Some(inode) = self.by_id.get_mut(&id) {
-            if inode.names.is_empty() {
-                let was_none = inode.held.is_none();
-                self.held_clock = self.held_clock.wrapping_add(1);
-                inode.held_last_used = self.held_clock;
-                inode.held = Some(file);
-                if was_none {
-                    self.held_count += 1;
+        let Some(inode) = self.by_id.get_mut(&id) else {
+            return;
+        };
+        if !inode.names.is_empty() {
+            return;
+        }
+        if inode.held.replace(file).is_some() {
+            self.held_lru.remove(&(inode.held_last_used, id));
+        }
+        self.held_clock = self.held_clock.wrapping_add(1);
+        inode.held_last_used = self.held_clock;
+
+        // Evict before indexing the new descriptor so it cannot evict itself.
+        if self.held_lru.len() >= self.max_held_fds {
+            if let Some((_, victim)) = self.held_lru.pop_first() {
+                if let Some(old) = self.by_id.get_mut(&victim) {
+                    old.held = None;
+                    self.evicted_held_fds += 1;
                 }
-                attached = true;
             }
         }
-        if attached {
-            self.evict_held_if_needed(id);
-        }
+        self.held_lru.insert((self.held_clock, id));
     }
 
     /// `unlinkat(2)`; `flags` is 0 or `AT_REMOVEDIR`.
@@ -503,9 +499,32 @@ impl InodeTable {
     #[cfg(test)]
     pub(super) fn held_fds(&self) -> usize {
         assert_eq!(
-            self.held_count,
+            self.held_lru.len(),
             self.by_id.values().filter(|i| i.held.is_some()).count()
         );
-        self.held_count
+        self.held_lru.len()
     }
+}
+
+#[test]
+fn live_inodes_do_not_trigger_a_scan_on_every_lookup() {
+    let mut table = InodeTable::with_limits(Path::new("."), false, 4, 2).unwrap();
+    let file = std::fs::metadata("Cargo.toml").unwrap();
+    let dir = std::fs::metadata("src").unwrap();
+    let a = table.intern(ROOT, c"Cargo.toml", &file);
+    let b = table.intern(ROOT, c"src", &dir);
+    table.reclaim_if_over_cap();
+    assert_eq!(table.reclaim_at, 6);
+    for _ in 0..128 {
+        assert_eq!(table.intern(ROOT, c"Cargo.toml", &file), a);
+        table.reclaim_if_over_cap();
+        table.forget(a, 1);
+    }
+    assert_eq!(table.len(), 3);
+    assert!(table.node(a).is_ok());
+    assert!(table.node(b).is_ok());
+    table.forget(a, 1);
+    table.forget(b, 1);
+    assert_eq!(table.len(), 1);
+    assert_eq!(table.reclaim_at, 2);
 }

@@ -329,6 +329,30 @@ fn unlinked_open_files_stay_pinned_and_hard_cap_returns_emfile() {
 }
 
 #[test]
+fn reading_an_unlinked_inode_keeps_it_recent_until_forget() {
+    let g = ReclaimGuest::with_limits(VirtioFsLimits {
+        max_held_fds: 2,
+        ..VirtioFsLimits::default()
+    });
+    let remove = |name: &str| {
+        let id = g.create(ROOT, name, name).unwrap();
+        g.unlink(ROOT, name).unwrap();
+        id
+    };
+    let a = remove("a");
+    let b = remove("b");
+    g.getattr(a).unwrap();
+    let c = remove("c");
+    assert_eq!(g.getattr(b).err(), Some(libc::ESTALE));
+    g.getattr(a).unwrap();
+    g.getattr(c).unwrap();
+    for id in [a, b, c] {
+        g.notify(FUSE_FORGET, id, &bytes(&FuseForgetIn { nlookup: 1 }));
+    }
+    assert_eq!((g.held_fds(), g.known()), (0, 1));
+}
+
+#[test]
 fn bounded_held_fds_reclaim_lru_deleted_inodes_under_pressure() {
     let g = ReclaimGuest::with_limits(VirtioFsLimits {
         max_open_fds: 8,
