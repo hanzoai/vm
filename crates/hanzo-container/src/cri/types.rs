@@ -141,6 +141,16 @@ pub struct CriLinuxPodSandboxConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CriDnsConfig {
+    #[serde(default)]
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub searches: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CriPodSandboxConfig {
     #[serde(default)]
     pub metadata: CriPodSandboxMetadata,
@@ -154,6 +164,8 @@ pub struct CriPodSandboxConfig {
     pub annotations: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux: Option<CriLinuxPodSandboxConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_config: Option<CriDnsConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

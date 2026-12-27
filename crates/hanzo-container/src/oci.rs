@@ -1210,6 +1210,12 @@ fn is_sandbox_scoped_cri_mount(normalized: &str, sandbox_id: Option<&str>) -> bo
         "/run/containerd/io.containerd.grpc.v1.cri/sandboxes/",
         "/var/lib/rancher/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
         "/var/lib/hanzo/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+        "/tmp/hanzo-container/cri/sandboxes/",
+        "/var/lib/hanzo/cri-store/cri/sandboxes/",
+        "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/sandboxes/",
+        "/tmp/hanzo-container/cri/bundles/",
+        "/var/lib/hanzo/cri-store/cri/bundles/",
+        "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/bundles/",
     ] {
         if let Some(after) = normalized.strip_prefix(root_prefix) {
             if let Some(rest) = after.strip_prefix(sid).and_then(|s| s.strip_prefix('/')) {
@@ -1757,6 +1763,22 @@ mod tests {
                 "/var/lib/hanzo/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/sb-own-123/shm",
                 "/dev/shm",
             ),
+            (
+                "/tmp/hanzo-container/cri/sandboxes/sb-own-123/resolv.conf",
+                "/etc/resolv.conf",
+            ),
+            (
+                "/var/lib/hanzo/cri-store/cri/sandboxes/sb-own-123/hostname",
+                "/etc/hostname",
+            ),
+            (
+                "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/sandboxes/sb-own-123/shm",
+                "/dev/shm",
+            ),
+            (
+                "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/bundles/sb-own-123/resolv.conf",
+                "/etc/resolv.conf",
+            ),
         ] {
             let spec = make_spec(src, dst);
             let raw = serde_json::to_vec(&spec).unwrap();
@@ -1770,6 +1792,9 @@ mod tests {
             "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/other-pod-999/resolv.conf",
             "/run/k3s/containerd/containerd.sock",
             "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/sb-own-123/config.json",
+            "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/sandboxes/other-pod-999/resolv.conf",
+            "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/bundles/sb-own-123/config.json",
+            "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/bundles/other-pod-999/resolv.conf",
         ] {
             let spec = make_spec(src, "/etc/resolv.conf");
             let raw = serde_json::to_vec(&spec).unwrap();

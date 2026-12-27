@@ -56,6 +56,7 @@ struct CriSandboxRecord {
     network: CriPodSandboxNetworkStatus,
     cni_attachment: Option<CniAttachment>,
     bundle_dir: PathBuf,
+    resolv_conf_path: Option<PathBuf>,
 }
 
 struct CriContainerRecord {
@@ -223,6 +224,24 @@ impl CriService {
             return Err(err);
         }
 
+        let resolv_conf_path = if let Some(dns) = config.dns_config.as_ref() {
+            if let Some(content) = format_resolv_conf(dns) {
+                let p = bundle_dir.join("resolv.conf");
+                if let Err(err) = std::fs::write(&p, content) {
+                    let _ = std::fs::remove_dir_all(&bundle_dir);
+                    if let Some(ref att) = cni_attachment {
+                        let _ = self.cni.teardown_sandbox(att);
+                    }
+                    return Err(err.into());
+                }
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if let Err(err) = self
             .runtime
             .create(CreateParams {
@@ -261,6 +280,7 @@ impl CriService {
             network,
             cni_attachment,
             bundle_dir,
+            resolv_conf_path,
         };
         self.state
             .lock()
@@ -440,18 +460,41 @@ impl CriService {
     pub fn create_container(
         &self,
         pod_sandbox_id: String,
-        config: CriContainerConfig,
+        mut config: CriContainerConfig,
         sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<TaskRpcResult> {
         ensure!(!pod_sandbox_id.is_empty(), "pod_sandbox_id must not be empty");
-        let (sb_uid, sb_log_dir) = {
+        let (sb_uid, sb_log_dir, sb_resolv_conf, sb_netns_path) = {
             let st = self.state.lock().unwrap();
             let sb = st
                 .sandboxes
                 .get(&pod_sandbox_id)
                 .ok_or_else(|| anyhow::anyhow!("parent sandbox '{pod_sandbox_id}' not found"))?;
-            (sb.metadata.uid.clone(), sb.log_directory.clone())
+            let netns_path = sb
+                .cni_attachment
+                .as_ref()
+                .filter(|a| a.netns.is_approved_host_netns())
+                .map(|a| a.netns.path.display().to_string());
+            (
+                sb.metadata.uid.clone(),
+                sb.log_directory.clone(),
+                sb.resolv_conf_path.clone(),
+                netns_path,
+            )
         };
+        if let Some(resolv_path) = sb_resolv_conf {
+            if !config
+                .mounts
+                .iter()
+                .any(|m| m.container_path == "/etc/resolv.conf")
+            {
+                config.mounts.push(CriMount {
+                    container_path: "/etc/resolv.conf".into(),
+                    host_path: resolv_path.display().to_string(),
+                    readonly: true,
+                });
+            }
+        }
         let effective_uid = sandbox_config
             .as_ref()
             .map(|sc| sc.metadata.uid.as_str())
@@ -499,6 +542,7 @@ impl CriService {
             &cname,
             &config,
             image_cfg.as_ref(),
+            sb_netns_path,
         );
         write_oci_bundle(&bundle_dir, &spec)?;
 
@@ -840,6 +884,29 @@ impl CriService {
     }
 }
 
+fn format_resolv_conf(dns: &CriDnsConfig) -> Option<String> {
+    let mut out = String::new();
+    if !dns.searches.is_empty() {
+        out.push_str("search ");
+        out.push_str(&dns.searches.join(" "));
+        out.push('\n');
+    }
+    for server in &dns.servers {
+        let s = server.trim();
+        if !s.is_empty() {
+            out.push_str("nameserver ");
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    if !dns.options.is_empty() {
+        out.push_str("options ");
+        out.push_str(&dns.options.join(" "));
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn sync_container_live_state(c: &mut CriContainerRecord, ts: &TaskState) {
     c.state = match ts.status {
         TaskStatus::Created => CriContainerState::ContainerCreated,
@@ -865,5 +932,132 @@ fn sync_container_live_state(c: &mut CriContainerRecord, ts: &TaskState) {
                 "Error".into()
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RuntimeConfig, RuntimeManager};
+
+    #[test]
+    fn run_pod_sandbox_writes_resolv_conf_and_injects_ro_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let cni = CniManager::new(
+            tmp.path().join("no-cni"),
+            vec![],
+            tmp.path().join("netns"),
+        );
+        let svc = CriService::with_cni(rt, tmp.path().to_path_buf(), cni);
+
+        let sb_res = svc
+            .run_pod_sandbox(
+                CriPodSandboxConfig {
+                    metadata: CriPodSandboxMetadata {
+                        name: "dns-pod".into(),
+                        uid: "uid-123".into(),
+                        namespace: "hanzo".into(),
+                        attempt: 0,
+                    },
+                    dns_config: Some(CriDnsConfig {
+                        servers: vec!["10.43.0.10".into(), "1.1.1.1".into()],
+                        searches: vec!["hanzo.svc.cluster.local".into(), "cluster.local".into()],
+                        options: vec!["ndots:5".into()],
+                    }),
+                    ..Default::default()
+                },
+                "hanzo-vm".into(),
+            )
+            .unwrap();
+        let sb_id = match sb_res {
+            TaskRpcResult::CriRunPodSandbox(r) => r.pod_sandbox_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let expected_resolv = tmp.path().join("cri/bundles").join(&sb_id).join("resolv.conf");
+        assert_eq!(
+            std::fs::read_to_string(&expected_resolv).unwrap(),
+            "search hanzo.svc.cluster.local cluster.local\nnameserver 10.43.0.10\nnameserver 1.1.1.1\noptions ndots:5\n"
+        );
+
+        let ctr_res = svc
+            .create_container(
+                sb_id.clone(),
+                CriContainerConfig {
+                    metadata: CriContainerMetadata {
+                        name: "app".into(),
+                        attempt: 0,
+                    },
+                    image: CriImageSpec {
+                        image: "busybox:1.36".into(),
+                        annotations: BTreeMap::new(),
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let ctr_id = match ctr_res {
+            TaskRpcResult::CriCreateContainer(r) => r.container_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let st_res = svc.container_status(&ctr_id, false).unwrap();
+        let mounts = match st_res {
+            TaskRpcResult::CriContainerStatus(r) => r.status.mounts,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let resolv_mount = mounts
+            .iter()
+            .find(|m| m.container_path == "/etc/resolv.conf")
+            .expect("expected injected /etc/resolv.conf mount");
+        assert_eq!(resolv_mount.host_path, expected_resolv.display().to_string());
+        assert!(resolv_mount.readonly);
+
+        // Explicit /etc/resolv.conf mount must not be duplicated or overridden.
+        let explicit_host = tmp.path().join("custom-resolv.conf");
+        std::fs::write(&explicit_host, "nameserver 9.9.9.9\n").unwrap();
+        let ctr2_res = svc
+            .create_container(
+                sb_id,
+                CriContainerConfig {
+                    metadata: CriContainerMetadata {
+                        name: "app2".into(),
+                        attempt: 0,
+                    },
+                    image: CriImageSpec {
+                        image: "busybox:1.36".into(),
+                        annotations: BTreeMap::new(),
+                    },
+                    mounts: vec![CriMount {
+                        container_path: "/etc/resolv.conf".into(),
+                        host_path: explicit_host.display().to_string(),
+                        readonly: true,
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let ctr2_id = match ctr2_res {
+            TaskRpcResult::CriCreateContainer(r) => r.container_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let st2_res = svc.container_status(&ctr2_id, false).unwrap();
+        let mounts2 = match st2_res {
+            TaskRpcResult::CriContainerStatus(r) => r.status.mounts,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let resolv_mounts2: Vec<_> = mounts2
+            .iter()
+            .filter(|m| m.container_path == "/etc/resolv.conf")
+            .collect();
+        assert_eq!(resolv_mounts2.len(), 1);
+        assert_eq!(
+            resolv_mounts2[0].host_path,
+            explicit_host.display().to_string()
+        );
     }
 }

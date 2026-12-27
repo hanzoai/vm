@@ -1957,6 +1957,20 @@ fn decode_cri_linux_pod_sandbox_config(
     })
 }
 
+fn encode_cri_dns_config(v: &CriDnsConfig, w: &mut BinWriter) {
+    w.vec_str(&v.servers);
+    w.vec_str(&v.searches);
+    w.vec_str(&v.options);
+}
+
+fn decode_cri_dns_config(r: &mut BinReader<'_>) -> io::Result<CriDnsConfig> {
+    Ok(CriDnsConfig {
+        servers: r.vec_str()?,
+        searches: r.vec_str()?,
+        options: r.vec_str()?,
+    })
+}
+
 fn encode_cri_pod_sandbox_config(v: &CriPodSandboxConfig, w: &mut BinWriter) {
     encode_cri_pod_sandbox_metadata(&v.metadata, w);
     w.str(&v.hostname);
@@ -1964,6 +1978,7 @@ fn encode_cri_pod_sandbox_config(v: &CriPodSandboxConfig, w: &mut BinWriter) {
     write_btree_str(w, &v.labels);
     write_btree_str(w, &v.annotations);
     write_opt(w, &v.linux, encode_cri_linux_pod_sandbox_config);
+    write_opt(w, &v.dns_config, encode_cri_dns_config);
 }
 
 fn decode_cri_pod_sandbox_config(r: &mut BinReader<'_>) -> io::Result<CriPodSandboxConfig> {
@@ -1974,6 +1989,7 @@ fn decode_cri_pod_sandbox_config(r: &mut BinReader<'_>) -> io::Result<CriPodSand
         labels: read_btree_str(r)?,
         annotations: read_btree_str(r)?,
         linux: read_opt(r, decode_cri_linux_pod_sandbox_config)?,
+        dns_config: read_opt(r, decode_cri_dns_config)?,
     })
 }
 
@@ -4557,6 +4573,54 @@ mod tests {
                         run_as_group: Some(1000),
                         supplemental_groups: vec![1000, 2000],
                     }
+                );
+            }
+            other => panic!("unexpected decoded request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zap1_cri_dns_config_round_trip() {
+        let req = TaskRpcRequest::CriRunPodSandbox {
+            config: CriPodSandboxConfig {
+                metadata: CriPodSandboxMetadata {
+                    name: "dns-pod".into(),
+                    uid: "uid-dns-1".into(),
+                    namespace: "hanzo".into(),
+                    attempt: 0,
+                },
+                hostname: "dns-pod".into(),
+                dns_config: Some(CriDnsConfig {
+                    servers: vec!["10.43.0.10".into(), "1.1.1.1".into()],
+                    searches: vec![
+                        "hanzo.svc.cluster.local".into(),
+                        "svc.cluster.local".into(),
+                        "cluster.local".into(),
+                    ],
+                    options: vec!["ndots:5".into()],
+                }),
+                ..Default::default()
+            },
+            runtime_handler: "hanzo-vm".into(),
+        };
+        let mut wire = Vec::new();
+        write_zap_request_frame(&mut wire, ZAP_UNIX_TRANSPORT, 11, &req).unwrap();
+        let (_hdr, decoded) = read_zap_request_frame(&mut Cursor::new(wire), ZAP_UNIX_TRANSPORT)
+            .unwrap()
+            .unwrap();
+        match decoded {
+            TaskRpcRequest::CriRunPodSandbox { config, .. } => {
+                assert_eq!(
+                    config.dns_config,
+                    Some(CriDnsConfig {
+                        servers: vec!["10.43.0.10".into(), "1.1.1.1".into()],
+                        searches: vec![
+                            "hanzo.svc.cluster.local".into(),
+                            "svc.cluster.local".into(),
+                            "cluster.local".into(),
+                        ],
+                        options: vec!["ndots:5".into()],
+                    })
                 );
             }
             other => panic!("unexpected decoded request: {other:?}"),

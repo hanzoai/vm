@@ -17,8 +17,18 @@ use crate::cri::types::CriPodSandboxNetworkStatus;
 
 /// Default CNI configuration directory.
 pub const DEFAULT_CNI_CONF_DIR: &str = "/etc/cni/net.d";
+/// Fallback CNI configuration directories used by k3s when `DEFAULT_CNI_CONF_DIR` is absent.
+pub const K3S_CNI_CONF_DIRS: &[&str] = &[
+    "/var/lib/rancher/k3s/agent/etc/cni/net.d",
+    "/var/lib/hanzo/k3s/agent/etc/cni/net.d",
+];
 /// Default CNI plugin binary directory.
 pub const DEFAULT_CNI_BIN_DIR: &str = "/opt/cni/bin";
+/// Fallback CNI plugin binary directories used by k3s.
+pub const K3S_CNI_BIN_DIRS: &[&str] = &[
+    "/var/lib/rancher/k3s/data/current/bin",
+    "/var/lib/rancher/k3s/agent/bin",
+];
 /// Default Linux named network namespace directory.
 pub const DEFAULT_NETNS_DIR: &str = "/var/run/netns";
 /// Default container network interface name.
@@ -75,22 +85,43 @@ pub struct CniManager {
 
 impl CniManager {
     /// Zero-config CNI manager reading `HANZO_CNI_CONF_DIR` / `HANZO_CNI_BIN_DIR`
-    /// with standard Kubernetes defaults (`/etc/cni/net.d` and `/opt/cni/bin`).
+    /// with standard Kubernetes defaults (`/etc/cni/net.d`, `/opt/cni/bin`) and
+    /// k3s fallback paths when defaults are absent.
     pub fn from_env(state_dir: &Path) -> Self {
         let conf_dir = std::env::var("HANZO_CNI_CONF_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_CNI_CONF_DIR));
-        let bin_raw = std::env::var("HANZO_CNI_BIN_DIR")
+            .unwrap_or_else(|| {
+                let primary = PathBuf::from(DEFAULT_CNI_CONF_DIR);
+                if has_cni_conf_files(&primary) {
+                    return primary;
+                }
+                for candidate in K3S_CNI_CONF_DIRS {
+                    let p = PathBuf::from(candidate);
+                    if has_cni_conf_files(&p) {
+                        return p;
+                    }
+                }
+                primary
+            });
+        let bin_dirs = match std::env::var("HANZO_CNI_BIN_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_CNI_BIN_DIR.to_string());
-        let bin_dirs = bin_raw
-            .split(':')
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
+        {
+            Some(bin_raw) => bin_raw
+                .split(':')
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .collect(),
+            None => {
+                let mut dirs = vec![PathBuf::from(DEFAULT_CNI_BIN_DIR)];
+                for candidate in K3S_CNI_BIN_DIRS {
+                    dirs.push(PathBuf::from(candidate));
+                }
+                dirs
+            }
+        };
         Self {
             conf_dir,
             bin_dirs,
@@ -467,39 +498,66 @@ fn sanitize_netns_name(sandbox_id: &str) -> String {
     }
 }
 
+fn has_cni_conf_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file()
+            && matches!(
+                p.extension().and_then(|ext| ext.to_str()),
+                Some("conflist" | "conf" | "json")
+            )
+    })
+}
+
 fn create_netns(
     sandbox_id: &str,
     preferred_dir: &Path,
-    fallback_dir: &Path,
+    _fallback_dir: &Path,
 ) -> Result<ManagedNetns> {
     let name = sanitize_netns_name(sandbox_id);
 
     #[cfg(target_os = "linux")]
     if preferred_dir == Path::new("/var/run/netns") || preferred_dir == Path::new("/run/netns") {
-        let status = Command::new("ip")
+        let output = Command::new("ip")
             .args(["netns", "add", &name])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if matches!(status, Ok(s) if s.success()) {
-            let path = preferred_dir.join(&name);
-            if path.exists() {
-                return Ok(ManagedNetns {
-                    name,
-                    path,
-                    managed_by_ip: true,
-                });
-            }
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("running 'ip netns add {name}' for sandbox '{sandbox_id}'"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "failed to create network namespace '{name}' for sandbox '{sandbox_id}' (exit {}): {}",
+                output.status,
+                stderr.trim()
+            );
         }
+        let path = preferred_dir.join(&name);
+        ensure!(
+            path.exists(),
+            "ip netns add '{name}' succeeded but '{}' does not exist",
+            path.display()
+        );
+        return Ok(ManagedNetns {
+            name,
+            path,
+            managed_by_ip: true,
+        });
     }
 
+    #[cfg(not(target_os = "linux"))]
     let target_dir = if preferred_dir == Path::new("/var/run/netns")
         || preferred_dir == Path::new("/run/netns")
     {
-        fallback_dir
+        _fallback_dir
     } else {
         preferred_dir
     };
+    #[cfg(target_os = "linux")]
+    let target_dir = preferred_dir;
     fs::create_dir_all(target_dir)
         .with_context(|| format!("creating netns dir {}", target_dir.display()))?;
     let path = target_dir.join(&name);

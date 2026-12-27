@@ -104,6 +104,7 @@ pub(crate) fn build_container_oci_spec(
     container_name: &str,
     config: &CriContainerConfig,
     image_cfg: Option<&OciImageConfig>,
+    netns_override: Option<String>,
 ) -> OciSpec {
     let mut annotations = config.annotations.clone();
     annotations.insert(CRI_CONTAINER_TYPE.into(), "container".into());
@@ -201,6 +202,23 @@ pub(crate) fn build_container_oci_spec(
         .and_then(|l| l.resources.as_ref())
         .and_then(to_oci_resources);
 
+    let mut namespaces = vec![
+        OciNamespace {
+            ns_type: "pid".into(),
+            path: None,
+        },
+        OciNamespace {
+            ns_type: "ipc".into(),
+            path: None,
+        },
+    ];
+    if let Some(netns_path) = netns_override.filter(|p| !p.trim().is_empty()) {
+        namespaces.push(OciNamespace {
+            ns_type: "network".into(),
+            path: Some(netns_path),
+        });
+    }
+
     OciSpec {
         oci_version: "1.1.0".into(),
         root: Some(OciRoot {
@@ -218,16 +236,7 @@ pub(crate) fn build_container_oci_spec(
         }),
         mounts,
         linux: Some(OciLinux {
-            namespaces: vec![
-                OciNamespace {
-                    ns_type: "pid".into(),
-                    path: None,
-                },
-                OciNamespace {
-                    ns_type: "ipc".into(),
-                    path: None,
-                },
-            ],
+            namespaces,
             resources,
             ..Default::default()
         }),
@@ -340,10 +349,25 @@ mod tests {
             user: "0:0".into(),
             ..Default::default()
         };
-        let spec = build_container_oci_spec("sb", Some("uid"), "sql", &cfg, Some(&img));
+        let spec = build_container_oci_spec(
+            "sb",
+            Some("uid"),
+            "sql",
+            &cfg,
+            Some(&img),
+            Some("/var/run/netns/hanzo-sb".into()),
+        );
         let user = spec.process.unwrap().user;
         assert_eq!(user.uid, 1000);
         assert_eq!(user.gid, 1000);
         assert_eq!(user.additional_gids, vec![1000, 2000]);
+        let net_ns = spec
+            .linux
+            .unwrap()
+            .namespaces
+            .into_iter()
+            .find(|n| n.ns_type == "network")
+            .expect("workload container should inherit sandbox network namespace");
+        assert_eq!(net_ns.path.as_deref(), Some("/var/run/netns/hanzo-sb"));
     }
 }

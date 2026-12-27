@@ -5,9 +5,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 
 enum LayerCompression {
@@ -47,22 +46,10 @@ pub fn unpack_oci_layer(blob_path: &Path, media_type: &str, rootfs: &Path) -> Re
             unpack_tar_reader(file, rootfs)
         }
         LayerCompression::Zstd => {
-            let mut child = Command::new("zstd")
-                .args(["-d", "-c"])
-                .arg(blob_path)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("zstd binary required to decompress +zstd OCI layer")?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("failed to capture zstd stdout"))?;
-            let res = unpack_tar_reader(stdout, rootfs);
-            let status = child.wait()?;
-            res?;
-            ensure!(status.success(), "zstd decompression failed with {status}");
-            Ok(())
+            let file = File::open(blob_path)?;
+            let decoder = ruzstd::StreamingDecoder::new(file)
+                .with_context(|| format!("initializing zstd decoder for {}", blob_path.display()))?;
+            unpack_tar_reader(decoder, rootfs)
         }
     }
 }
@@ -287,6 +274,33 @@ mod tests {
         assert_eq!(
             sanitize_tar_rel_path(Path::new("/usr/bin/sh")).unwrap(),
             Some(PathBuf::from("usr/bin/sh"))
+        );
+    }
+
+    #[test]
+    fn unpacks_zstd_layer_with_pure_rust_decoder() {
+        const TAR_ZST: [u8; 100] = [
+            40, 181, 47, 253, 4, 88, 189, 2, 0, 18, 196, 14, 23, 128, 197, 233, 57, 16, 217, 206,
+            65, 111, 26, 18, 25, 77, 113, 244, 4, 249, 224, 18, 54, 15, 42, 3, 20, 0, 1, 211, 99,
+            203, 168, 197, 4, 38, 245, 218, 92, 74, 143, 241, 129, 201, 113, 54, 38, 207, 249, 31,
+            33, 228, 159, 29, 148, 72, 189, 86, 44, 85, 1, 9, 0, 213, 11, 224, 3, 2, 148, 21, 111,
+            72, 13, 0, 201, 1, 6, 208, 106, 128, 99, 229, 50, 104, 2, 95, 23, 237, 79, 90,
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let blob = tmp.path().join("layer.tar.zst");
+        let rootfs = tmp.path().join("rootfs");
+        fs::write(&blob, TAR_ZST).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+
+        unpack_oci_layer(
+            &blob,
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+            &rootfs,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/zstd.txt")).unwrap(),
+            "zstd-pure-rust-ok\n"
         );
     }
 }

@@ -24,7 +24,7 @@ pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilitie
 pub use cri::{
     CniAttachment, CniConfig, CniManager, CriAuthConfig, CriContainer, CriContainerConfig,
     CriContainerFilter, CriContainerMetadata, CriContainerState, CriContainerStatus,
-    CriContainerStatusResult, CriCreateContainerResult, CriExecSyncResult,
+    CriContainerStatusResult, CriCreateContainerResult, CriDnsConfig, CriExecSyncResult,
     CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter, CriImageFsInfoResult,
     CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
     CriLinuxContainerSecurityContext, CriLinuxPodSandboxConfig, CriLinuxResources, CriListContainersResult, CriListImagesResult,
