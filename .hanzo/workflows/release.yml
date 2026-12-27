@@ -1,6 +1,5 @@
 # Canonical multi-architecture release pipeline for Hanzo VM.
-# Runs natively on Hanzo Factory (ci.hanzo.ai / git.hanzo.ai) and mirrors
-# published release artifacts to GitHub (github.com/hanzoai/vm) using GH_PAT.
+# The Hanzo Factory app mirrors published releases.
 #
 # Assets (matching crates/vm-cli/src/assets.rs and install.sh):
 #   hanzo-vm-<tag>-darwin-aarch64.tar.gz   (+ .sha256, codesigned w/ entitlements)
@@ -25,7 +24,7 @@ permissions:
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  GH_REPO: hanzoai/vm
+  FACTORY_REPO: hanzoai/vm
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
   CARGO_INCREMENTAL: "0"
@@ -84,10 +83,9 @@ jobs:
           entries=$(tar -tzf "dist/$asset" | tr -d '\r')
           [ "$entries" = "hanzo-vm" ] || { echo "::error::unexpected archive entries: $entries"; exit 1; }
           (cd dist && shasum -a 256 "$asset" > "${asset}.sha256")
-      - name: Publish to Factory and GitHub mirror
+      - name: Publish to Hanzo Factory
         env:
           FORGE_TOKEN: ${{ github.token }}
-          GH_PAT: ${{ secrets.GH_PAT }}
         run: bash .hanzo/scripts/publish.sh dist "$TAG"
 
   cli-linux:
@@ -124,10 +122,9 @@ jobs:
           entries=$(tar -tzf "dist/$asset" | tr -d '\r')
           [ "$entries" = "hanzo-vm" ] || { echo "::error::unexpected archive entries: $entries"; exit 1; }
           (cd dist && sha256sum "$asset" > "${asset}.sha256")
-      - name: Publish to Factory and GitHub mirror
+      - name: Publish to Hanzo Factory
         env:
           FORGE_TOKEN: ${{ github.token }}
-          GH_PAT: ${{ secrets.GH_PAT }}
         run: bash .hanzo/scripts/publish.sh dist "$TAG"
 
   os:
@@ -176,10 +173,9 @@ jobs:
           # --sparse preserves the 4GB ext4 holes for fast extraction in assets.rs
           tar --format=gnu --sparse -czf "dist/$asset" -C os Image initramfs.cpio.gz rootfs.ext4 rootfs.ext4.guest-auth
           (cd dist && sha256sum "$asset" > "${asset}.sha256")
-      - name: Publish to Factory and GitHub mirror
+      - name: Publish to Hanzo Factory
         env:
           FORGE_TOKEN: ${{ github.token }}
-          GH_PAT: ${{ secrets.GH_PAT }}
         run: bash .hanzo/scripts/publish.sh dist "$TAG"
 
   release:
@@ -191,16 +187,13 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 1
-      - name: Assemble SHA256SUMS and publish draft on Factory + GitHub mirror
+      - name: Assemble SHA256SUMS and publish on Hanzo Factory
         env:
           FORGE_TOKEN: ${{ github.token }}
-          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          furl="${GITHUB_SERVER_URL:-https://factory.hanzo.ai}"
-          furl="${furl%/}"
-          fapi="$furl/v1/repos/${GH_REPO}"
+          fapi="https://factory.hanzo.ai/v1/repos/${FACTORY_REPO}"
           fauth=(-H "Authorization: token ${FORGE_TOKEN}" -H "Accept: application/json")
           fid=$(curl -fsS "${fauth[@]}" "$fapi/releases?limit=50" | jq -r --arg t "$TAG" 'first(.[]|select(.tag_name==$t)|.id)//empty')
           [ -n "$fid" ] || { echo "::error::no Factory release for $TAG"; exit 1; }
@@ -222,16 +215,7 @@ jobs:
 
           bash .hanzo/scripts/publish.sh dist "$TAG"
 
-          # Publish native Factory release
+          # Publish on Hanzo Factory
           curl -fsS -X PATCH "${fauth[@]}" -H "Content-Type: application/json" \
             -d '{"draft":false}' "$fapi/releases/$fid" >/dev/null
           echo "factory: published $TAG"
-
-          # Publish GitHub mirror release
-          if [ -n "${GH_PAT:-}" ]; then
-            gapi="https://api.github.com/repos/${GH_REPO}"
-            gauth=(-H "Authorization: Bearer ${GH_PAT}" -H "Accept: application/vnd.github+json")
-            gid=$(curl -fsS "${gauth[@]}" "$gapi/releases?per_page=100" | jq -r --arg t "$TAG" 'first(.[]|select(.tag_name==$t)|.id)//empty')
-            [ -n "$gid" ] || { echo "::error::no GitHub mirror release for $TAG"; exit 1; }
-            curl -fsS -X PATCH "${gauth[@]}" -d '{"draft":false}' "$gapi/releases/$gid" | jq -r '"github-mirror: published \(.tag_name)"'
-          fi
