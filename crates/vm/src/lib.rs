@@ -28,11 +28,13 @@ pub use vm_proto::{
 };
 
 // The platform backend: Virtualization.framework on macOS, native KVM on
-// Linux (arm64 and x86_64).
+// Linux (arm64 and x86_64), and native WHPX on Windows (x86_64).
 #[cfg(target_os = "macos")]
 pub(crate) use vm_darwin as backend;
 #[cfg(target_os = "linux")]
 pub(crate) use vm_linux as backend;
+#[cfg(target_os = "windows")]
+pub(crate) use vm_windows as backend;
 
 // Re-exports from the backend for advanced/escape-hatch use
 pub use backend::{VirtualMachine, VmState, VzError};

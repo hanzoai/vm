@@ -4,7 +4,7 @@ Native microVM container runtime for Kubernetes and containerd (`RuntimeClass: h
 
 ## Overview
 
-`hanzo-container` brings `hanzoai/vm`'s hypervisor backends (`vm-linux` KVM on Linux arm64, `vm-ch` Cloud Hypervisor on Linux x86_64, `vm-darwin` Virtualization.framework on macOS) across Linux KVM, macOS Virtualization.framework, and Windows WHP behind native binary ZAP (`hanzo-vm`) with full HIP-1146 compliance and native features beyond Kata Containers:
+`hanzo-container` brings `hanzoai/vm`'s native hypervisor backends (`vm-linux` KVM on Linux x86_64 and arm64, `vm-darwin` Virtualization.framework on macOS, `vm-windows` WHPX on Windows x86_64) behind native binary ZAP (`hanzo-vm`) with full HIP-1146 compliance and native features beyond Kata Containers:
 
 - **OCI Bundle & HIP-1146 Policy Translator (`oci.rs`)**: Parses OCI `config.json` / `spec.json`, classifies rootfs / `virtio-fs` PVC shares / `tmpfs` / guest virtual mounts, rejects host runtime sockets and HIP-1146 §R4.3/§R5 forbidden paths, strips untrusted/Kata override annotations (`io.katacontainers.*`), enforces guest seccomp (`Seccomp != 0`), and translates directly into `vm::VmConfigBuilder`.
 - **CNI Network Namespace & TAP Wiring (`netns.rs`)**: Validates isolated CNI netns paths, rejects `hostNetwork` (`/proc/1/ns/net` or omitted network namespace), derives `IFNAMSIZ`-safe TAP names (`hztap-<8hex>`) and locally-administered MAC addresses, and tracks clean teardown.

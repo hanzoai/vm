@@ -925,17 +925,17 @@ fn read_usize(r: &mut BinReader<'_>) -> io::Result<usize> {
 
 fn encode_vmm_backend(v: VmmBackend, w: &mut BinWriter) {
     w.u8(match v {
-        VmmBackend::VmLinux => 0,
-        VmmBackend::VmCh => 1,
-        VmmBackend::VmDarwin => 2,
+        VmmBackend::VmLinuxKvm => 0,
+        VmmBackend::VmDarwinVz => 2,
+        VmmBackend::VmWindowsWhpx => 3,
     });
 }
 
 fn decode_vmm_backend(r: &mut BinReader<'_>) -> io::Result<VmmBackend> {
     match r.u8()? {
-        0 => Ok(VmmBackend::VmLinux),
-        1 => Ok(VmmBackend::VmCh),
-        2 => Ok(VmmBackend::VmDarwin),
+        0 => Ok(VmmBackend::VmLinuxKvm),
+        2 => Ok(VmmBackend::VmDarwinVz),
+        3 => Ok(VmmBackend::VmWindowsWhpx),
         _ => Err(invalid_tag("zap: invalid VmmBackend tag")),
     }
 }

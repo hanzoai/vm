@@ -2,7 +2,7 @@
 //!
 //! Speaks the FUSE wire protocol directly over the virtio request queue and
 //! translates each op into calls against a host directory. No external daemon
-//! (virtiofsd) or crate (fuse-backend-rs) required — it's the same hand-rolled
+//! or crate (fuse-backend-rs) required — it's the same hand-rolled
 //! style as the other devices in this module.
 //!
 //! Coverage is what the Linux virtio-fs client drives during ordinary file I/O.
@@ -444,7 +444,7 @@ enum Files {
 struct Dir {
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
-    /// Guest ids to host ids and back, the same as `virtiofsd --translate-uid/gid`.
+    /// Guest ids to host ids and back.
     owner: Owner,
 }
 

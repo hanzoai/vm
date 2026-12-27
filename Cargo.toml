@@ -4,6 +4,7 @@ members = [
     "crates/vm-cli",
     "crates/vm-darwin",
     "crates/vm-linux",
+    "crates/vm-windows",
     "crates/vm-proto",
     "crates/vm-proxy",
     "crates/vm-sdk",
@@ -13,7 +14,7 @@ members = [
     "crates/vm-measure",
     "crates/hanzo-container",
 ]
-# vm-darwin and vm-linux are platform-specific — only pulled in
+# vm-darwin, vm-linux, and vm-windows are platform-specific — only pulled in
 # transitively via vm's cfg'd deps. Excluded from default builds
 # so `cargo check` doesn't fail on the wrong OS.
 default-members = [

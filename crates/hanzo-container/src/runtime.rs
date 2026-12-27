@@ -124,7 +124,7 @@ pub struct CheckpointParams {
     /// Optional sealing key (passphrase or 64-hex); falls back to `HANZO_VM_SEAL_KEY` or ephemeral dev key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealing_key: Option<String>,
-    /// Whether to attempt full live memory snapshot (x86_64 `vm-ch`) vs disk-only checkpoint.
+    /// Whether to attempt full live memory snapshot (native KVM `vm-linux`) vs disk-only checkpoint.
     #[serde(default = "default_true")]
     pub include_memory: bool,
 }

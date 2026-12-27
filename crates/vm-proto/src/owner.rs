@@ -1,8 +1,7 @@
 //! Who owns a shared file in the guest. Workloads in a guest run as 1000:1000, so
 //! the files of whoever runs the VM appear under those ids, whatever host account
-//! that is. Every backend applies the same translation: `vm-ch` hands it to
-//! `virtiofsd --translate-uid/--translate-gid`, the native KVM backend applies it
-//! in its own virtio-fs device.
+//! that is. The native KVM backend applies this translation in its in-process
+//! virtio-fs device.
 
 use std::fmt;
 
@@ -37,7 +36,7 @@ fn shift(id: u32, from: u32, to: u32, count: u32) -> u32 {
     }
 }
 
-/// `map:<guest>:<host>:<count>`, the form `virtiofsd --translate-uid` takes.
+/// Formats as `map:<guest>:<host>:<count>`.
 impl fmt::Display for Range {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "map:{}:{}:{}", self.guest, self.host, self.count)

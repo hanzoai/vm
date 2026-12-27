@@ -55,7 +55,7 @@ impl DiskImageAttachment {
         })
     }
 
-    /// API parity with `vm-ch` (`sparse` / discard).
+    /// API parity across backends (`sparse` / discard).
     pub fn with_sparse(self, _sparse: bool) -> Self {
         self
     }

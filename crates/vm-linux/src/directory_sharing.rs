@@ -14,7 +14,7 @@ impl SharedDirectory {
         }
     }
 
-    /// API parity with `vm-ch` (`virtiofsd --cache`).
+    /// API parity across backends (cache mode policy).
     pub fn with_cache_mode(self, _mode: &str) -> Self {
         self
     }

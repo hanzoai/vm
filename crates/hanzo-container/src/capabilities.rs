@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VmmBackend {
-    /// Linux arm64 native KVM VMM (`crates/vm-linux`).
-    VmLinux,
-    /// Linux x86_64 Cloud Hypervisor + KVM (`crates/vm-ch`).
-    VmCh,
+    /// Linux native KVM VMM (`crates/vm-linux`, x86_64 and aarch64).
+    VmLinuxKvm,
     /// macOS Apple Virtualization.framework (`crates/vm-darwin`).
-    VmDarwin,
+    VmDarwinVz,
+    /// Windows Hypervisor Platform (`crates/vm-windows`).
+    VmWindowsWhpx,
 }
 
 impl VmmBackend {
@@ -19,34 +19,38 @@ impl VmmBackend {
     pub const fn host_default() -> Self {
         #[cfg(target_os = "linux")]
         {
-            Self::VmLinux
+            Self::VmLinuxKvm
         }
         #[cfg(target_os = "macos")]
         {
-            Self::VmDarwin
+            Self::VmDarwinVz
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
         {
-            Self::VmLinux
+            Self::VmWindowsWhpx
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::VmLinuxKvm
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::VmLinux => "vm-linux",
-            Self::VmCh => "vm-ch",
-            Self::VmDarwin => "vm-darwin",
+            Self::VmLinuxKvm => "vm-linux",
+            Self::VmDarwinVz => "vm-darwin",
+            Self::VmWindowsWhpx => "vm-windows",
         }
     }
 
     /// Whether this backend supports live memory+device snapshot restore.
     pub const fn supports_memory_snapshot_restore(self) -> bool {
-        matches!(self, Self::VmLinux | Self::VmCh)
+        matches!(self, Self::VmLinuxKvm)
     }
 
     /// Whether this backend supports in-place vCPU pause/resume.
     pub const fn supports_pause_resume(self) -> bool {
-        matches!(self, Self::VmLinux | Self::VmCh)
+        matches!(self, Self::VmLinuxKvm | Self::VmWindowsWhpx)
     }
 
     /// Whether this backend supports virtio-fs host directory / PVC shares.
@@ -185,7 +189,7 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(caps.vmm_backend, VmmBackend::VmLinux);
+            assert_eq!(caps.vmm_backend, VmmBackend::VmLinuxKvm);
             assert!(caps.exclusive_guest_cid);
             assert!(caps.hip_1146.exclusive_guest_cid);
             assert!(caps.hip_1146.memory_snapshot_restore);

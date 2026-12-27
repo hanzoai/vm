@@ -1,4 +1,4 @@
-/// Virtio memory balloon configuration (API-compatible with `vm-ch` and `vm-darwin`).
+/// Virtio memory balloon configuration (API-compatible with `vm-darwin` and `vm-windows`).
 ///
 /// Defaults to `size = 0`, `deflate_on_oom = true`, `free_page_reporting = true`
 /// so the guest keeps 100% of its configured RAM at boot while continuously

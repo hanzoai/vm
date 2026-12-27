@@ -267,7 +267,7 @@ impl KvmVm {
         };
 
         // Virtio-fs mounts (one device per mount). The files of whoever runs the
-        // VM are the guest's own, as with virtiofsd under vm-ch.
+        // VM are mapped to the guest's default owner.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let owner = vm_proto::owner::Owner::of(uid, gid).unwrap_or_default();
         for (tag, host_path, read_only) in &config.mounts {

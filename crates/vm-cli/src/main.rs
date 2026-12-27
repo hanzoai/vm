@@ -22,8 +22,8 @@ use cli::{CheckpointCommands, Cli, Commands};
 use config::load_config;
 
 /// Raise the soft `RLIMIT_NOFILE` limit up to `min(1_048_576, hard_limit)` so
-/// in-process `VirtioFsBackend` and child `virtiofsd` daemons never hit
-/// `EMFILE` when launched from default 1024-fd shells.
+/// the in-process `VirtioFsBackend` never hits `EMFILE` when launched from
+/// default 1024-fd shells.
 #[cfg(unix)]
 fn raise_nofile_limit() {
     const TARGET_NOFILE: libc::rlim_t = 1_048_576;

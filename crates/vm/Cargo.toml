@@ -25,3 +25,5 @@ libc = "0.2"
 vm-darwin = { version = "2.2.4", path = "../vm-darwin" }
 [target.'cfg(target_os = "linux")'.dependencies]
 vm-linux = { version = "2.2.4", path = "../vm-linux" }
+[target.'cfg(target_os = "windows")'.dependencies]
+vm-windows = { version = "2.2.4", path = "../vm-windows" }

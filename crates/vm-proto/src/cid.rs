@@ -7,10 +7,8 @@
 //!
 //! Only the backend's own arbiter grants an address: the kernel's
 //! `VHOST_VSOCK_SET_GUEST_CID` for the KVM backend, which covers every guest of
-//! the host with a vhost-vsock device, and a file lock in the user's temporary
-//! directory for cloud-hypervisor, which covers that user's cloud-hypervisor
-//! guests. A candidate it reports taken (`AddrInUse`) is skipped, up to a fixed
-//! bound; any other error is final.
+//! the host with a vhost-vsock device. A candidate it reports taken (`AddrInUse`)
+//! is skipped, up to a fixed bound; any other error is final.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;

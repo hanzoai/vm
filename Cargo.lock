@@ -2033,6 +2033,7 @@ dependencies = [
  "vm-linux",
  "vm-measure",
  "vm-proto",
+ "vm-windows",
 ]
 
 [[package]]
@@ -2172,6 +2173,13 @@ dependencies = [
  "tracing",
  "ureq",
  "zeroize",
+]
+
+[[package]]
+name = "vm-windows"
+version = "2.2.4"
+dependencies = [
+ "crossbeam-channel",
 ]
 
 [[package]]

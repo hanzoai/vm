@@ -91,7 +91,7 @@ impl DiskImageAttachment {
         }
     }
 
-    /// API parity with Linux `vm-ch` (`sparse` / discard). Apple Virtualization.framework
+    /// API parity with Linux and Windows backends (`sparse` / discard). Apple Virtualization.framework
     /// handles sparse APFS files automatically.
     pub fn with_sparse(self, _sparse: bool) -> Self {
         self

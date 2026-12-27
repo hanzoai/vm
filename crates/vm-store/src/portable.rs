@@ -1212,7 +1212,7 @@ mod tests {
                 compat: CompatSpec {
                     format_version: PORTABLE_FORMAT_VERSION,
                     arch: "x86_64".into(),
-                    vmm: "cloud-hypervisor".into(),
+                    vmm: "hanzo-vm".into(),
                     vcpus: 2,
                     memory_bytes: 1024 * 1024 * 1024,
                 },

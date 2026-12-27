@@ -24,7 +24,7 @@ impl SharedDirectory {
         }
     }
 
-    /// API parity with Linux `vm-ch` (`virtiofsd --cache`); Apple Virtualization.framework
+    /// API parity with Linux and Windows backends; Apple Virtualization.framework
     /// manages virtio-fs caching internally.
     pub fn with_cache_mode(self, _mode: &str) -> Self {
         self

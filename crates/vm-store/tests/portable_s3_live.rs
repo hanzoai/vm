@@ -107,7 +107,7 @@ fn live_portable_s3_full_suspend_fenced_racing_restore_and_lineage() {
     let compat = CompatSpec {
         format_version: 1,
         arch: "x86_64".into(),
-        vmm: "cloud-hypervisor".into(),
+        vmm: "hanzo-vm".into(),
         vcpus: 2,
         memory_bytes: 1024 * 1024 * 1024,
     };
