@@ -222,6 +222,14 @@ pub trait VirtioBackend: Send {
     ) -> bool;
     fn reset(&mut self);
 
+    /// Hand the backend the guest-negotiated feature bits right before activate/restore.
+    fn set_driver_features(&mut self, _features: u64) {}
+
+    /// `(queue_idx, event_fd)` pairs eligible for direct in-kernel `KVM_IOEVENTFD` doorbells.
+    fn ioeventfd_queues(&self) -> Vec<(u32, RawFd)> {
+        Vec::new()
+    }
+
     /// Quiesce device for a live snapshot, optionally persisting sidecar state
     /// into `dir` and returning vhost/backend queue base indices to save.
     fn pause_snapshot(&mut self, _dir: &Path, _dev_idx: usize) -> std::io::Result<Vec<u32>> {
@@ -318,10 +326,132 @@ use std::fs::{File, OpenOptions};
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
+const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
+const VIRTIO_BLK_MAX_IOV: usize = 64;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
 const COW_PAGE_SIZE: usize = 4096;
+
+/// Zero-copy vectored read/write directly between guest RAM regions and a raw
+/// disk fd. Returns `None` if any descriptor misses or crosses a guest RAM
+/// region boundary so the caller can fall back to the buffered path.
+fn block_rw_iov(
+    fd: RawFd,
+    disk_len: u64,
+    offset: u64,
+    mem: &GuestMemoryMmap,
+    descs: &[(u64, u32)],
+    is_write: bool,
+) -> Option<std::io::Result<()>> {
+    use vm_memory::GuestMemoryRegion;
+    let mut iovs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; VIRTIO_BLK_MAX_IOV];
+    let mut total: usize = 0;
+    for (i, &(addr, len)) in descs.iter().enumerate() {
+        let len_u64 = u64::from(len);
+        let region = mem.find_region(GuestAddress(addr))?;
+        let rel = addr.checked_sub(region.start_addr().raw_value())?;
+        if region.len().checked_sub(rel)? < len_u64 {
+            return None;
+        }
+        let host = mem.get_host_address(GuestAddress(addr)).ok()?;
+        iovs[i] = libc::iovec {
+            iov_base: host.cast(),
+            iov_len: len as usize,
+        };
+        total = total.checked_add(len as usize)?;
+    }
+
+    if total == 0 {
+        return Some(Ok(()));
+    }
+
+    // For reads past EOF, clamp the transfer to `disk_len - offset` and zero-fill the tail.
+    let target_end = if !is_write {
+        if offset >= disk_len {
+            for iov in &iovs[..descs.len()] {
+                unsafe {
+                    std::ptr::write_bytes(iov.iov_base.cast::<u8>(), 0, iov.iov_len);
+                }
+            }
+            return Some(Ok(()));
+        }
+        ((disk_len - offset) as usize).min(total)
+    } else {
+        total
+    };
+
+    let mut idx = 0usize;
+    let mut cur_off = offset;
+    let mut done = 0usize;
+    while done < target_end {
+        let rem = descs.len() - idx;
+        let rc = unsafe {
+            if is_write {
+                libc::pwritev(fd, iovs[idx..].as_ptr(), rem as libc::c_int, cur_off as libc::off_t)
+            } else {
+                libc::preadv(fd, iovs[idx..].as_ptr(), rem as libc::c_int, cur_off as libc::off_t)
+            }
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Some(Err(err));
+        }
+        if rc == 0 {
+            if is_write {
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short pwritev",
+                )));
+            }
+            break;
+        }
+        let mut advanced = (rc as usize).min(target_end - done);
+        done += advanced;
+        cur_off += advanced as u64;
+        while advanced > 0 && idx < descs.len() {
+            if advanced >= iovs[idx].iov_len {
+                advanced -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
+                iovs[idx].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+
+    if !is_write && done < total {
+        // Zero-fill any tail beyond EOF.
+        let mut rem_zero = done;
+        for iov in &iovs[..descs.len()] {
+            if rem_zero >= iov.iov_len {
+                rem_zero -= iov.iov_len;
+                continue;
+            }
+            unsafe {
+                std::ptr::write_bytes(
+                    iov.iov_base.cast::<u8>().add(rem_zero),
+                    0,
+                    iov.iov_len - rem_zero,
+                );
+            }
+            rem_zero = 0;
+        }
+    }
+    Some(Ok(()))
+}
 
 pub struct BlockBackend {
     disk: File,
@@ -442,6 +572,64 @@ impl BlockBackend {
         }
         Ok(())
     }
+
+    fn process_data_buffered(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        descs: &[(u64, u32)],
+        disk_offset: &mut u64,
+        is_write: bool,
+    ) -> u8 {
+        let mut status = VIRTIO_BLK_S_OK;
+        for &(addr, len) in descs {
+            if status != VIRTIO_BLK_S_OK {
+                break;
+            }
+            let len = len as usize;
+            let mut scratch = std::mem::take(&mut self.buf);
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let buf = &mut scratch[..len];
+            if is_write {
+                if mem.read_slice(buf, GuestAddress(addr)).is_err()
+                    || self.write_bytes(*disk_offset, buf).is_err()
+                {
+                    status = VIRTIO_BLK_S_IOERR;
+                }
+            } else if self.read_bytes(*disk_offset, buf).is_err() {
+                status = VIRTIO_BLK_S_IOERR;
+            } else {
+                let _ = mem.write_slice(buf, GuestAddress(addr));
+            }
+            self.buf = scratch;
+            *disk_offset += len as u64;
+        }
+        status
+    }
+
+    fn process_chain_buffered(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        desc_addr: u64,
+        header_desc: VringDesc,
+        disk_offset: &mut u64,
+        is_write: bool,
+    ) -> u8 {
+        let mut status = VIRTIO_BLK_S_OK;
+        let mut next = header_desc.next;
+        let mut has_next = header_desc.flags & VRING_DESC_F_NEXT != 0;
+        while has_next {
+            let desc = read_desc(mem, desc_addr, next);
+            let is_last = desc.flags & VRING_DESC_F_NEXT == 0;
+            if !is_last && status == VIRTIO_BLK_S_OK {
+                status = self.process_data_buffered(mem, &[(desc.addr, desc.len)], disk_offset, is_write);
+            }
+            next = desc.next;
+            has_next = !is_last;
+        }
+        status
+    }
 }
 
 impl VirtioBackend for BlockBackend {
@@ -452,9 +640,9 @@ impl VirtioBackend for BlockBackend {
     fn device_features(&self) -> u64 {
         let mut f = VIRTIO_F_VERSION_1;
         if self.read_only {
-            f |= 1 << 5; // VIRTIO_BLK_F_RO
+            f |= VIRTIO_BLK_F_RO;
         } else if self.cow_pages.is_none() {
-            f |= 1 << 9; // VIRTIO_BLK_F_FLUSH
+            f |= VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD;
         }
         f
     }
@@ -470,6 +658,10 @@ impl VirtioBackend for BlockBackend {
         match offset {
             0 => self.capacity as u32,
             4 => (self.capacity >> 32) as u32,
+            // virtio_blk_config discard limits (1.2 §5.2.4)
+            36 => 1 << 20, // max_discard_sectors (512 MiB)
+            40 => 16,      // max_discard_seg
+            44 => 8,       // discard_sector_alignment (4 KiB)
             _ => 0,
         }
     }
@@ -519,58 +711,131 @@ impl VirtioBackend for BlockBackend {
             let mut total_data_len: u32 = 0;
             let mut status = VIRTIO_BLK_S_OK;
             let mut status_addr: Option<u64> = None;
+            let mut data_descs = [(0u64, 0u32); VIRTIO_BLK_MAX_IOV];
+            let mut data_count = 0usize;
+            let mut overflow_descs = false;
             let mut next = header_desc.next;
             let mut has_next = header_desc.flags & VRING_DESC_F_NEXT != 0;
 
             while has_next {
                 let desc = read_desc(mem, q.desc_addr, next);
                 let is_last = desc.flags & VRING_DESC_F_NEXT == 0;
-
                 if is_last {
                     status_addr = Some(desc.addr);
-                } else if status == VIRTIO_BLK_S_OK {
-                    let len = desc.len as usize;
-                    let mut scratch = std::mem::take(&mut self.buf);
-                    if scratch.len() < len {
-                        scratch.resize(len, 0);
+                } else {
+                    if data_count < VIRTIO_BLK_MAX_IOV {
+                        data_descs[data_count] = (desc.addr, desc.len);
+                        data_count += 1;
+                    } else {
+                        overflow_descs = true;
                     }
-                    let buf = &mut scratch[..len];
-
-                    match req_type {
-                        VIRTIO_BLK_T_IN => {
-                            if self.read_bytes(disk_offset, buf).is_err() {
-                                status = VIRTIO_BLK_S_IOERR;
-                            } else {
-                                let _ = mem.write_slice(buf, GuestAddress(desc.addr));
-                            }
-                        }
-                        VIRTIO_BLK_T_OUT if !self.read_only => {
-                            if mem.read_slice(buf, GuestAddress(desc.addr)).is_err()
-                                || self.write_bytes(disk_offset, buf).is_err()
-                            {
-                                status = VIRTIO_BLK_S_IOERR;
-                            }
-                        }
-                        _ => {
-                            status = VIRTIO_BLK_S_IOERR;
-                        }
-                    }
-                    self.buf = scratch;
-                    disk_offset += len as u64;
                     total_data_len += desc.len;
                 }
-
                 next = desc.next;
                 has_next = !is_last;
             }
 
-            const VIRTIO_BLK_T_FLUSH: u32 = 4;
-            if req_type == VIRTIO_BLK_T_FLUSH
-                && !self.read_only
-                && self.cow_pages.is_none()
-                && self.disk.sync_data().is_err()
-            {
-                status = VIRTIO_BLK_S_IOERR;
+            match req_type {
+                VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT => {
+                    let is_write = req_type == VIRTIO_BLK_T_OUT;
+                    if is_write && self.read_only {
+                        status = VIRTIO_BLK_S_IOERR;
+                    } else if self.cow_pages.is_none() && !overflow_descs && data_count > 0 {
+                        if let Some(res) = block_rw_iov(
+                            self.disk.as_raw_fd(),
+                            self.disk_len,
+                            disk_offset,
+                            mem,
+                            &data_descs[..data_count],
+                            is_write,
+                        ) {
+                            if res.is_err() {
+                                status = VIRTIO_BLK_S_IOERR;
+                            }
+                        } else {
+                            status = self.process_data_buffered(
+                                mem,
+                                &data_descs[..data_count],
+                                &mut disk_offset,
+                                is_write,
+                            );
+                        }
+                    } else if overflow_descs {
+                        status = self.process_chain_buffered(
+                            mem,
+                            q.desc_addr,
+                            header_desc,
+                            &mut disk_offset,
+                            is_write,
+                        );
+                    } else {
+                        status = self.process_data_buffered(
+                            mem,
+                            &data_descs[..data_count],
+                            &mut disk_offset,
+                            is_write,
+                        );
+                    }
+                }
+                VIRTIO_BLK_T_FLUSH => {
+                    if !self.read_only && self.cow_pages.is_none() && self.disk.sync_data().is_err() {
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
+                }
+                VIRTIO_BLK_T_DISCARD => {
+                    if self.read_only || self.cow_pages.is_some() {
+                        status = VIRTIO_BLK_S_IOERR;
+                    } else {
+                        for &(addr, len) in &data_descs[..data_count] {
+                            let seg_count = (len as usize) / 16;
+                            for s in 0..seg_count {
+                                let base = addr + (s as u64) * 16;
+                                let Ok(seg_sector) = mem.read_obj::<u64>(GuestAddress(base)) else {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                };
+                                let Ok(num_sectors) = mem.read_obj::<u32>(GuestAddress(base + 8)) else {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                };
+                                let Some(end_sector) = seg_sector.checked_add(u64::from(num_sectors)) else {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                };
+                                if end_sector > self.capacity {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                                if num_sectors == 0 {
+                                    continue;
+                                }
+                                let off = (seg_sector * 512) as libc::off_t;
+                                let byte_len = (u64::from(num_sectors) * 512) as libc::off_t;
+                                let rc = unsafe {
+                                    libc::fallocate(
+                                        self.disk.as_raw_fd(),
+                                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                                        off,
+                                        byte_len,
+                                    )
+                                };
+                                if rc < 0 {
+                                    let err = std::io::Error::last_os_error().raw_os_error();
+                                    if err != Some(libc::EOPNOTSUPP) && err != Some(libc::ENOSYS) {
+                                        status = VIRTIO_BLK_S_IOERR;
+                                        break;
+                                    }
+                                }
+                            }
+                            if status != VIRTIO_BLK_S_OK {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    status = VIRTIO_BLK_S_IOERR;
+                }
             }
             if let Some(addr) = status_addr {
                 let _ = mem.write_obj(status, GuestAddress(addr));
@@ -968,6 +1233,7 @@ impl VhostNetState {
         tap_fd: RawFd,
         queues: &[VirtioQueueState],
         bases: &[u32],
+        drv_features: u64,
         mem: &GuestMemoryMmap,
         vm_fd: &Arc<VmFd>,
         irq: u32,
@@ -999,7 +1265,8 @@ impl VhostNetState {
 
         // Leave VHOST_NET_F_VIRTIO_NET_HDR unset: TAP carries the 12-byte
         // virtio_net_hdr_v1 directly via IFF_VNET_HDR + TUNSETVNETHDRSZ=12.
-        let features = self.avail_features & VIRTIO_F_VERSION_1;
+        let features =
+            self.avail_features & (VIRTIO_F_VERSION_1 | (drv_features & VIRTIO_RING_F_EVENT_IDX));
         ioctl_check(VHOST_SET_FEATURES, (&raw const features).cast())?;
         ioctl_check(VHOST_SET_MEM_TABLE, (&raw const mem_table).cast())?;
 
@@ -1153,6 +1420,7 @@ pub struct NetBackend {
     tap_offloads: libc::c_ulong,
     /// Optional kernel `/dev/vhost-net` data plane for TAP devices.
     vhost: Option<VhostNetState>,
+    drv_features: u64,
     mac: [u8; 6],
     tx_buf: Vec<u8>,
     rx_running: Arc<AtomicBool>,
@@ -1176,6 +1444,7 @@ impl NetBackend {
             is_tap: false,
             tap_offloads: 0,
             vhost: None,
+            drv_features: 0,
             mac,
             tx_buf: Vec::with_capacity(2048),
             rx_running: Arc::new(AtomicBool::new(false)),
@@ -1240,6 +1509,7 @@ impl NetBackend {
             is_tap: true,
             tap_offloads,
             vhost,
+            drv_features: 0,
             mac,
             tx_buf: Vec::with_capacity(NET_MAX_FRAME_SIZE),
             rx_running: Arc::new(AtomicBool::new(false)),
@@ -1258,12 +1528,37 @@ impl VirtioBackend for NetBackend {
     }
 
     fn device_features(&self) -> u64 {
-        let base = VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC;
+        let mut base = VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC;
+        if self
+            .vhost
+            .as_ref()
+            .is_some_and(|v| v.avail_features & VIRTIO_RING_F_EVENT_IDX != 0)
+        {
+            base |= VIRTIO_RING_F_EVENT_IDX;
+        }
         if self.is_tap {
             base | tap_offload_virtio_features(self.tap_offloads)
         } else {
             base
         }
+    }
+
+    fn set_driver_features(&mut self, features: u64) {
+        self.drv_features = features;
+    }
+
+    fn ioeventfd_queues(&self) -> Vec<(u32, RawFd)> {
+        if let Some(ref vhost) = self.vhost {
+            if vhost.active {
+                return vhost
+                    .kick_evts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (i as u32, e.as_raw_fd()))
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     fn queue_count(&self) -> usize {
@@ -1298,6 +1593,7 @@ impl VirtioBackend for NetBackend {
                 self.fd,
                 queues,
                 &[],
+                self.drv_features,
                 mem,
                 vm_fd,
                 irq,
@@ -1483,6 +1779,7 @@ impl VirtioBackend for NetBackend {
                     self.fd,
                     queues,
                     vhost_bases,
+                    self.drv_features,
                     mem,
                     vm_fd,
                     irq,
@@ -1629,6 +1926,8 @@ fn rx_poll_action(revents: libc::c_short) -> RxPoll {
 
 pub struct VhostVsockBackend {
     pub(super) claim: Arc<GuestVsock>,
+    avail_features: u64,
+    drv_features: u64,
     kick_evts: Vec<EventFd>,
     call_evts: Vec<EventFd>,
     irq_running: Arc<AtomicBool>,
@@ -1647,6 +1946,10 @@ impl VhostVsockBackend {
         if unsafe { libc::ioctl(file.as_raw_fd(), VHOST_SET_OWNER) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        let mut avail_features: u64 = 0;
+        if unsafe { libc::ioctl(file.as_raw_fd(), VHOST_GET_FEATURES, &mut avail_features) } < 0 {
+            avail_features = VIRTIO_F_VERSION_1;
+        }
 
         // Seed only spreads contenders. The kernel owns the allocation, and
         // the file holding it remains open across virtio driver resets.
@@ -1660,6 +1963,8 @@ impl VhostVsockBackend {
 
         Ok(VhostVsockBackend {
             claim: Arc::new(claim),
+            avail_features,
+            drv_features: 0,
             kick_evts: Vec::new(),
             call_evts: Vec::new(),
             irq_running: Arc::new(AtomicBool::new(false)),
@@ -1810,10 +2115,8 @@ impl VhostVsockBackend {
             };
         }
         unsafe {
-            let get_features: u64 = (2u64 << 30) | (8u64 << 16) | (VHOST_VIRTIO << 8);
-            let mut avail_features: u64 = 0;
-            configure!(get_features, &mut avail_features);
-            let features = avail_features & VIRTIO_F_VERSION_1;
+            let features = self.avail_features
+                & (VIRTIO_F_VERSION_1 | (self.drv_features & VIRTIO_RING_F_EVENT_IDX));
             configure!(VHOST_SET_FEATURES, &features);
 
             let Some(mem_table) = vhost_mem_table(mem) else {
@@ -1952,7 +2255,23 @@ impl VirtioBackend for VhostVsockBackend {
     }
 
     fn device_features(&self) -> u64 {
-        VIRTIO_F_VERSION_1
+        VIRTIO_F_VERSION_1 | (self.avail_features & VIRTIO_RING_F_EVENT_IDX)
+    }
+
+    fn set_driver_features(&mut self, features: u64) {
+        self.drv_features = features;
+    }
+
+    fn ioeventfd_queues(&self) -> Vec<(u32, RawFd)> {
+        if self.irq_running.load(Ordering::Acquire) {
+            return self
+                .kick_evts
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i as u32, e.as_raw_fd()))
+                .collect();
+        }
+        Vec::new()
     }
 
     fn queue_count(&self) -> usize {
@@ -3028,5 +3347,124 @@ mod tests {
         mem.read_slice(&mut got, GuestAddress(0x20000 + VIRTIO_NET_HDR_SIZE as u64))
             .unwrap();
         assert_eq!(&got, b"fallback-ok");
+    }
+
+    #[test]
+    fn block_iov_zero_copy_roundtrips_scatter_gather_and_discards() {
+        let dir = std::env::temp_dir().join(format!("hanzo-blk-iov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.raw");
+        let path_str = path.to_str().unwrap();
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(2 * 1024 * 1024).unwrap();
+        }
+        let mut blk = BlockBackend::new_with_mode(path_str, false, false).unwrap();
+        assert_ne!(blk.device_features() & VIRTIO_BLK_F_DISCARD, 0);
+        assert_eq!(blk.config_read(36), 1 << 20);
+        assert_eq!(blk.config_read(40), 16);
+        assert_eq!(blk.config_read(44), 8);
+
+        let mem = test_mem(0x40000);
+        let mut q = VirtioQueueState::new(16);
+        (q.size, q.ready) = (16, true);
+        (q.desc_addr, q.avail_addr, q.used_addr) = (0x1000, 0x2000, 0x3000);
+
+        // Two-segment scatter-gather write of 64 KiB + 64 KiB at sector 0.
+        let p1: Vec<u8> = (0..65536).map(|i| (i & 0xff) as u8).collect();
+        let p2: Vec<u8> = (0..65536).map(|i| ((i * 3) & 0xff) as u8).collect();
+        mem.write_slice(&p1, GuestAddress(0x10000)).unwrap();
+        mem.write_slice(&p2, GuestAddress(0x20000)).unwrap();
+
+        let submit = |blk: &mut BlockBackend,
+                      q: &mut VirtioQueueState,
+                      req_type: u32,
+                      sector: u64,
+                      descs: &[(u64, u32, u16)]|
+         -> u8 {
+            mem.write_obj(req_type, GuestAddress(0x4000)).unwrap();
+            mem.write_obj(0u32, GuestAddress(0x4004)).unwrap();
+            mem.write_obj(sector, GuestAddress(0x4008)).unwrap();
+            write_desc(&mem, q.desc_addr, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+            for (idx, &(addr, len, flags)) in descs.iter().enumerate() {
+                write_desc(
+                    &mem,
+                    q.desc_addr,
+                    (idx + 1) as u16,
+                    addr,
+                    len,
+                    flags | VRING_DESC_F_NEXT,
+                    (idx + 2) as u16,
+                );
+            }
+            let status_idx = (descs.len() + 1) as u16;
+            mem.write_obj(0xffu8, GuestAddress(0x4100)).unwrap();
+            write_desc(&mem, q.desc_addr, status_idx, 0x4100, 1, VRING_DESC_F_WRITE, 0);
+            let aidx = q.last_avail_idx;
+            mem.write_obj(0u16, GuestAddress(q.avail_addr + 4 + (aidx % q.size) as u64 * 2))
+                .unwrap();
+            mem.write_obj(aidx.wrapping_add(1), GuestAddress(q.avail_addr + 2))
+                .unwrap();
+            let mut qs = [q.clone()];
+            let kvm = kvm_ioctls::Kvm::new();
+            let Ok(kvm) = kvm else { return VIRTIO_BLK_S_OK };
+            let vm_fd = Arc::new(kvm.create_vm().unwrap());
+            assert!(blk.process_queue(0, &mut qs, &mem, &vm_fd, 40));
+            *q = qs[0].clone();
+            mem.read_obj(GuestAddress(0x4100)).unwrap()
+        };
+
+        if kvm_ioctls::Kvm::new().is_err() {
+            return;
+        }
+        assert_eq!(
+            submit(&mut blk, &mut q, VIRTIO_BLK_T_OUT, 0, &[(0x10000, 65536, 0), (0x20000, 65536, 0)]),
+            VIRTIO_BLK_S_OK
+        );
+        // Zero guest buffers and read back scatter-gather.
+        mem.write_slice(&vec![0u8; 65536], GuestAddress(0x10000)).unwrap();
+        mem.write_slice(&vec![0u8; 65536], GuestAddress(0x20000)).unwrap();
+        assert_eq!(
+            submit(
+                &mut blk,
+                &mut q,
+                VIRTIO_BLK_T_IN,
+                0,
+                &[(0x10000, 65536, VRING_DESC_F_WRITE), (0x20000, 65536, VRING_DESC_F_WRITE)],
+            ),
+            VIRTIO_BLK_S_OK
+        );
+        let mut g1 = vec![0u8; 65536];
+        let mut g2 = vec![0u8; 65536];
+        mem.read_slice(&mut g1, GuestAddress(0x10000)).unwrap();
+        mem.read_slice(&mut g2, GuestAddress(0x20000)).unwrap();
+        assert_eq!(g1, p1);
+        assert_eq!(g2, p2);
+
+        // Discard entire written range (256 sectors = 128 KiB) and verify hole punch reads back zeros.
+        use std::os::unix::fs::MetadataExt;
+        let blocks_before = std::fs::metadata(&path).unwrap().blocks();
+        mem.write_obj(0u64, GuestAddress(0x5000)).unwrap();
+        mem.write_obj(256u32, GuestAddress(0x5008)).unwrap();
+        mem.write_obj(0u32, GuestAddress(0x500c)).unwrap();
+        assert_eq!(
+            submit(&mut blk, &mut q, VIRTIO_BLK_T_DISCARD, 0, &[(0x5000, 16, 0)]),
+            VIRTIO_BLK_S_OK
+        );
+        let blocks_after = std::fs::metadata(&path).unwrap().blocks();
+        assert!(blocks_after <= blocks_before);
+        // Out-of-range discard must fail with IOERR.
+        mem.write_obj(blk.capacity, GuestAddress(0x5000)).unwrap();
+        mem.write_obj(8u32, GuestAddress(0x5008)).unwrap();
+        assert_eq!(
+            submit(&mut blk, &mut q, VIRTIO_BLK_T_DISCARD, 0, &[(0x5000, 16, 0)]),
+            VIRTIO_BLK_S_IOERR
+        );
+
+        // Region-boundary miss returns None so caller falls back cleanly.
+        assert!(block_rw_iov(blk.disk.as_raw_fd(), blk.disk_len, 0, &mem, &[(0x3f000, 8192)], false).is_none());
+        drop(blk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

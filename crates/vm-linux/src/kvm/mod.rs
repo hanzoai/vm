@@ -309,7 +309,7 @@ impl KvmVm {
         for (i, backend) in backends.into_iter().enumerate() {
             let (base, irq) = arch::virtio_slot(i as u32);
             let dev = Arc::new(
-                VirtioMmioDevice::new(backend, irq, vm_fd.clone(), mem.clone())
+                VirtioMmioDevice::new(backend, base, irq, vm_fd.clone(), mem.clone())
                     .map_err(|e| VzError::new(format!("failed to start a device: {e}")))?,
             );
             bus.add(base, layout::VIRTIO_MMIO_SIZE, Box::new(dev.clone()));

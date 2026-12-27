@@ -5,6 +5,7 @@
 //! wakes the device's own thread, which does the work, and the two interrupt
 //! registers are answered without the lock that work holds.
 
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -15,14 +16,49 @@ use vm_memory::GuestMemoryMmap;
 use super::devices::*;
 use super::snapshot::{VirtioMmioSnapshot, VirtioQueueSnapshot};
 
+/// `_IOW(KVMIO, 0x79, struct kvm_ioeventfd)`.
+const KVM_IOEVENTFD: libc::c_ulong =
+    (1u64 << 30) | ((std::mem::size_of::<KvmIoeventfd>() as u64) << 16) | (0xae << 8) | 0x79;
+const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
+const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
+
+#[repr(C)]
+struct KvmIoeventfd {
+    datamatch: u64,
+    addr: u64,
+    len: u32,
+    fd: i32,
+    flags: u32,
+    pad: [u8; 36],
+}
+
+fn ioeventfd_ctl(vm_fd: &VmFd, addr: u64, queue_idx: u32, event_fd: RawFd, assign: bool) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut flags = KVM_IOEVENTFD_FLAG_DATAMATCH;
+    if !assign {
+        flags |= KVM_IOEVENTFD_FLAG_DEASSIGN;
+    }
+    let req = KvmIoeventfd {
+        datamatch: u64::from(queue_idx),
+        addr,
+        len: 4,
+        fd: event_fd,
+        flags,
+        pad: [0u8; 36],
+    };
+    unsafe { libc::ioctl(vm_fd.as_raw_fd(), KVM_IOEVENTFD as _, &req) == 0 }
+}
+
 /// Registers, queues and backend: everything the device's work needs.
 struct State {
     backend: Box<dyn VirtioBackend>,
     queues: Vec<VirtioQueueState>,
     mem: GuestMemoryMmap,
     vm_fd: Arc<VmFd>,
+    mmio_base: u64,
     irq: u32,
     irq_state: Arc<IrqState>,
+    registered_ioeventfds: Vec<(u32, RawFd)>,
     dev_features_sel: u32,
     drv_features: u64,
     drv_features_sel: u32,
@@ -81,6 +117,7 @@ pub struct VirtioMmioDevice {
 impl VirtioMmioDevice {
     pub fn new(
         backend: Box<dyn VirtioBackend>,
+        mmio_base: u64,
         irq: u32,
         vm_fd: Arc<VmFd>,
         mem: GuestMemoryMmap,
@@ -91,8 +128,10 @@ impl VirtioMmioDevice {
             backend,
             mem,
             vm_fd: vm_fd.clone(),
+            mmio_base,
             irq,
             irq_state: irq_state.clone(),
+            registered_ioeventfds: Vec::new(),
             dev_features_sel: 0,
             drv_features: 0,
             drv_features_sel: 0,
@@ -199,6 +238,8 @@ impl VirtioMmioDevice {
             let irq = st.irq;
             let irq_state = st.irq_state.clone();
             let mut queues = st.queues.clone();
+            let drv_features = st.drv_features;
+            st.backend.set_driver_features(drv_features);
             st.backend.restore_activate(
                 &mut queues,
                 &mem,
@@ -210,6 +251,7 @@ impl VirtioMmioDevice {
                 dev_idx,
             )?;
             st.queues = queues;
+            st.register_ioeventfds();
         }
         Ok(())
     }
@@ -217,6 +259,7 @@ impl VirtioMmioDevice {
 
 impl Drop for VirtioMmioDevice {
     fn drop(&mut self) {
+        lock(&self.state).unregister_ioeventfds();
         self.kick.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -312,9 +355,28 @@ impl State {
         }
     }
 
+    fn register_ioeventfds(&mut self) {
+        self.unregister_ioeventfds();
+        let notify_addr = self.mmio_base + VIRTIO_MMIO_QUEUE_NOTIFY;
+        for (qidx, fd) in self.backend.ioeventfd_queues() {
+            if ioeventfd_ctl(&self.vm_fd, notify_addr, qidx, fd, true) {
+                self.registered_ioeventfds.push((qidx, fd));
+            }
+        }
+    }
+
+    fn unregister_ioeventfds(&mut self) {
+        let notify_addr = self.mmio_base + VIRTIO_MMIO_QUEUE_NOTIFY;
+        for (qidx, fd) in self.registered_ioeventfds.drain(..) {
+            ioeventfd_ctl(&self.vm_fd, notify_addr, qidx, fd, false);
+        }
+    }
+
     fn set_status(&mut self, val: u32) {
         self.status = val;
         if val == 0 {
+            // Unregister ioeventfds before reset() closes the underlying eventfds.
+            self.unregister_ioeventfds();
             // A reset device has no queues (virtio 1.2, 4.2.2.1); what the last
             // driver set up points into memory that is no longer its own.
             self.backend.reset();
@@ -325,6 +387,7 @@ impl State {
         let ready = VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_FEATURES_OK;
         if !self.activated && val & ready == ready {
             self.activated = true;
+            self.backend.set_driver_features(self.drv_features);
             self.backend.activate(
                 &self.queues,
                 &self.mem,
@@ -332,6 +395,7 @@ impl State {
                 self.irq,
                 self.irq_state.clone(),
             );
+            self.register_ioeventfds();
         }
     }
 }
@@ -446,7 +510,7 @@ mod tests {
             started: started.clone(),
             left,
         };
-        let dev = VirtioMmioDevice::new(Box::new(slow), 40, vm, mem).unwrap();
+        let dev = VirtioMmioDevice::new(Box::new(slow), 0x0a00_0000, 40, vm, mem).unwrap();
         Some((dev, started))
     }
 
@@ -504,5 +568,10 @@ mod tests {
         dev.write(VIRTIO_MMIO_STATUS, &0u32.to_le_bytes());
         assert_eq!(read(&dev, VIRTIO_MMIO_QUEUE_READY), 0);
         assert_eq!(read(&dev, VIRTIO_MMIO_INTERRUPT_STATUS), 0);
+    }
+
+    #[test]
+    fn kvm_ioeventfd_abi_size_is_64_bytes() {
+        assert_eq!(std::mem::size_of::<KvmIoeventfd>(), 64);
     }
 }
