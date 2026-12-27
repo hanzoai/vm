@@ -42,11 +42,33 @@ HC_BIN="$7"
 NMOUNTS="$8"
 shift 8
 
+mkdir_0755() {
+  _dir="$1"
+  case "$_dir" in
+    "$ROOTFS"/*) ;;
+    *) mkdir -p -m 0755 "$_dir"; return ;;
+  esac
+  _rel="${_dir#"$ROOTFS"/}"
+  _cur="$ROOTFS"
+  _old_ifs="$IFS"
+  IFS='/'
+  for _seg in $_rel; do
+    [ -n "$_seg" ] || continue
+    _cur="$_cur/$_seg"
+    if [ ! -e "$_cur" ]; then
+      mkdir -m 0755 "$_cur"
+      chmod 0755 "$_cur" 2>/dev/null || true
+    fi
+  done
+  IFS="$_old_ifs"
+}
+
 chmod 0755 "$ROOTFS" 2>/dev/null || true
-mkdir -p -m 0755 "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
-chmod 0755 "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/etc" 2>/dev/null || true
+mkdir -p -m 0755 "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
+chmod 0755 "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/etc" 2>/dev/null || true
 chmod 1777 "$ROOTFS/tmp" 2>/dev/null || true
 mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
+mount -t sysfs -o ro,nosuid,noexec,nodev sysfs "$ROOTFS/sys" 2>/dev/null || true
 
 for dev in null zero random urandom full tty; do
   if [ -e "/dev/$dev" ]; then
@@ -61,6 +83,7 @@ ln -sf /proc/self/fd/2 "$ROOTFS/dev/stderr" 2>/dev/null || true
 
 if [ -f /etc/resolv.conf ] && [ ! -s "$ROOTFS/etc/resolv.conf" ]; then
   cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
+  chmod 0644 "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
 fi
 
 if [ -n "$HOSTNAME_VAL" ]; then
@@ -76,14 +99,17 @@ while [ "$i" -lt "$NMOUNTS" ]; do
   shift 3
   TARGET="${ROOTFS}${DST}"
   if [ -d "$SRC" ]; then
-    mkdir -p -m 0755 "$TARGET"
+    mkdir_0755 "$TARGET"
     mount --bind "$SRC" "$TARGET"
   elif [ -e "$SRC" ]; then
-    mkdir -p -m 0755 "$(dirname "$TARGET")"
+    mkdir_0755 "$(dirname "$TARGET")"
     if [ -L "$TARGET" ] && [ ! -e "$TARGET" ]; then
       rm -f "$TARGET"
     fi
-    [ -e "$TARGET" ] || : > "$TARGET"
+    if [ ! -e "$TARGET" ]; then
+      : > "$TARGET"
+      chmod 0644 "$TARGET" 2>/dev/null || true
+    fi
     mount --bind "$SRC" "$TARGET"
   else
     echo "hanzo-container: bind mount source missing: $SRC -> $DST" >&2
@@ -99,7 +125,7 @@ if [ -z "$CWD" ]; then
   CWD="/"
 fi
 if [ "$CWD" != "/" ] && [ ! -d "${ROOTFS}${CWD}" ]; then
-  mkdir -p "${ROOTFS}${CWD}" 2>/dev/null || CWD="/"
+  mkdir_0755 "${ROOTFS}${CWD}" 2>/dev/null || CWD="/"
 fi
 
 UNSHARE_BIN="$(command -v unshare)"
@@ -775,10 +801,13 @@ mod tests {
     #[test]
     fn bootstrap_script_fails_closed_on_missing_bind_mount() {
         assert!(CONTAINER_BOOTSTRAP_SH.contains("umask 0022"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir_0755()"));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("mount -t sysfs -o ro,nosuid,noexec,nodev sysfs \"$ROOTFS/sys\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("chmod 0644 \"$ROOTFS/etc/resolv.conf\""));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("chmod 1777 \"$ROOTFS/tmp\""));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("ip link set lo up"));
-        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir -p -m 0755 \"$TARGET\""));
-        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir -p -m 0755 \"$(dirname \"$TARGET\")\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir_0755 \"$TARGET\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("mkdir_0755 \"$(dirname \"$TARGET\")\""));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("bind mount source missing"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("exit 1"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("__chroot-exec"));

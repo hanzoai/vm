@@ -249,8 +249,10 @@ impl ImageStore {
             "offline": true,
         }))?;
         std::fs::write(img_dir.join("manifest.json"), &manifest_bytes)?;
+        crate::cri::layers::set_file_0644(&img_dir.join("manifest.json"));
         let cfg_bytes = serde_json::to_vec_pretty(&OciImageConfig::default())?;
         std::fs::write(img_dir.join("config.json"), &cfg_bytes)?;
+        crate::cri::layers::set_file_0644(&img_dir.join("config.json"));
 
         let record = CriImage {
             id: image_id.clone(),
@@ -349,9 +351,11 @@ fn load_image_index(path: &Path) -> BTreeMap<String, CriImage> {
 fn save_image_index(path: &Path, images: &BTreeMap<String, CriImage>) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        crate::cri::layers::set_dir_0755(parent);
     }
     let raw = serde_json::to_vec_pretty(images)?;
     std::fs::write(path, raw)?;
+    crate::cri::layers::set_file_0644(path);
     Ok(())
 }
 

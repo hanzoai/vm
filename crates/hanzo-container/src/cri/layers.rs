@@ -195,6 +195,8 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                     if let Some(m) = mode {
                         use std::os::unix::fs::PermissionsExt;
                         let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(m & 0o7777));
+                    } else {
+                        set_file_0644(&dest);
                     }
                 }
             }
@@ -247,6 +249,17 @@ pub(crate) fn set_dir_0755(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Ensure a file has world-readable `0644` mode (clearing host virtio-fs `UMask=0027` `0640`).
+pub(crate) fn set_file_0644(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
     }
     #[cfg(not(unix))]
     let _ = path;

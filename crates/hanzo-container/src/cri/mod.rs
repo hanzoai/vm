@@ -234,6 +234,7 @@ impl CriService {
                     }
                     return Err(err.into());
                 }
+                crate::cri::layers::set_file_0644(&p);
                 Some(p)
             } else {
                 None
@@ -982,6 +983,16 @@ mod tests {
             std::fs::read_to_string(&expected_resolv).unwrap(),
             "search hanzo.svc.cluster.local cluster.local\nnameserver 10.43.0.10\nnameserver 1.1.1.1\noptions ndots:5\n"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expected_resolv)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o644, "expected resolv.conf 0644, got {mode:#o}");
+        }
 
         let ctr_res = svc
             .create_container(
