@@ -201,6 +201,15 @@ impl KvmVm {
             let host_addr = mem
                 .get_host_address(start)
                 .map_err(|e| VzError::new(format!("failed to get host address: {}", e)))?;
+            // Hint 2 MiB transparent huge pages (hosts use THP=madvise). Cuts thousands
+            // of 4 KiB NPT/stage-2 faults during early kernel boot and ELF loading.
+            unsafe {
+                let _ = libc::madvise(
+                    host_addr as *mut libc::c_void,
+                    region.len() as usize,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
             let mem_region = kvm_bindings::kvm_userspace_memory_region {
                 slot: slot as u32,
                 guest_phys_addr: start.raw_value(),
@@ -620,4 +629,54 @@ fn vcpu_run_loop(
 
 extern "C" fn empty_signal_handler(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // Empty — just used to interrupt KVM_RUN
+}
+
+/// Read-only `mmap(2)` view of a host file for zero-copy kernel loading.
+pub(crate) struct MmapFile {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+impl MmapFile {
+    pub(crate) fn open(path: &str) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large"))?;
+        if len == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "kernel file is empty",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+        }
+        Ok(Self { ptr, len })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+}
+
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr, self.len);
+        }
+    }
 }

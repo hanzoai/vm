@@ -382,6 +382,10 @@ impl VirtualMachine {
             .map_err(|_| VzError::new("vsock connection channel closed"))?
     }
 
+    pub fn connect_to_vsock_port_timeout(&self, port: u32, _timeout_ms: i32) -> Result<TcpStream> {
+        self.connect_to_vsock_port(port)
+    }
+
     /// Register a host-side listener for guest→host vsock connections on `port`.
     pub fn listen_on_vsock_port(&self, port: u32) -> Result<VsockListener> {
         let (tx, rx) = crossbeam_channel::unbounded::<TcpStream>();

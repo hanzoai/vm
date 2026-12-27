@@ -43,8 +43,11 @@ if [ "$(uname -m)" = "x86_64" ] && [ "$(uname -s)" = "Linux" ]; then
 
     cd "${BUILD_DIR}/linux-${KERNEL_VERSION}"
 
-    cp "${REPO_DIR}/kernel/vm_defconfig_x86" arch/x86/configs/vm_defconfig
-    make ARCH=x86_64 vm_defconfig
+    cp "${REPO_DIR}/kernel/vm_defconfig_x86" /tmp/hanzo-vm-defconfig-x86
+    make ARCH=x86_64 allnoconfig
+    KCONFIG_ALLCONFIG=/dev/null scripts/kconfig/merge_config.sh -m .config /tmp/hanzo-vm-defconfig-x86
+    make ARCH=x86_64 olddefconfig
+    rm -f /tmp/hanzo-vm-defconfig-x86
     no_loopback .config
 
     echo "    Compiling kernel (this takes a few minutes)..."
@@ -58,8 +61,9 @@ elif [ "$(uname -m)" = "aarch64" ] && [ "$(uname -s)" = "Linux" ]; then
 
     cd "${BUILD_DIR}/linux-${KERNEL_VERSION}"
 
-    cp "$DEFCONFIG" arch/arm64/configs/vm_defconfig
-    make ARCH=arm64 vm_defconfig
+    make ARCH=arm64 allnoconfig
+    KCONFIG_ALLCONFIG=/dev/null scripts/kconfig/merge_config.sh -m .config "$DEFCONFIG"
+    make ARCH=arm64 olddefconfig
     no_loopback .config
 
     echo "    Compiling kernel (this takes a few minutes)..."
@@ -84,8 +88,9 @@ else
 
             cd /src
 
-            cp /tmp/vm_defconfig arch/arm64/configs/vm_defconfig
-            make ARCH=arm64 vm_defconfig > /dev/null 2>&1
+            make ARCH=arm64 allnoconfig > /dev/null 2>&1
+            KCONFIG_ALLCONFIG=/dev/null scripts/kconfig/merge_config.sh -m .config /tmp/vm_defconfig > /dev/null 2>&1
+            make ARCH=arm64 olddefconfig > /dev/null 2>&1
             if grep -q "^CONFIG_VSOCKETS_LOOPBACK=" .config; then
                 echo "ERROR: .config enables CONFIG_VSOCKETS_LOOPBACK"
                 exit 1

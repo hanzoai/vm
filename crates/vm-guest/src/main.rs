@@ -128,11 +128,28 @@ mod guest {
         ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6
     }
 
+    static STDERR_IS_NULL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     /// Boot stage log with a monotonic timestamp. Uses a raw write so a
     /// missing or broken console can never panic PID 1.
     fn stage(msg: &str) {
+        if STDERR_IS_NULL.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let s = format!("vm-guest[{:7.1}ms]: {}\n", uptime_ms(), msg);
         unsafe { libc::write(2, s.as_ptr() as *const libc::c_void, s.len()) };
+    }
+
+    fn fd_is_dev_null(fd: i32) -> bool {
+        unsafe {
+            let mut st_fd: libc::stat = std::mem::zeroed();
+            let mut st_null: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut st_fd) == 0
+                && libc::stat(c"/dev/null".as_ptr(), &mut st_null) == 0
+                && st_fd.st_dev == st_null.st_dev
+                && st_fd.st_ino == st_null.st_ino
+        }
     }
 
     /// Ensure fds 0-2 exist so stdio writes never hit EBADF. When the VM has
@@ -140,6 +157,9 @@ mod guest {
     fn ensure_stdio() {
         unsafe {
             if libc::fcntl(2, libc::F_GETFD) >= 0 {
+                if fd_is_dev_null(2) {
+                    STDERR_IS_NULL.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return;
             }
             let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -150,6 +170,7 @@ mod guest {
                 if fd > 2 {
                     libc::close(fd);
                 }
+                STDERR_IS_NULL.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -198,7 +219,9 @@ mod guest {
     fn mount_filesystems() {
         mount_fs("proc", "/proc", "proc", None);
         mount_fs("sysfs", "/sys", "sysfs", None);
-        mount_fs("devtmpfs", "/dev", "devtmpfs", None);
+        if !std::path::Path::new("/dev/null").exists() {
+            mount_fs("devtmpfs", "/dev", "devtmpfs", None);
+        }
         std::fs::create_dir_all("/dev/pts").ok();
         mount_fs(
             "devpts",

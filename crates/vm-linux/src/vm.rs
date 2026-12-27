@@ -227,12 +227,18 @@ impl VirtualMachine {
 
     /// Connect to a vsock port on the guest via AF_VSOCK.
     pub fn connect_to_vsock_port(&self, port: u32) -> Result<TcpStream> {
-        // The claim outlives this call, so the address stays ours while dialing
-        // without holding the VM lock across the connect timeout.
-        Self::dial(self.dial_target()?, port)
+        self.connect_to_vsock_port_timeout(port, 100)
     }
 
-    fn dial(cid: u32, port: u32) -> Result<TcpStream> {
+    /// Connect to a vsock port on the guest via AF_VSOCK with an explicit
+    /// `poll(2)` timeout in milliseconds.
+    pub fn connect_to_vsock_port_timeout(&self, port: u32, timeout_ms: i32) -> Result<TcpStream> {
+        // The claim outlives this call, so the address stays ours while dialing
+        // without holding the VM lock across the connect timeout.
+        Self::dial_timeout(self.dial_target()?, port, timeout_ms)
+    }
+
+    fn dial_timeout(cid: u32, port: u32, timeout_ms: i32) -> Result<TcpStream> {
         let sock = unsafe { libc::socket(layout::AF_VSOCK, libc::SOCK_STREAM, 0) };
         if sock < 0 {
             return Err(VzError::new(format!(
@@ -241,7 +247,7 @@ impl VirtualMachine {
             )));
         }
 
-        // Use non-blocking connect + poll to implement a 2-second timeout.
+        // Use non-blocking connect + poll to implement the timeout.
         // SO_SNDTIMEO doesn't work for AF_VSOCK on some kernels.
         unsafe {
             let flags = libc::fcntl(sock, libc::F_GETFL);
@@ -271,16 +277,12 @@ impl VirtualMachine {
                 return Err(VzError::new(format!("vsock connect failed: {}", errno)));
             }
 
-            // Wait for connect to complete with a 100ms timeout per probe.
-            // Local KVM vhost-vsock SYN/ACK completes in <1ms; a 2000ms wait
-            // turns a single dropped probe during guest kernel init into a 2-4.6s
-            // boot outlier.
             let mut pfd = libc::pollfd {
                 fd: sock,
                 events: libc::POLLOUT,
                 revents: 0,
             };
-            let poll_ret = unsafe { libc::poll(&mut pfd, 1, 100) };
+            let poll_ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if poll_ret <= 0 {
                 unsafe { libc::close(sock) };
                 return Err(VzError::new("vsock connect timed out"));

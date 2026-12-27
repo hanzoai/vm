@@ -180,11 +180,12 @@ pub fn boot(
     virtio_count: u32,
     platform: &mut Platform,
 ) -> Result<(), VzError> {
-    let mut kernel_file = File::open(&config.kernel_path)
+    let kernel_map = super::MmapFile::open(&config.kernel_path)
         .map_err(|e| VzError::new(format!("failed to open kernel: {}", e)))?;
+    let mut kernel_cursor = std::io::Cursor::new(kernel_map.as_slice());
     // kernel_offset must be 2MB-aligned. The PE loader adds text_offset
     // from the image header internally, so pass DRAM_BASE (1 GiB aligned).
-    let kernel_result = PE::load(mem, Some(GuestAddress(DRAM_BASE)), &mut kernel_file, None)
+    let kernel_result = PE::load(mem, Some(GuestAddress(DRAM_BASE)), &mut kernel_cursor, None)
         .map_err(|e| VzError::new(format!("failed to load kernel: {}", e)))?;
     let entry_addr = kernel_result.kernel_load.raw_value();
 
@@ -882,7 +883,11 @@ fn generate_fdt(
 
     // /chosen
     let chosen = fdt.begin_node("chosen").unwrap();
-    fdt.property_string("bootargs", cmdline).unwrap();
+    let mut bootargs = format!("{cmdline} pci=off");
+    if initrd_addr.is_none() {
+        bootargs.push_str(" noinitrd");
+    }
+    fdt.property_string("bootargs", &bootargs).unwrap();
     fdt.property_string("stdout-path", "/pl011@9000000")
         .unwrap();
     if let Some(addr) = initrd_addr {

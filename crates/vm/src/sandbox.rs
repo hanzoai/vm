@@ -40,7 +40,7 @@ use vm_proto::{
 /// line is part of what a guest IS: a measurement has to state the same string
 /// the hypervisor is handed, and two spellings of it would be two guests.
 pub fn command_line(verbose: bool, console: bool) -> String {
-    let base = "root=/dev/vda rw init=/usr/bin/vm-guest mitigations=off printk.time=1";
+    let base = "root=/dev/vda rw rootfstype=ext4 init=/usr/bin/vm-guest mitigations=off cryptomgr.notests random.trust_cpu=on random.trust_bootloader=on printk.time=1";
     if verbose {
         format!("console={} {}", CONSOLE_DEVICE, base)
     } else if console {
@@ -532,6 +532,7 @@ impl VmConfigBuilder {
             _console: shown,
             gpu_plan,
             gpu_bridge: Mutex::new(None),
+            ready_stream: Mutex::new(None),
         })
     }
 }
@@ -634,6 +635,9 @@ pub struct Sandbox {
     gpu_plan: GpuPlan,
     /// Active host-side vsock→loopback GPU bridge handle, if enabled.
     gpu_bridge: Mutex<Option<GpuBridgeHandle>>,
+    /// Authenticated control stream established by `wait_ready()` and reused
+    /// by the first `connect_vsock()` call to avoid a redundant handshake.
+    ready_stream: Mutex<Option<TcpStream>>,
 }
 
 impl Sandbox {
@@ -672,6 +676,7 @@ impl Sandbox {
                     GpuMode::None,
                 ),
                 gpu_bridge: Mutex::new(None),
+                ready_stream: Mutex::new(None),
             };
             // The snapshot's token is on disk and in every copy of it; this
             // run gets its own before anything else is asked of the guest.
@@ -693,7 +698,8 @@ impl Sandbox {
     #[cfg(target_os = "linux")]
     fn rekey(&mut self) -> Result<()> {
         let fresh = new_token()?;
-        let mut stream = self.connect_vsock()?;
+        self.ready_stream.lock().unwrap().take();
+        let mut stream = self.connect_vsock_fresh()?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         auth::rekey(&mut stream, &fresh).context("rotating the run token of a restored guest")?;
         self.token = fresh;
@@ -818,7 +824,9 @@ impl Sandbox {
     /// caller that announces readiness at `start` hands its own caller a race
     /// it cannot see, and the first request pays the whole wait.
     pub fn wait_ready(&self) -> Result<()> {
-        self.connect_vsock().map(drop)
+        let stream = self.connect_vsock_fresh()?;
+        *self.ready_stream.lock().unwrap() = Some(stream);
+        Ok(())
     }
 
     pub fn state_channel(&self) -> Receiver<VmState> {
@@ -1495,6 +1503,13 @@ impl Sandbox {
     const REACHABLE: Duration = Duration::from_secs(60);
 
     fn connect_vsock(&self) -> Result<TcpStream> {
+        if let Some(stream) = self.ready_stream.lock().unwrap().take() {
+            return Ok(stream);
+        }
+        self.connect_vsock_fresh()
+    }
+
+    fn connect_vsock_fresh(&self) -> Result<TcpStream> {
         let state_rx = self.vm.state_channel();
         let start = std::time::Instant::now();
         let mut last: String;
@@ -1510,14 +1525,21 @@ impl Sandbox {
                     _ => {}
                 }
             }
-            match self.vm.connect_to_vsock_port(VSOCK_PORT) {
+            let waited = start.elapsed();
+            let (timeout_ms, sleep_dur) = if waited < Duration::from_millis(250) {
+                (5, Duration::from_micros(500))
+            } else if waited < Duration::from_millis(1000) {
+                (20, Duration::from_millis(2))
+            } else {
+                (100, Duration::from_millis(10))
+            };
+            match self.vm.connect_to_vsock_port_timeout(VSOCK_PORT, timeout_ms) {
                 Ok(s) => match admit(s, &self.token) {
                     Err(e) if keep_trying(&e, &mut cut_off) => last = format!("{e:#}"),
                     done => return done,
                 },
                 Err(e) => last = e.to_string(),
             }
-            let waited = start.elapsed();
             if waited >= Self::REACHABLE {
                 bail!(
                     "guest did not answer in {}s (last: {last})",
@@ -1525,14 +1547,7 @@ impl Sandbox {
                 );
             }
             tracing::debug!("vsock connect failed after {waited:?}: {last}");
-            // Fine-grained polling while the guest is expected any millisecond
-            // now; back off once it is clearly slow.
-            let interval = if waited < Duration::from_millis(400) {
-                1
-            } else {
-                10
-            };
-            std::thread::sleep(Duration::from_millis(interval));
+            std::thread::sleep(sleep_dur);
         }
     }
 }

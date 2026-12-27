@@ -125,12 +125,13 @@ pub fn boot(
     virtio_count: u32,
     _platform: &mut Platform,
 ) -> Result<(), VzError> {
-    let mut kernel_file = File::open(&config.kernel_path)
+    let kernel_map = super::MmapFile::open(&config.kernel_path)
         .map_err(|e| VzError::new(format!("failed to open kernel: {}", e)))?;
+    let mut kernel_cursor = std::io::Cursor::new(kernel_map.as_slice());
     let kernel = Elf::load(
         mem,
         None,
-        &mut kernel_file,
+        &mut kernel_cursor,
         Some(GuestAddress(boot::HIMEM_START)),
     )
     .map_err(|e| VzError::new(format!("failed to load kernel (vmlinux ELF): {}", e)))?;
@@ -151,7 +152,7 @@ pub fn boot(
         initrd = Some((addr, data.len() as u64));
     }
 
-    let cmdline = command_line(&config.command_line, virtio_count)?;
+    let cmdline = command_line(&config.command_line, virtio_count, initrd.is_some())?;
     mem.write_slice(cmdline.as_bytes(), GuestAddress(boot::CMDLINE_ADDR))
         .and_then(|_| mem.write_slice(&[0], GuestAddress(boot::CMDLINE_ADDR + cmdline.len() as u64)))
         .map_err(|e| VzError::new(format!("failed to write command line: {}", e)))?;
@@ -207,8 +208,21 @@ pub fn restore(
 
 /// The command line the guest is handed, with each virtio-mmio device named
 /// on it: x86 has no device tree to describe them in.
-fn command_line(base: &str, virtio_count: u32) -> Result<String, VzError> {
+fn command_line(base: &str, virtio_count: u32, has_initrd: bool) -> Result<String, VzError> {
     let mut cmdline = base.to_string();
+    cmdline.push_str(
+        " pci=off no_timer_check tsc=reliable clocksource=kvm-clock \
+         i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd reboot=k panic=1",
+    );
+    let has_console = base.split_whitespace().any(|w| w.starts_with("console="));
+    cmdline.push_str(if has_console {
+        " 8250.nr_uarts=1"
+    } else {
+        " 8250.nr_uarts=0"
+    });
+    if !has_initrd {
+        cmdline.push_str(" noinitrd");
+    }
     for i in 0..virtio_count {
         let (addr, irq) = virtio_slot(i);
         cmdline.push_str(&format!(
@@ -257,12 +271,16 @@ mod tests {
 
     #[test]
     fn command_line_names_every_device() {
-        let line = command_line("console=ttyS0", 2).unwrap();
-        assert_eq!(
-            line,
-            "console=ttyS0 virtio_mmio.device=512@0xd0000000:5 \
-             virtio_mmio.device=512@0xd0000200:6"
-        );
-        assert!(command_line(&"x".repeat(CMDLINE_MAX), 0).is_err());
+        let line = command_line("console=ttyS0", 2, false).unwrap();
+        assert!(line.starts_with("console=ttyS0 pci=off no_timer_check "));
+        assert!(line.contains(" 8250.nr_uarts=1"));
+        assert!(line.contains(" noinitrd"));
+        assert!(line.ends_with(
+            "virtio_mmio.device=512@0xd0000000:5 virtio_mmio.device=512@0xd0000200:6"
+        ));
+        let headless = command_line("root=/dev/vda", 1, true).unwrap();
+        assert!(headless.contains(" 8250.nr_uarts=0"));
+        assert!(!headless.contains("noinitrd"));
+        assert!(command_line(&"x".repeat(CMDLINE_MAX), 0, false).is_err());
     }
 }

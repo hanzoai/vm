@@ -122,10 +122,13 @@ pub fn write_page_tables(mem: &GuestMemoryMmap) -> Result<(), VzError> {
         .map_err(err)?;
     mem.write_obj(PD_ADDR | 0x03, GuestAddress(PDPT_ADDR))
         .map_err(err)?;
+    let mut pd = [0u8; 512 * 8];
     for i in 0..512u64 {
-        mem.write_obj((i << 21) | 0x83, GuestAddress(PD_ADDR + i * 8))
-            .map_err(err)?;
+        let entry = ((i << 21) | 0x83).to_le_bytes();
+        let off = i as usize * 8;
+        pd[off..off + 8].copy_from_slice(&entry);
     }
+    mem.write_slice(&pd, GuestAddress(PD_ADDR)).map_err(err)?;
     Ok(())
 }
 
