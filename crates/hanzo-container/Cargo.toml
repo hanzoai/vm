@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "hanzo-container"
 path = "src/main.rs"
 
-[[bin]]
-name = "containerd-shim-hanzo-vm-v2"
-path = "src/bin/containerd-shim-hanzo-vm-v2.rs"
-
 [dependencies]
 vm-core = { version = "2.2.4", path = "../vm" }
 vm-proto = { version = "2.2.4", path = "../vm-proto" }

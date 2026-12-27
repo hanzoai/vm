@@ -13,10 +13,10 @@
 //!   delivering a strict feature superset over Kata Containers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -430,9 +430,10 @@ impl MicroVmInstance for NativeVmInstance {
             self.sandbox
                 .open_exec(&process.args, &process.env, Some(&process.cwd))?
         };
+        let _ = stream.set_nodelay(true);
 
         let writer = stream.try_clone().context("cloning vsock writer stream")?;
-        let mut reader = stream;
+        let mut reader = BufReader::with_capacity(16 * 1024, stream);
         let exit_state = Arc::new((Mutex::new(None), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
         let stdout_path = stdio.stdout.clone();
@@ -463,26 +464,28 @@ impl MicroVmInstance for NativeVmInstance {
                 };
 
                 let mut code: u32 = 0;
+                let mut frame_buf = Vec::with_capacity(4096);
                 loop {
-                    match frame::read_frame(&mut reader) {
-                        Ok(Some((frame::STDOUT, data))) => {
+                    match frame::read_zap_frame_into(&mut reader, frame::MAX_FRAME, &mut frame_buf)
+                    {
+                        Ok(Some((frame::STDOUT, _, _))) => {
                             if let Some(ref mut f) = stdout_file {
-                                let _ = f.write_all(&data);
+                                let _ = f.write_all(&frame_buf);
                             }
                         }
-                        Ok(Some((frame::STDERR, data))) => {
+                        Ok(Some((frame::STDERR, _, _))) => {
                             if let Some(ref mut f) = stderr_file {
-                                let _ = f.write_all(&data);
+                                let _ = f.write_all(&frame_buf);
                             }
                         }
-                        Ok(Some((frame::EXIT, data))) => {
-                            let signed = frame::parse_exit_code(&data).unwrap_or(0);
+                        Ok(Some((frame::EXIT, _, _))) => {
+                            let signed = frame::parse_exit_code(&frame_buf).unwrap_or(0);
                             code = signed.max(0) as u32;
                             break;
                         }
-                        Ok(Some((frame::ERROR, data))) => {
+                        Ok(Some((frame::ERROR, _, _))) => {
                             if let Some(ref mut f) = stderr_file {
-                                let _ = f.write_all(&data);
+                                let _ = f.write_all(&frame_buf);
                             }
                             code = 1;
                             break;
@@ -812,6 +815,8 @@ pub struct RuntimeManager {
     hypervisor: Arc<dyn SandboxHypervisor>,
     inner: Mutex<RuntimeInner>,
     state_notify: Condvar,
+    shutdown: AtomicBool,
+    shutdown_wakers: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     next_placeholder_pid: AtomicU32,
     total_checkpoints: AtomicU64,
 }
@@ -827,6 +832,8 @@ impl RuntimeManager {
                 shutdown_requested: false,
             }),
             state_notify: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            shutdown_wakers: Mutex::new(Vec::new()),
             next_placeholder_pid: AtomicU32::new(50_000),
             total_checkpoints: AtomicU64::new(0),
         }
@@ -844,8 +851,21 @@ impl RuntimeManager {
         Self::new(config, Arc::new(crate::linux_process::LinuxProcessHypervisor::new()))
     }
 
+    #[inline]
     pub fn is_shutdown(&self) -> bool {
-        self.inner.lock().unwrap().shutdown_requested
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Register a one-shot callback invoked immediately when [`Self::shutdown`] completes.
+    /// Used by blocking ZAP listeners to wake up cleanly with zero idle polling.
+    pub(crate) fn on_shutdown(&self, waker: impl FnOnce() + Send + 'static) {
+        let mut wakers = self.shutdown_wakers.lock().unwrap();
+        if self.shutdown.load(Ordering::Acquire) {
+            drop(wakers);
+            waker();
+        } else {
+            wakers.push(Box::new(waker));
+        }
     }
 
     /// Create a Pod Sandbox or attach a workload container to an existing sandbox.
@@ -1291,6 +1311,7 @@ impl RuntimeManager {
                 handle.send_signal(signal)?;
             }
             proc.refresh_exit();
+            self.state_notify.notify_all();
             return Ok(());
         }
 
@@ -1307,6 +1328,7 @@ impl RuntimeManager {
                 proc.refresh_exit();
             }
         }
+        self.state_notify.notify_all();
         Ok(())
     }
 
@@ -1836,6 +1858,7 @@ impl RuntimeManager {
         }
 
         let ctr = inner.containers.remove(id).unwrap();
+        self.state_notify.notify_all();
         Ok(ExitOutcome {
             pid: ctr.main_process.pid,
             exit_status: ctr.main_process.exit_status,
@@ -1845,22 +1868,29 @@ impl RuntimeManager {
 
     /// Request runtime daemon shutdown (refused unless `now == true` or all containers are deleted).
     pub fn shutdown(&self, now: bool) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if !now && !inner.containers.is_empty() {
-            bail!(
-                "cannot shutdown runtime with {} active container(s); pass now=true to force",
-                inner.containers.len()
-            );
-        }
-        if now {
-            for sb in inner.sandboxes.values() {
-                let _ = sb.vm.stop();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !now && !inner.containers.is_empty() {
+                bail!(
+                    "cannot shutdown runtime with {} active container(s); pass now=true to force",
+                    inner.containers.len()
+                );
             }
-            inner.sandboxes.clear();
-            inner.containers.clear();
+            if now {
+                for sb in inner.sandboxes.values() {
+                    let _ = sb.vm.stop();
+                }
+                inner.sandboxes.clear();
+                inner.containers.clear();
+            }
+            inner.shutdown_requested = true;
+            self.shutdown.store(true, Ordering::Release);
+            self.state_notify.notify_all();
         }
-        inner.shutdown_requested = true;
-        self.state_notify.notify_all();
+        let wakers: Vec<_> = self.shutdown_wakers.lock().unwrap().drain(..).collect();
+        for waker in wakers {
+            waker();
+        }
         Ok(())
     }
 

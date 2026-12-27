@@ -1648,4 +1648,82 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[test]
+    fn sandbox_scoped_cri_mounts_are_strictly_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = tmp.path().join("wl");
+        std::fs::create_dir_all(b.join("rootfs")).unwrap();
+
+        let make_spec = |source: &str, dest: &str| {
+            let mut annotations = BTreeMap::new();
+            annotations.insert(CRI_CONTAINER_TYPE.to_string(), "container".to_string());
+            annotations.insert(CRI_SANDBOX_ID.to_string(), "sb-own-123".to_string());
+            OciSpec {
+                oci_version: "1.0.2".into(),
+                process: Some(OciProcess {
+                    args: vec!["/bin/true".into()],
+                    ..Default::default()
+                }),
+                root: Some(OciRoot {
+                    path: "rootfs".into(),
+                    readonly: true,
+                }),
+                mounts: vec![OciMount {
+                    destination: dest.into(),
+                    mount_type: "bind".into(),
+                    source: source.into(),
+                    options: vec!["rbind".into(), "ro".into()],
+                }],
+                linux: Some(OciLinux {
+                    namespaces: vec![
+                        OciNamespace {
+                            ns_type: "pid".into(),
+                            path: None,
+                        },
+                        OciNamespace {
+                            ns_type: "ipc".into(),
+                            path: None,
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                annotations,
+                ..Default::default()
+            }
+        };
+
+        let policy = SecurityPolicy::hip1146_strict();
+        // Own sandbox resolv.conf & shm are allowed.
+        for (src, dst) in [
+            (
+                "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/sb-own-123/resolv.conf",
+                "/etc/resolv.conf",
+            ),
+            (
+                "/var/lib/hanzo/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/sb-own-123/shm",
+                "/dev/shm",
+            ),
+        ] {
+            let spec = make_spec(src, dst);
+            let raw = serde_json::to_vec(&spec).unwrap();
+            assert!(
+                VmPlan::from_oci_spec("c1", &b, &spec, &raw, &policy).is_ok(),
+                "expected allow for {src}"
+            );
+        }
+        // Cross-sandbox or containerd.sock MUST be rejected fail-closed.
+        for src in [
+            "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/other-pod-999/resolv.conf",
+            "/run/k3s/containerd/containerd.sock",
+            "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/sb-own-123/config.json",
+        ] {
+            let spec = make_spec(src, "/etc/resolv.conf");
+            let raw = serde_json::to_vec(&spec).unwrap();
+            assert!(
+                VmPlan::from_oci_spec("c1", &b, &spec, &raw, &policy).is_err(),
+                "expected deny for {src}"
+            );
+        }
+    }
 }

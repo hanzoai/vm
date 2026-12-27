@@ -148,7 +148,39 @@ pub fn encode_frame(msg_type: u8, flags: u16, req_id: u32, payload: &[u8]) -> io
     Ok(buf)
 }
 
-/// Write a ZAP1 binary frame with explicit flags and request ID.
+fn write_all_vectored(w: &mut impl Write, mut hdr: &[u8], mut payload: &[u8]) -> io::Result<()> {
+    while !hdr.is_empty() || !payload.is_empty() {
+        let n = if hdr.is_empty() {
+            w.write(payload)
+        } else if payload.is_empty() {
+            w.write(hdr)
+        } else {
+            w.write_vectored(&[io::IoSlice::new(hdr), io::IoSlice::new(payload)])
+        };
+        match n {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "zap: failed to write whole frame",
+                ));
+            }
+            Ok(n) => {
+                if n >= hdr.len() {
+                    let rem = n - hdr.len();
+                    hdr = &[];
+                    payload = &payload[rem..];
+                } else {
+                    hdr = &hdr[n..];
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Write a ZAP1 binary frame with explicit flags and request ID with zero heap allocations.
 pub fn write_zap_frame(
     w: &mut impl Write,
     msg_type: u8,
@@ -156,16 +188,33 @@ pub fn write_zap_frame(
     req_id: u32,
     payload: &[u8],
 ) -> io::Result<()> {
-    let buf = encode_frame(msg_type, flags, req_id, payload)?;
-    w.write_all(&buf)?;
+    if payload.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zap: frame payload exceeds limit: {}", payload.len()),
+        ));
+    }
+    const STACK_FRAME_LIMIT: usize = 4096;
+    let hdr = encode_header(msg_type, flags, req_id, payload);
+    if payload.len() <= STACK_FRAME_LIMIT {
+        let total = ZAP_HEADER_SIZE + payload.len();
+        let mut stack = [0u8; ZAP_HEADER_SIZE + STACK_FRAME_LIMIT];
+        stack[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
+        stack[ZAP_HEADER_SIZE..total].copy_from_slice(payload);
+        w.write_all(&stack[..total])?;
+    } else {
+        write_all_vectored(w, &hdr, payload)?;
+    }
     w.flush()
 }
 
-/// Read a single CRC-verified ZAP1 frame. Returns `Ok(None)` on clean EOF at frame boundary.
-pub fn read_zap_frame(
+/// Read a single CRC-verified ZAP1 frame into a caller-owned reusable `payload` buffer.
+/// Returns `Ok(None)` on clean EOF at a frame boundary.
+pub fn read_zap_frame_into(
     r: &mut impl Read,
     max_len: usize,
-) -> io::Result<Option<(u8, u16, u32, Vec<u8>)>> {
+    payload: &mut Vec<u8>,
+) -> io::Result<Option<(u8, u16, u32)>> {
     let mut hdr = [0u8; ZAP_HEADER_SIZE];
     let mut read_so_far = 0;
     while read_so_far < ZAP_HEADER_SIZE {
@@ -185,18 +234,30 @@ pub fn read_zap_frame(
         }
     }
     let (msg_type, flags, plen, req_id, want_crc) = parse_header(&hdr, max_len)?;
-    let mut payload = vec![0u8; plen];
+    payload.resize(plen, 0);
     if plen > 0 {
-        r.read_exact(&mut payload)?;
+        r.read_exact(payload)?;
     }
-    let got_crc = compute_frame_crc(&hdr, &payload);
+    let got_crc = compute_frame_crc(&hdr, payload);
     if got_crc != want_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("zap: frame CRC32 mismatch: want {want_crc:08x} got {got_crc:08x}"),
         ));
     }
-    Ok(Some((msg_type, flags, req_id, payload)))
+    Ok(Some((msg_type, flags, req_id)))
+}
+
+/// Read a single CRC-verified ZAP1 frame. Returns `Ok(None)` on clean EOF at frame boundary.
+pub fn read_zap_frame(
+    r: &mut impl Read,
+    max_len: usize,
+) -> io::Result<Option<(u8, u16, u32, Vec<u8>)>> {
+    let mut payload = Vec::new();
+    match read_zap_frame_into(r, max_len, &mut payload)? {
+        Some((msg_type, flags, req_id)) => Ok(Some((msg_type, flags, req_id, payload))),
+        None => Ok(None),
+    }
 }
 
 /// Write a ZAP1 binary frame with `flags = 0` and `req_id = 0` in one `write_all`.
@@ -210,10 +271,23 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
     Ok(read_zap_frame(r, MAX_FRAME)?.map(|(msg_type, _, _, payload)| (msg_type, payload)))
 }
 
-/// Encode `msg` with the deterministic binary codec and send it as a ZAP1 frame.
+/// Encode `msg` with the deterministic binary codec and send it as a ZAP1 frame
+/// in a single contiguous buffer + single write syscall.
 pub fn send_bin<T: BinCodec>(w: &mut impl Write, msg_type: u8, msg: &T) -> io::Result<()> {
-    let payload = msg.to_bin_bytes();
-    write_frame(w, msg_type, &payload)
+    let mut writer = BinWriter::with_capacity(ZAP_HEADER_SIZE + 64);
+    writer.buf.resize(ZAP_HEADER_SIZE, 0);
+    msg.encode_bin(&mut writer);
+    let plen = writer.buf.len() - ZAP_HEADER_SIZE;
+    if plen > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zap: frame payload exceeds limit: {plen}"),
+        ));
+    }
+    let hdr = encode_header(msg_type, 0, 0, &writer.buf[ZAP_HEADER_SIZE..]);
+    writer.buf[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
+    w.write_all(&writer.buf)?;
+    w.flush()
 }
 
 /// Try to parse a complete, CRC-verified ZAP1 frame from the front of `buf`.
@@ -379,9 +453,20 @@ impl BinWriter {
 
     /// Encode a string map deterministically by sorting keys before writing.
     pub fn map_str(&mut self, map: &HashMap<String, String>) {
+        let len = map.len();
+        self.u32(len as u32);
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
+            if let Some((k, v)) = map.iter().next() {
+                self.str(k);
+                self.str(v);
+            }
+            return;
+        }
         let mut entries: Vec<(&String, &String)> = map.iter().collect();
         entries.sort_by_key(|(k, _)| *k);
-        self.u32(entries.len() as u32);
         for (k, v) in entries {
             self.str(k);
             self.str(v);
@@ -673,5 +758,32 @@ mod tests {
         w.u8(0xfe);
         let mut r = BinReader::new(&w.buf);
         assert!(r.str().is_err());
+    }
+
+    #[test]
+    fn write_zap_frame_large_vectored_and_reusable_read_roundtrip() {
+        let large = vec![0x5Au8; 16 * 1024 + 13];
+        let mut wire = Vec::new();
+        write_zap_frame(&mut wire, STDOUT, 0x0012, 99, &large).unwrap();
+        write_zap_frame(&mut wire, STDIN, 0x0001, 100, b"small").unwrap();
+
+        let mut cur = Cursor::new(&wire);
+        let mut reuse = Vec::new();
+        let (mt1, fl1, id1) = read_zap_frame_into(&mut cur, MAX_FRAME, &mut reuse)
+            .unwrap()
+            .unwrap();
+        assert_eq!((mt1, fl1, id1), (STDOUT, 0x0012, 99));
+        assert_eq!(reuse, large);
+        let cap_after_large = reuse.capacity();
+
+        let (mt2, fl2, id2) = read_zap_frame_into(&mut cur, MAX_FRAME, &mut reuse)
+            .unwrap()
+            .unwrap();
+        assert_eq!((mt2, fl2, id2), (STDIN, 0x0001, 100));
+        assert_eq!(reuse, b"small");
+        assert_eq!(reuse.capacity(), cap_after_large);
+        assert!(read_zap_frame_into(&mut cur, MAX_FRAME, &mut reuse)
+            .unwrap()
+            .is_none());
     }
 }

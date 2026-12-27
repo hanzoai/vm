@@ -28,15 +28,15 @@
 //! `MLKEM1024` key exchange (zero plaintext TCP, zero hybrid/classical fallback,
 //! zero TLS 1.2, zero insecure certificate verification).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -2393,28 +2393,97 @@ fn validate_transport_name(transport: &str) -> Result<u16> {
     }
 }
 
+/// Cap retained scratch buffer capacity so a single large frame never pins multi-MiB RAM.
+const RETAINED_BUF_CAP: usize = 64 * 1024;
+const SHRINK_BUF_THRESHOLD: usize = 256 * 1024;
+const ZAP_READ_BUF_CAP: usize = 8 * 1024;
+
+#[inline]
+fn maybe_shrink_scratch(buf: &mut Vec<u8>) {
+    if buf.capacity() > SHRINK_BUF_THRESHOLD {
+        buf.clear();
+        buf.shrink_to(RETAINED_BUF_CAP);
+    }
+}
+
 /// Encode a canonical ZAP1 binary payload carrying explicit `wire_protocol = "zap-v1"`,
 /// `transport` (`"zap+unix"`, `"zap+tcp"`, or `"zap+vsock"`), and deterministic binary body bytes.
 pub fn encode_zap_payload<T: BinCodec>(transport: &str, msg: &T) -> Result<Vec<u8>> {
     validate_transport_name(transport)?;
-    let body = msg.to_bin_bytes();
-
     let proto_bytes = ZAP_WIRE_PROTOCOL.as_bytes();
     let transport_bytes = transport.as_bytes();
-    let total_len = 1 + proto_bytes.len() + 1 + transport_bytes.len() + 4 + body.len();
+    let prefix_len = 1 + proto_bytes.len() + 1 + transport_bytes.len() + 4;
+
+    let mut w = BinWriter::with_capacity(prefix_len + 64);
+    w.buf.push(proto_bytes.len() as u8);
+    w.buf.extend_from_slice(proto_bytes);
+    w.buf.push(transport_bytes.len() as u8);
+    w.buf.extend_from_slice(transport_bytes);
+    let body_len_pos = w.buf.len();
+    w.buf.extend_from_slice(&[0u8; 4]);
+    let body_start = w.buf.len();
+    msg.encode_bin(&mut w);
+
+    let total_len = w.buf.len();
     ensure!(
         total_len <= MAX_ZAP_FRAME_BYTES as usize,
         "ZAP payload {total_len} exceeds max frame size {MAX_ZAP_FRAME_BYTES}"
     );
+    let body_len = total_len - body_start;
+    w.buf[body_len_pos..body_len_pos + 4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    Ok(w.buf)
+}
 
-    let mut payload = Vec::with_capacity(total_len);
-    payload.push(proto_bytes.len() as u8);
-    payload.extend_from_slice(proto_bytes);
-    payload.push(transport_bytes.len() as u8);
-    payload.extend_from_slice(transport_bytes);
-    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&body);
-    Ok(payload)
+/// Encode a complete ZAP1 frame (20-byte CRC header + binary envelope + body) directly into
+/// a caller-owned reusable buffer with zero intermediate copies and zero steady-state allocations.
+fn encode_zap_frame_into<T: BinCodec>(
+    buf: &mut Vec<u8>,
+    flags: u16,
+    opcode: ZapOpcode,
+    request_id: u32,
+    transport: &str,
+    msg: &T,
+) -> Result<ZapFrameHeader> {
+    let proto_bytes = ZAP_WIRE_PROTOCOL.as_bytes();
+    let transport_bytes = transport.as_bytes();
+    let prefix_len = 1 + proto_bytes.len() + 1 + transport_bytes.len() + 4;
+
+    buf.clear();
+    buf.reserve(ZAP_HEADER_LEN + prefix_len + 64);
+    buf.resize(ZAP_HEADER_LEN, 0);
+    buf.push(proto_bytes.len() as u8);
+    buf.extend_from_slice(proto_bytes);
+    buf.push(transport_bytes.len() as u8);
+    buf.extend_from_slice(transport_bytes);
+    let body_len_pos = buf.len();
+    buf.extend_from_slice(&[0u8; 4]);
+    let body_start = buf.len();
+
+    let mut w = BinWriter {
+        buf: std::mem::take(buf),
+    };
+    msg.encode_bin(&mut w);
+    *buf = w.buf;
+
+    let body_len = buf.len() - body_start;
+    let payload_len = buf.len() - ZAP_HEADER_LEN;
+    ensure!(
+        payload_len <= MAX_ZAP_FRAME_BYTES as usize,
+        "ZAP payload {payload_len} exceeds max frame size {MAX_ZAP_FRAME_BYTES}"
+    );
+    buf[body_len_pos..body_len_pos + 4].copy_from_slice(&(body_len as u32).to_le_bytes());
+
+    let mut header = ZapFrameHeader::new(flags, opcode, request_id, payload_len as u32)?;
+    buf[0..4].copy_from_slice(&header.magic);
+    buf[4] = header.version;
+    buf[5] = header.opcode.as_u8();
+    buf[6..8].copy_from_slice(&header.flags.to_le_bytes());
+    buf[8..12].copy_from_slice(&header.payload_len.to_le_bytes());
+    buf[12..16].copy_from_slice(&header.request_id.to_le_bytes());
+    let crc = compute_frame_crc(&buf[..ZAP_HEADER_LEN], &buf[ZAP_HEADER_LEN..]);
+    header.crc32 = crc;
+    buf[16..20].copy_from_slice(&crc.to_le_bytes());
+    Ok(header)
 }
 
 /// Decode and strictly validate a canonical ZAP1 binary payload envelope.
@@ -2479,35 +2548,46 @@ pub fn decode_zap_payload<T: BinCodec>(expected_transport: &str, payload: &[u8])
     T::from_bin_bytes(&payload[cursor..cursor + body_len]).context("decoding canonical ZAP body")
 }
 
-/// Write a complete ZAP1 request frame (20-byte CRC header + binary payload) to `writer`.
+fn write_zap_request_frame_with_buf(
+    writer: &mut impl Write,
+    transport: &str,
+    request_id: u32,
+    req: &TaskRpcRequest,
+    tx_buf: &mut Vec<u8>,
+) -> Result<ZapFrameHeader> {
+    let transport_flag = validate_transport_name(transport)?;
+    let header = encode_zap_frame_into(
+        tx_buf,
+        ZAP_FLAG_REQUEST | transport_flag,
+        req.opcode(),
+        request_id,
+        transport,
+        req,
+    )?;
+    writer.write_all(tx_buf)?;
+    writer.flush()?;
+    maybe_shrink_scratch(tx_buf);
+    Ok(header)
+}
+
+/// Write a complete ZAP1 request frame (20-byte CRC header + binary payload) to `writer`
+/// in a single contiguous write.
 pub fn write_zap_request_frame(
     writer: &mut impl Write,
     transport: &str,
     request_id: u32,
     req: &TaskRpcRequest,
 ) -> Result<ZapFrameHeader> {
-    let transport_flag = validate_transport_name(transport)?;
-    let payload = encode_zap_payload(transport, req)?;
-    let mut header = ZapFrameHeader::new(
-        ZAP_FLAG_REQUEST | transport_flag,
-        req.opcode(),
-        request_id,
-        payload.len() as u32,
-    )?;
-    let hdr_bytes = header.to_bytes(&payload);
-    header.crc32 = u32::from_le_bytes([hdr_bytes[16], hdr_bytes[17], hdr_bytes[18], hdr_bytes[19]]);
-    writer.write_all(&hdr_bytes)?;
-    writer.write_all(&payload)?;
-    writer.flush()?;
-    Ok(header)
+    let mut tx_buf = Vec::new();
+    write_zap_request_frame_with_buf(writer, transport, request_id, req, &mut tx_buf)
 }
 
-/// Read a CRC-verified ZAP1 request frame from `reader`, returning `Ok(None)` on clean EOF.
-pub fn read_zap_request_frame(
+fn read_zap_request_frame_with_buf(
     reader: &mut impl Read,
     expected_transport: &str,
+    rx_buf: &mut Vec<u8>,
 ) -> Result<Option<(ZapFrameHeader, TaskRpcRequest)>> {
-    let Some((header, payload)) = read_raw_zap_frame(reader)? else {
+    let Some(header) = read_raw_zap_frame_into(reader, rx_buf)? else {
         return Ok(None);
     };
     ensure!(
@@ -2520,23 +2600,33 @@ pub fn read_zap_request_frame(
         "ZAP header transport '{}' does not match expected '{expected_transport}'",
         header.expected_transport()
     );
-    let req: TaskRpcRequest = decode_zap_payload(expected_transport, &payload)?;
+    let req: TaskRpcRequest = decode_zap_payload(expected_transport, rx_buf)?;
     ensure!(
         req.opcode() == header.opcode,
         "ZAP opcode mismatch: header={:?}, payload={:?}",
         header.opcode,
         req.opcode()
     );
+    maybe_shrink_scratch(rx_buf);
     Ok(Some((header, req)))
 }
 
-/// Write a complete ZAP1 response frame (20-byte CRC header + binary payload) to `writer`.
-pub fn write_zap_response_frame(
+/// Read a CRC-verified ZAP1 request frame from `reader`, returning `Ok(None)` on clean EOF.
+pub fn read_zap_request_frame(
+    reader: &mut impl Read,
+    expected_transport: &str,
+) -> Result<Option<(ZapFrameHeader, TaskRpcRequest)>> {
+    let mut rx_buf = Vec::new();
+    read_zap_request_frame_with_buf(reader, expected_transport, &mut rx_buf)
+}
+
+fn write_zap_response_frame_with_buf(
     writer: &mut impl Write,
     transport: &str,
     opcode: ZapOpcode,
     request_id: u32,
     resp: &TaskRpcResponse,
+    tx_buf: &mut Vec<u8>,
 ) -> Result<ZapFrameHeader> {
     let transport_flag = validate_transport_name(transport)?;
     let err_flag = if resp.code == RpcCode::Ok {
@@ -2544,27 +2634,39 @@ pub fn write_zap_response_frame(
     } else {
         ZAP_FLAG_ERROR
     };
-    let payload = encode_zap_payload(transport, resp)?;
-    let mut header = ZapFrameHeader::new(
+    let header = encode_zap_frame_into(
+        tx_buf,
         ZAP_FLAG_RESPONSE | transport_flag | err_flag,
         opcode,
         request_id,
-        payload.len() as u32,
+        transport,
+        resp,
     )?;
-    let hdr_bytes = header.to_bytes(&payload);
-    header.crc32 = u32::from_le_bytes([hdr_bytes[16], hdr_bytes[17], hdr_bytes[18], hdr_bytes[19]]);
-    writer.write_all(&hdr_bytes)?;
-    writer.write_all(&payload)?;
+    writer.write_all(tx_buf)?;
     writer.flush()?;
+    maybe_shrink_scratch(tx_buf);
     Ok(header)
 }
 
-/// Read a CRC-verified ZAP1 response frame from `reader`, returning `Ok(None)` on clean EOF.
-pub fn read_zap_response_frame(
+/// Write a complete ZAP1 response frame (20-byte CRC header + binary payload) to `writer`
+/// in a single contiguous write.
+pub fn write_zap_response_frame(
+    writer: &mut impl Write,
+    transport: &str,
+    opcode: ZapOpcode,
+    request_id: u32,
+    resp: &TaskRpcResponse,
+) -> Result<ZapFrameHeader> {
+    let mut tx_buf = Vec::new();
+    write_zap_response_frame_with_buf(writer, transport, opcode, request_id, resp, &mut tx_buf)
+}
+
+fn read_zap_response_frame_with_buf(
     reader: &mut impl Read,
     expected_transport: &str,
+    rx_buf: &mut Vec<u8>,
 ) -> Result<Option<(ZapFrameHeader, TaskRpcResponse)>> {
-    let Some((header, payload)) = read_raw_zap_frame(reader)? else {
+    let Some(header) = read_raw_zap_frame_into(reader, rx_buf)? else {
         return Ok(None);
     };
     ensure!(
@@ -2577,7 +2679,7 @@ pub fn read_zap_response_frame(
         "ZAP header transport '{}' does not match expected '{expected_transport}'",
         header.expected_transport()
     );
-    let resp: TaskRpcResponse = decode_zap_payload(expected_transport, &payload)?;
+    let resp: TaskRpcResponse = decode_zap_payload(expected_transport, rx_buf)?;
     let has_err_flag = header.flags & ZAP_FLAG_ERROR != 0;
     let is_err_code = resp.code != RpcCode::Ok;
     ensure!(
@@ -2585,36 +2687,54 @@ pub fn read_zap_response_frame(
         "ZAP response ERROR flag ({has_err_flag}) disagrees with response code {:?}",
         resp.code
     );
+    maybe_shrink_scratch(rx_buf);
     Ok(Some((header, resp)))
 }
 
-fn read_raw_zap_frame(reader: &mut impl Read) -> Result<Option<(ZapFrameHeader, Vec<u8>)>> {
-    let mut first = [0u8; 1];
-    match reader.read(&mut first) {
-        Ok(0) => return Ok(None),
-        Ok(1) => {}
-        Ok(_) => unreachable!(),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
+/// Read a CRC-verified ZAP1 response frame from `reader`, returning `Ok(None)` on clean EOF.
+pub fn read_zap_response_frame(
+    reader: &mut impl Read,
+    expected_transport: &str,
+) -> Result<Option<(ZapFrameHeader, TaskRpcResponse)>> {
+    let mut rx_buf = Vec::new();
+    read_zap_response_frame_with_buf(reader, expected_transport, &mut rx_buf)
+}
+
+fn read_raw_zap_frame_into(
+    reader: &mut impl Read,
+    payload: &mut Vec<u8>,
+) -> Result<Option<ZapFrameHeader>> {
     let mut header_buf = [0u8; ZAP_HEADER_LEN];
-    header_buf[0] = first[0];
-    reader
-        .read_exact(&mut header_buf[1..])
-        .context("reading 20-byte ZAP1 frame header")?;
+    let mut read_so_far = 0usize;
+    while read_so_far < ZAP_HEADER_LEN {
+        match reader.read(&mut header_buf[read_so_far..]) {
+            Ok(0) => {
+                if read_so_far == 0 {
+                    return Ok(None);
+                }
+                bail!("unexpected EOF reading 20-byte ZAP1 frame header");
+            }
+            Ok(n) => read_so_far += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if read_so_far == 0 && e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     let header = ZapFrameHeader::from_bytes(&header_buf)?;
-    let mut payload = vec![0u8; header.payload_len as usize];
+    payload.resize(header.payload_len as usize, 0);
     reader
-        .read_exact(&mut payload)
+        .read_exact(payload)
         .context("reading ZAP1 frame payload")?;
-    let got_crc = compute_frame_crc(&header_buf, &payload);
+    let got_crc = compute_frame_crc(&header_buf, payload);
     ensure!(
         got_crc == header.crc32,
         "ZAP1 frame CRC32 mismatch: want {:08x}, got {:08x}",
         header.crc32,
         got_crc
     );
-    Ok(Some((header, payload)))
+    Ok(Some(header))
 }
 
 // ---------------------------------------------------------------------------
@@ -2743,20 +2863,95 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve native ZAP1 (`zap-v1`) Task & CRI RPC requests on a single bidirectional stream.
-fn serve_zap_stream<S: Read + Write>(
-    stream: &mut S,
+/// Tracks active connection shutdown handles and in-flight worker count with O(active) memory
+/// so blocking listeners and idle streams wake immediately on `Shutdown` with zero idle polling.
+struct ListenerTracker<S> {
+    next_id: AtomicU64,
+    conns: Mutex<HashMap<u64, S>>,
+    workers: (Mutex<usize>, Condvar),
+}
+
+impl<S> ListenerTracker<S> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            conns: Mutex::new(HashMap::new()),
+            workers: (Mutex::new(0), Condvar::new()),
+        })
+    }
+
+    fn worker_enter(&self) {
+        let mut count = self.workers.0.lock().unwrap();
+        *count += 1;
+    }
+
+    fn worker_exit(&self) {
+        let mut count = self.workers.0.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.workers.1.notify_all();
+        }
+    }
+
+    fn wait_all_workers(&self) {
+        let mut count = self.workers.0.lock().unwrap();
+        while *count > 0 {
+            count = self.workers.1.wait(count).unwrap();
+        }
+    }
+
+    fn register(&self, stream: S) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.conns.lock().unwrap().insert(id, stream);
+        id
+    }
+
+    fn unregister(&self, id: u64) -> Option<S> {
+        self.conns.lock().unwrap().remove(&id)
+    }
+
+    fn drain_all(&self) -> Vec<S> {
+        self.conns.lock().unwrap().drain().map(|(_, s)| s).collect()
+    }
+}
+
+struct WorkerGuard<S> {
+    tracker: Arc<ListenerTracker<S>>,
+    conn_id: Option<u64>,
+}
+
+impl<S> Drop for WorkerGuard<S> {
+    fn drop(&mut self) {
+        if let Some(id) = self.conn_id.take() {
+            self.tracker.unregister(id);
+        }
+        self.tracker.worker_exit();
+    }
+}
+
+/// Serve native ZAP1 (`zap-v1`) Task & CRI RPC requests on a split reader/writer pair
+/// with reusable scratch buffers and zero idle timeout polling.
+fn serve_zap_io<R: Read, W: Write, S>(
+    reader: &mut R,
+    writer: &mut W,
     transport: &str,
     service: &TaskService,
+    tracker: &ListenerTracker<S>,
+    conn_id: Option<u64>,
 ) -> bool {
+    let mut rx_buf = Vec::with_capacity(512);
+    let mut tx_buf = Vec::with_capacity(512);
     loop {
         if service.runtime().is_shutdown() {
             return true;
         }
-        let (header, req) = match read_zap_request_frame(stream, transport) {
+        let (header, req) = match read_zap_request_frame_with_buf(reader, transport, &mut rx_buf) {
             Ok(Some(frame)) => frame,
             Ok(None) => return false,
             Err(e) => {
+                if service.runtime().is_shutdown() {
+                    return true;
+                }
                 if let Some(io_err) = e.downcast_ref::<io::Error>() {
                     if matches!(
                         io_err.kind(),
@@ -2769,47 +2964,120 @@ fn serve_zap_stream<S: Read + Write>(
                 return false;
             }
         };
+
+        // Temporarily detach this connection from the shutdown-abort table before
+        // dispatching `Shutdown` so the shutdown waker never closes our socket
+        // before we flush the `RpcCode::Ok` reply back to the caller.
+        let held = if header.opcode == ZapOpcode::Shutdown {
+            conn_id.and_then(|id| tracker.unregister(id))
+        } else {
+            None
+        };
+
         let resp = service.dispatch(req);
-        if let Err(e) =
-            write_zap_response_frame(stream, transport, header.opcode, header.request_id, &resp)
-        {
-            tracing::warn!("ZAP write error on {transport}: {e:#}");
-            return false;
-        }
+        let write_res = write_zap_response_frame_with_buf(
+            writer,
+            transport,
+            header.opcode,
+            header.request_id,
+            &resp,
+            &mut tx_buf,
+        );
+
         if service.runtime().is_shutdown() {
             return true;
+        }
+        if let (Some(id), Some(s)) = (conn_id, held) {
+            tracker.conns.lock().unwrap().insert(id, s);
+        }
+        if let Err(e) = write_res {
+            tracing::warn!("ZAP write error on {transport}: {e:#}");
+            return false;
         }
     }
 }
 
 /// Serve native ZAP1 (`zap-v1` / `zap+unix://`) Task & CRI RPC requests concurrently until `Shutdown`.
 ///
+/// Uses blocking `accept()` with an instant shutdown waker (~0% idle CPU, zero 10ms accept jitter).
 /// Connections sending non-ZAP1 frames are cleanly rejected and closed without crashing the server.
 pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
-    let _ = listener.set_nonblocking(true);
-    let mut workers = Vec::new();
+    let wake_path = listener
+        .local_addr()
+        .ok()
+        .and_then(|a| a.as_pathname().map(Path::to_path_buf));
+    let tracker = ListenerTracker::<UnixStream>::new();
+
+    if let Some(ref p) = wake_path {
+        let _ = listener.set_nonblocking(false);
+        let p_wake = p.clone();
+        let t_wake = Arc::clone(&tracker);
+        service.runtime().on_shutdown(move || {
+            let _ = UnixStream::connect(&p_wake);
+            for s in t_wake.drain_all() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        });
+    } else {
+        let _ = listener.set_nonblocking(true);
+        let t_wake = Arc::clone(&tracker);
+        service.runtime().on_shutdown(move || {
+            for s in t_wake.drain_all() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        });
+    }
+
     while !service.runtime().is_shutdown() {
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
+                if service.runtime().is_shutdown() {
+                    break;
+                }
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.set_read_timeout(None);
                 let svc = Arc::clone(&service);
-                workers.push(std::thread::spawn(move || {
-                    serve_zap_stream(&mut stream, ZAP_UNIX_TRANSPORT, &svc);
-                }));
+                let trk = Arc::clone(&tracker);
+                trk.worker_enter();
+                let spawn_res = std::thread::Builder::new()
+                    .name("hc-zap-unix".into())
+                    .spawn(move || {
+                    let conn_id = stream.try_clone().ok().map(|s| trk.register(s));
+                    let _guard = WorkerGuard {
+                        tracker: Arc::clone(&trk),
+                        conn_id,
+                    };
+                    let Ok(mut writer) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::with_capacity(ZAP_READ_BUF_CAP, stream);
+                    serve_zap_io(
+                        &mut reader,
+                        &mut writer,
+                        ZAP_UNIX_TRANSPORT,
+                        &svc,
+                        &trk,
+                        conn_id,
+                    );
+                });
+                if spawn_res.is_err() {
+                    tracker.worker_exit();
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
+                if service.runtime().is_shutdown() {
+                    break;
+                }
                 tracing::warn!("ZAP accept error: {e}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
-    for w in workers {
-        let _ = w.join();
-    }
+    tracker.wait_all_workers();
     Ok(())
 }
 
@@ -2818,25 +3086,72 @@ pub fn bind_tcp_socket(addr: &str) -> Result<TcpListener> {
     TcpListener::bind(addr).with_context(|| format!("binding ZAP TCP socket {addr}"))
 }
 
+fn tcp_wakeup_addr(local: SocketAddr) -> SocketAddr {
+    match local.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), local.port())
+        }
+        _ => local,
+    }
+}
+
 /// Serve native ZAP1 (`zap-v1` / `zap+tcp://`) Task & CRI RPC requests concurrently over
 /// mandatory TLS 1.3 + pure-PQ `MLKEM1024` until `Shutdown`.
 ///
+/// Uses blocking `accept()` with an instant shutdown waker (~0% idle CPU, zero 10ms accept jitter)
+/// and sets `TCP_NODELAY` unconditionally on every accepted connection.
 /// Plaintext TCP, TLS 1.2, hybrid, and classical key exchanges are rejected fail-closed.
 pub fn serve_zap_tcp_listener(
     listener: TcpListener,
     tls_config: Arc<ServerConfig>,
     service: Arc<TaskService>,
 ) -> Result<()> {
-    let _ = listener.set_nonblocking(true);
-    let mut workers = Vec::new();
+    let wake_addr = listener.local_addr().ok().map(tcp_wakeup_addr);
+    let tracker = ListenerTracker::<TcpStream>::new();
+
+    if let Some(addr) = wake_addr {
+        let _ = listener.set_nonblocking(false);
+        let t_wake = Arc::clone(&tracker);
+        service.runtime().on_shutdown(move || {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+            for s in t_wake.drain_all() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        });
+    } else {
+        let _ = listener.set_nonblocking(true);
+        let t_wake = Arc::clone(&tracker);
+        service.runtime().on_shutdown(move || {
+            for s in t_wake.drain_all() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        });
+    }
+
     while !service.runtime().is_shutdown() {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                if service.runtime().is_shutdown() {
+                    break;
+                }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
                 let svc = Arc::clone(&service);
                 let tls_cfg = Arc::clone(&tls_config);
-                workers.push(std::thread::spawn(move || {
+                let trk = Arc::clone(&tracker);
+                trk.worker_enter();
+                let spawn_res = std::thread::Builder::new()
+                    .name("hc-zap-tcp".into())
+                    .spawn(move || {
+                    let conn_id = stream.try_clone().ok().map(|s| trk.register(s));
+                    let _guard = WorkerGuard {
+                        tracker: Arc::clone(&trk),
+                        conn_id,
+                    };
+
                     let _ = stream.set_read_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(TLS_HANDSHAKE_TIMEOUT));
 
@@ -2857,36 +3172,91 @@ pub fn serve_zap_tcp_listener(
                         )
                     })();
                     if let Err(e) = handshake {
-                        tracing::warn!(
-                            "rejected ZAP TCP connection (PQ TLS 1.3 required): {e:#}"
-                        );
+                        if !svc.runtime().is_shutdown() {
+                            tracing::warn!(
+                                "rejected ZAP TCP connection (PQ TLS 1.3 required): {e:#}"
+                            );
+                        }
                         return;
                     }
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_read_timeout(None);
                     let _ = stream.set_write_timeout(None);
 
                     let mut tls_stream = StreamOwned::new(conn, stream);
-                    serve_zap_stream(&mut tls_stream, ZAP_TCP_TRANSPORT, &svc);
-                }));
+                    let mut rx_buf = Vec::with_capacity(512);
+                    let mut tx_buf = Vec::with_capacity(512);
+                    loop {
+                        if svc.runtime().is_shutdown() {
+                            break;
+                        }
+                        let (header, req) = match read_zap_request_frame_with_buf(
+                            &mut tls_stream,
+                            ZAP_TCP_TRANSPORT,
+                            &mut rx_buf,
+                        ) {
+                            Ok(Some(frame)) => frame,
+                            Ok(None) => break,
+                            Err(e) => {
+                                if !svc.runtime().is_shutdown() {
+                                    tracing::warn!(
+                                        "rejected invalid/non-ZAP frame on {ZAP_TCP_TRANSPORT} stream: {e:#}"
+                                    );
+                                }
+                                break;
+                            }
+                        };
+                        let held = if header.opcode == ZapOpcode::Shutdown {
+                            conn_id.and_then(|id| trk.unregister(id))
+                        } else {
+                            None
+                        };
+                        let resp = svc.dispatch(req);
+                        let write_res = write_zap_response_frame_with_buf(
+                            &mut tls_stream,
+                            ZAP_TCP_TRANSPORT,
+                            header.opcode,
+                            header.request_id,
+                            &resp,
+                            &mut tx_buf,
+                        );
+                        if svc.runtime().is_shutdown() {
+                            break;
+                        }
+                        if let (Some(id), Some(s)) = (conn_id, held) {
+                            trk.conns.lock().unwrap().insert(id, s);
+                        }
+                        if let Err(e) = write_res {
+                            tracing::warn!("ZAP write error on {ZAP_TCP_TRANSPORT}: {e:#}");
+                            break;
+                        }
+                    }
+                });
+                if spawn_res.is_err() {
+                    tracker.worker_exit();
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
+                if service.runtime().is_shutdown() {
+                    break;
+                }
                 tracing::warn!("ZAP TCP accept error: {e}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
-    for w in workers {
-        let _ = w.join();
-    }
+    tracker.wait_all_workers();
     Ok(())
 }
 
 /// Native ZAP1 (`zap-v1` / `zap+tcp://`) RPC client over mandatory TLS 1.3 + `MLKEM1024`.
 pub struct ZapTcpClient {
     stream: StreamOwned<ClientConnection, TcpStream>,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
     next_request_id: u32,
 }
 
@@ -2912,6 +3282,8 @@ impl ZapTcpClient {
 
         Ok(Self {
             stream: StreamOwned::new(conn, tcp),
+            tx_buf: Vec::with_capacity(512),
+            rx_buf: Vec::with_capacity(512),
             next_request_id: 1,
         })
     }
@@ -2928,9 +3300,19 @@ impl ZapTcpClient {
     pub fn call(&mut self, req: &TaskRpcRequest) -> Result<TaskRpcResponse> {
         let req_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        let req_header = write_zap_request_frame(&mut self.stream, ZAP_TCP_TRANSPORT, req_id, req)?;
-        let (resp_header, resp) = read_zap_response_frame(&mut self.stream, ZAP_TCP_TRANSPORT)?
-            .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP TCP socket before sending reply"))?;
+        let req_header = write_zap_request_frame_with_buf(
+            &mut self.stream,
+            ZAP_TCP_TRANSPORT,
+            req_id,
+            req,
+            &mut self.tx_buf,
+        )?;
+        let (resp_header, resp) = read_zap_response_frame_with_buf(
+            &mut self.stream,
+            ZAP_TCP_TRANSPORT,
+            &mut self.rx_buf,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP TCP socket before sending reply"))?;
         ensure!(
             resp_header.request_id == req_header.request_id,
             "ZAP response request_id mismatch: got {}, expected {}",
@@ -2949,16 +3331,25 @@ impl ZapTcpClient {
 
 /// Native ZAP1 (`zap-v1` / `zap+unix://`) RPC client for runtime control and integration testing.
 pub struct ZapUnixClient {
-    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
     next_request_id: u32,
 }
 
 impl ZapUnixClient {
     pub fn connect(path: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(path)
+        let writer = UnixStream::connect(path)
             .with_context(|| format!("connecting to ZAP socket {}", path.display()))?;
+        let reader_stream = writer
+            .try_clone()
+            .with_context(|| format!("cloning ZAP Unix stream {}", path.display()))?;
         Ok(Self {
-            stream,
+            reader: BufReader::with_capacity(ZAP_READ_BUF_CAP, reader_stream),
+            writer,
+            tx_buf: Vec::with_capacity(512),
+            rx_buf: Vec::with_capacity(512),
             next_request_id: 1,
         })
     }
@@ -2971,10 +3362,19 @@ impl ZapUnixClient {
     pub fn call(&mut self, req: &TaskRpcRequest) -> Result<TaskRpcResponse> {
         let req_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        let req_header =
-            write_zap_request_frame(&mut self.stream, ZAP_UNIX_TRANSPORT, req_id, req)?;
-        let (resp_header, resp) = read_zap_response_frame(&mut self.stream, ZAP_UNIX_TRANSPORT)?
-            .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP socket before sending reply"))?;
+        let req_header = write_zap_request_frame_with_buf(
+            &mut self.writer,
+            ZAP_UNIX_TRANSPORT,
+            req_id,
+            req,
+            &mut self.tx_buf,
+        )?;
+        let (resp_header, resp) = read_zap_response_frame_with_buf(
+            &mut self.reader,
+            ZAP_UNIX_TRANSPORT,
+            &mut self.rx_buf,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("runtime closed ZAP socket before sending reply"))?;
         ensure!(
             resp_header.request_id == req_header.request_id,
             "ZAP response request_id mismatch: got {}, expected {}",
@@ -3581,5 +3981,169 @@ mod tests {
             .unwrap();
         assert_eq!(shut_resp.code, RpcCode::Ok);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn zap_unix_and_pq_tcp_roundtrip_microbenchmark() {
+        use std::time::Instant;
+
+        fn pct(sorted: &[f64], p: f64) -> f64 {
+            let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
+            sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        };
+
+        // 1. zap+unix:// persistent RPC roundtrip
+        let unix_sock = tmp.path().join("bench-unix.sock");
+        let rt_u = Arc::new(RuntimeManager::simulated(cfg.clone()));
+        let svc_u = Arc::new(TaskService::with_state_dir(rt_u, tmp.path().join("u")));
+        let u_listener = bind_unix_socket(&unix_sock).unwrap();
+        let u_srv_svc = Arc::clone(&svc_u);
+        let u_srv = std::thread::spawn(move || serve_zap_unix_listener(u_listener, u_srv_svc).unwrap());
+
+        let mut u_client = ZapUnixClient::connect(&unix_sock).unwrap();
+        let req = TaskRpcRequest::CriVersion {
+            version: crate::cri::CRI_API_VERSION.into(),
+        };
+        for _ in 0..20 {
+            assert_eq!(u_client.call(&req).unwrap().code, RpcCode::Ok);
+        }
+        let n = 500usize;
+        let mut u_samples = Vec::with_capacity(n);
+        let t_all = Instant::now();
+        for _ in 0..n {
+            let t0 = Instant::now();
+            assert_eq!(u_client.call(&req).unwrap().code, RpcCode::Ok);
+            u_samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        let u_ops = n as f64 / t_all.elapsed().as_secs_f64();
+        u_samples.sort_by(|a, b| a.total_cmp(b));
+
+        // Fresh connect+RPC over zap+unix://
+        let m = 25usize;
+        let mut c_samples = Vec::with_capacity(m);
+        for _ in 0..m {
+            let t0 = Instant::now();
+            let mut c = ZapUnixClient::connect(&unix_sock).unwrap();
+            assert_eq!(c.call(&req).unwrap().code, RpcCode::Ok);
+            c_samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        c_samples.sort_by(|a, b| a.total_cmp(b));
+
+        assert_eq!(
+            u_client
+                .call(&TaskRpcRequest::Shutdown {
+                    id: String::new(),
+                    now: true,
+                })
+                .unwrap()
+                .code,
+            RpcCode::Ok
+        );
+        drop(u_client);
+        u_srv.join().unwrap();
+
+        // 2. zap+tcp:// (TLS 1.3 ML-KEM-1024) persistent RPC roundtrip
+        let (srv_tls, cli_tls, _) = make_test_tls_material();
+        let rt_t = Arc::new(RuntimeManager::simulated(cfg));
+        let svc_t = Arc::new(TaskService::with_state_dir(rt_t, tmp.path().join("t")));
+        let t_listener = bind_tcp_socket("127.0.0.1:0").unwrap();
+        let t_addr = t_listener.local_addr().unwrap().to_string();
+        let t_srv_svc = Arc::clone(&svc_t);
+        let t_srv = std::thread::spawn(move || {
+            serve_zap_tcp_listener(t_listener, srv_tls, t_srv_svc).unwrap()
+        });
+
+        let mut t_client = ZapTcpClient::connect(&t_addr, "localhost", cli_tls).unwrap();
+        for _ in 0..20 {
+            assert_eq!(t_client.call(&req).unwrap().code, RpcCode::Ok);
+        }
+        let mut t_samples = Vec::with_capacity(n);
+        let t_all = Instant::now();
+        for _ in 0..n {
+            let t0 = Instant::now();
+            assert_eq!(t_client.call(&req).unwrap().code, RpcCode::Ok);
+            t_samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        let t_ops = n as f64 / t_all.elapsed().as_secs_f64();
+        t_samples.sort_by(|a, b| a.total_cmp(b));
+
+        assert_eq!(
+            t_client
+                .call(&TaskRpcRequest::Shutdown {
+                    id: String::new(),
+                    now: true,
+                })
+                .unwrap()
+                .code,
+            RpcCode::Ok
+        );
+        drop(t_client);
+        t_srv.join().unwrap();
+
+        eprintln!(
+            "BENCH zap+unix rpc (n={n}): p50={:.2}us p95={:.2}us p99={:.2}us ops/s={:.0}",
+            pct(&u_samples, 50.0),
+            pct(&u_samples, 95.0),
+            pct(&u_samples, 99.0),
+            u_ops
+        );
+        eprintln!(
+            "BENCH zap+unix conn+rpc (n={m}): p50={:.2}us p95={:.2}us p99={:.2}us",
+            pct(&c_samples, 50.0),
+            pct(&c_samples, 95.0),
+            pct(&c_samples, 99.0),
+        );
+        eprintln!(
+            "BENCH zap+tcp MLKEM1024 rpc (n={n}): p50={:.2}us p95={:.2}us p99={:.2}us ops/s={:.0}",
+            pct(&t_samples, 50.0),
+            pct(&t_samples, 95.0),
+            pct(&t_samples, 99.0),
+            t_ops
+        );
+    }
+
+    #[test]
+    fn shutdown_wakes_idle_listener_and_idle_connected_client_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("idle-wake.sock");
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let svc = Arc::new(TaskService::with_state_dir(rt, tmp.path().join("s")));
+        let listener = bind_unix_socket(&sock).unwrap();
+        let srv_svc = Arc::clone(&svc);
+        let srv = std::thread::spawn(move || serve_zap_unix_listener(listener, srv_svc).unwrap());
+
+        // Keep an idle persistent client open on connection A while connection B shuts down.
+        let mut idle_client = ZapUnixClient::connect(&sock).unwrap();
+        assert_eq!(
+            idle_client.call(&TaskRpcRequest::Capabilities).unwrap().code,
+            RpcCode::Ok
+        );
+
+        let mut control_client = ZapUnixClient::connect(&sock).unwrap();
+        let t0 = std::time::Instant::now();
+        let resp = control_client
+            .call(&TaskRpcRequest::Shutdown {
+                id: String::new(),
+                now: true,
+            })
+            .unwrap();
+        assert_eq!(resp.code, RpcCode::Ok);
+        srv.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "shutdown should wake blocking listener & idle worker immediately, took {:?}",
+            t0.elapsed()
+        );
+        drop(idle_client);
+        drop(control_client);
     }
 }

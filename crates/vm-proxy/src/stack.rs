@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::io::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket};
@@ -66,12 +68,140 @@ pub enum StackCommand {
     DnsResponse { dst: IpEndpoint, payload: Vec<u8> },
 }
 
+/// Write side of the non-blocking wakeup pipe shared by [`StackSender`] clones.
+/// Closing the last clone delivers `POLLHUP` to [`WakeReader`] so the stack thread exits cleanly.
+struct WakeWriter {
+    fd: RawFd,
+    armed: Arc<AtomicBool>,
+}
+
+impl WakeWriter {
+    #[inline]
+    fn wake(&self) {
+        if !self.armed.swap(true, Ordering::AcqRel) {
+            let byte = [1u8; 1];
+            unsafe {
+                let _ = libc::write(self.fd, byte.as_ptr() as *const libc::c_void, 1);
+            }
+        }
+    }
+}
+
+impl Drop for WakeWriter {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// Read side of the non-blocking wakeup pipe owned by [`NetworkStack`].
+pub struct WakeReader {
+    fd: RawFd,
+    armed: Arc<AtomicBool>,
+}
+
+impl WakeReader {
+    fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    #[inline]
+    fn clear(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for WakeReader {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// Event-driven sender for [`StackCommand`] that immediately wakes [`NetworkStack`]'s `poll()` loop.
+#[derive(Clone)]
+pub struct StackSender {
+    tx: mpsc::UnboundedSender<StackCommand>,
+    wake: Option<Arc<WakeWriter>>,
+}
+
+impl StackSender {
+    /// Create a `(StackSender, Receiver, Option<WakeReader>)` channel with an OS wakeup pipe
+    /// so `NetworkStack` sleeps in kernel `poll()` with ~0% idle CPU and wakes in microseconds.
+    pub fn channel_with_waker() -> (Self, mpsc::UnboundedReceiver<StackCommand>, Option<WakeReader>)
+    {
+        let (tx, rx) = mpsc::unbounded_channel();
+        match create_wake_pipe() {
+            Ok((reader, writer)) => (
+                Self {
+                    tx,
+                    wake: Some(Arc::new(writer)),
+                },
+                rx,
+                Some(reader),
+            ),
+            Err(_) => (Self { tx, wake: None }, rx, None),
+        }
+    }
+
+    #[inline]
+    pub fn send(
+        &self,
+        cmd: StackCommand,
+    ) -> Result<(), mpsc::error::SendError<StackCommand>> {
+        self.tx.send(cmd)?;
+        if let Some(ref w) = self.wake {
+            w.wake();
+        }
+        Ok(())
+    }
+}
+
+impl From<mpsc::UnboundedSender<StackCommand>> for StackSender {
+    fn from(tx: mpsc::UnboundedSender<StackCommand>) -> Self {
+        Self { tx, wake: None }
+    }
+}
+
+fn create_wake_pipe() -> std::io::Result<(WakeReader, WakeWriter)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    Ok((
+        WakeReader {
+            fd: fds[0],
+            armed: Arc::clone(&armed),
+        },
+        WakeWriter {
+            fd: fds[1],
+            armed,
+        },
+    ))
+}
+
 /// The smoltcp-based network stack.
 ///
 /// Runs on a dedicated thread, polling the VZDevice and smoltcp interface.
 /// Communicates with the async proxy engine via channels.
 pub struct NetworkStack {
     device: VZDevice,
+    wake: Option<WakeReader>,
     iface: Interface,
     sockets: SocketSet<'static>,
     dns_handle: SocketHandle,
@@ -86,18 +216,31 @@ pub struct NetworkStack {
     recv_buf: Vec<u8>,
     /// Reusable scratch map for inspect_pending_frames.
     syn_scratch: HashMap<(Ipv4Address, u16), usize>,
+    /// Reusable scratch list of socket handles to avoid per-tick heap allocations.
+    scratch_handles: Vec<SocketHandle>,
     event_tx: mpsc::UnboundedSender<StackEvent>,
     cmd_rx: mpsc::UnboundedReceiver<StackCommand>,
 }
 
 impl NetworkStack {
+    #[cfg(test)]
     pub fn new(
         host_fd: RawFd,
         guest_cidr: GuestCidr,
         event_tx: mpsc::UnboundedSender<StackEvent>,
         cmd_rx: mpsc::UnboundedReceiver<StackCommand>,
     ) -> Self {
-        let mut device = VZDevice::new(host_fd);
+        Self::with_waker(host_fd, guest_cidr, event_tx, cmd_rx, None)
+    }
+
+    pub fn with_waker(
+        host_fd: RawFd,
+        guest_cidr: GuestCidr,
+        event_tx: mpsc::UnboundedSender<StackEvent>,
+        cmd_rx: mpsc::UnboundedReceiver<StackCommand>,
+        wake: Option<WakeReader>,
+    ) -> Self {
+        let mut device = VZDevice::with_wake_fd(host_fd, wake.as_ref().map(WakeReader::fd));
         let gateway_ip = guest_cidr.gateway_ip();
         let prefix_len = guest_cidr.prefix_len();
 
@@ -130,6 +273,7 @@ impl NetworkStack {
 
         NetworkStack {
             device,
+            wake,
             iface,
             sockets,
             dns_handle,
@@ -139,6 +283,7 @@ impl NetworkStack {
             closing: HashSet::new(),
             recv_buf: vec![0u8; TCP_RX_BUF_SIZE],
             syn_scratch: HashMap::new(),
+            scratch_handles: Vec::with_capacity(64),
             event_tx,
             cmd_rx,
         }
@@ -147,6 +292,11 @@ impl NetworkStack {
     /// Run the poll loop. Blocks the current thread.
     pub fn run(&mut self) {
         loop {
+            // Clear armed flag BEFORE draining commands so any concurrent send
+            // arriving after `try_recv()` sees `armed == false` and writes the wake pipe.
+            if let Some(ref w) = self.wake {
+                w.clear();
+            }
             if !self.process_commands() {
                 break;
             }
@@ -169,8 +319,13 @@ impl NetworkStack {
                 continue;
             }
 
-            let Some(timeout_ms) = next_wait_ms(self.iface.poll_delay(Self::now(), &self.sockets))
-            else {
+            let delay = self.iface.poll_delay(Self::now(), &self.sockets);
+            let timeout_ms = if self.wake.is_some() {
+                next_wait_ms_event_driven(delay)
+            } else {
+                next_wait_ms(delay)
+            };
+            let Some(timeout_ms) = timeout_ms else {
                 continue;
             };
 
@@ -220,6 +375,9 @@ impl NetworkStack {
     }
 
     fn inspect_pending_frames(&mut self) {
+        if !self.device.has_pending() {
+            return;
+        }
         // Count SYNs per destination. Multiple SYNs to the same IP:port
         // need separate listening sockets (one per connection).
         self.syn_scratch.clear();
@@ -227,6 +385,9 @@ impl NetworkStack {
             if let Some((dst_ip, dst_port)) = Self::parse_syn_dst(frame) {
                 *self.syn_scratch.entry((dst_ip, dst_port)).or_default() += 1;
             }
+        }
+        if self.syn_scratch.is_empty() {
+            return;
         }
 
         // Drain into a local vec to release &mut self borrow on syn_scratch
@@ -282,9 +443,15 @@ impl NetworkStack {
     }
 
     fn drain_pending_sends(&mut self) -> bool {
+        if self.pending_send.is_empty() {
+            return false;
+        }
         let mut progressed = false;
-        let handles: Vec<SocketHandle> = self.pending_send.keys().copied().collect();
-        for handle in handles {
+        self.scratch_handles.clear();
+        self.scratch_handles
+            .extend(self.pending_send.keys().copied());
+        for i in 0..self.scratch_handles.len() {
+            let handle = self.scratch_handles[i];
             if !self.connections.contains_key(&handle) && !self.closing.contains(&handle) {
                 self.pending_send.remove(&handle);
                 continue;
@@ -324,15 +491,20 @@ impl NetworkStack {
     }
 
     fn poll_tcp_sockets(&mut self) {
-        let handles: Vec<SocketHandle> = self
-            .listening
-            .values()
-            .flatten()
-            .copied()
-            .chain(self.connections.keys().copied())
-            .collect();
+        if self.listening.is_empty() && self.connections.is_empty() {
+            return;
+        }
+        self.scratch_handles.clear();
+        self.scratch_handles.extend(
+            self.listening
+                .values()
+                .flatten()
+                .copied()
+                .chain(self.connections.keys().copied()),
+        );
 
-        for handle in handles {
+        for i in 0..self.scratch_handles.len() {
+            let handle = self.scratch_handles[i];
             let socket = self.sockets.get_mut::<TcpSocket>(handle);
 
             // LISTEN → ESTABLISHED transition
@@ -420,6 +592,14 @@ fn next_wait_ms(delay: Option<smoltcp::time::Duration>) -> Option<i32> {
     }
 }
 
+fn next_wait_ms_event_driven(delay: Option<smoltcp::time::Duration>) -> Option<i32> {
+    match delay {
+        Some(d) if d.total_micros() == 0 => None,
+        Some(d) => Some((d.total_millis().min(i32::MAX as u64) as i32).max(1)),
+        None => Some(-1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +612,16 @@ mod tests {
             Some(1)
         );
         assert_eq!(next_wait_ms(None), Some(1));
+
+        assert_eq!(
+            next_wait_ms_event_driven(Some(smoltcp::time::Duration::ZERO)),
+            None
+        );
+        assert_eq!(
+            next_wait_ms_event_driven(Some(smoltcp::time::Duration::from_millis(200))),
+            Some(200)
+        );
+        assert_eq!(next_wait_ms_event_driven(None), Some(-1));
     }
 
     #[test]
@@ -535,6 +725,112 @@ mod tests {
         drop(cmd_tx);
         let _ = stack_thread.join();
         unsafe {
+            libc::close(host_fd);
+        }
+    }
+
+    #[test]
+    fn event_driven_wake_pipe_streams_without_polling() {
+        let (guest_fd, host_fd) = crate::create_socketpair().unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx, wake_reader) = StackSender::channel_with_waker();
+        assert!(wake_reader.is_some());
+        let cidr = GuestCidr::default();
+        let stack_cidr = cidr.clone();
+
+        let stack_thread = std::thread::spawn(move || {
+            let mut stack =
+                NetworkStack::with_waker(host_fd, stack_cidr, event_tx, cmd_rx, wake_reader);
+            stack.run();
+        });
+
+        let mut guest_dev = VZDevice::new(guest_fd);
+        let guest_mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        let guest_ip = cidr.guest_ip();
+        let remote_ip = Ipv4Address::new(93, 184, 216, 34);
+        let mut guest_iface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(guest_mac)),
+            &mut guest_dev,
+            NetworkStack::now(),
+        );
+        guest_iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::Ipv4(guest_ip), cidr.prefix_len()))
+                .unwrap();
+        });
+        guest_iface
+            .routes_mut()
+            .add_default_ipv4_route(cidr.gateway_ip())
+            .unwrap();
+
+        let mut guest_sockets = SocketSet::new(vec![]);
+        let mut client = TcpSocket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]),
+        );
+        client
+            .connect(
+                guest_iface.context(),
+                (IpAddress::Ipv4(remote_ip), 80),
+                49153,
+            )
+            .unwrap();
+        let client_handle = guest_sockets.add(client);
+
+        const TOTAL: usize = 512 * 1024;
+        let payload = vec![0x77u8; TOTAL];
+        let mut sent = false;
+        let mut received = 0usize;
+        let mut recv_buf = vec![0u8; 65536];
+        let start = std::time::Instant::now();
+
+        while received < TOTAL && start.elapsed() < std::time::Duration::from_secs(5) {
+            guest_dev.drain_recv();
+            guest_iface.poll(NetworkStack::now(), &mut guest_dev, &mut guest_sockets);
+
+            if !sent {
+                while let Ok(ev) = event_rx.try_recv() {
+                    if let StackEvent::NewConnection(conn) = ev {
+                        for chunk in payload.chunks(65536) {
+                            cmd_tx
+                                .send(StackCommand::Send {
+                                    id: conn.id,
+                                    payload: chunk.to_vec(),
+                                })
+                                .unwrap();
+                        }
+                        sent = true;
+                    }
+                }
+            }
+
+            let sock = guest_sockets.get_mut::<TcpSocket>(client_handle);
+            while sock.can_recv() {
+                match sock.recv_slice(&mut recv_buf) {
+                    Ok(n) if n > 0 => received += n,
+                    _ => break,
+                }
+            }
+
+            guest_iface.poll(NetworkStack::now(), &mut guest_dev, &mut guest_sockets);
+            if !guest_dev.has_pending() {
+                let _ = guest_dev.wait_readable(1);
+            }
+        }
+
+        assert_eq!(received, TOTAL);
+
+        // Dropping cmd_tx closes the wake pipe write end, waking the blocking poll loop immediately.
+        drop(cmd_tx);
+        let t_join = std::time::Instant::now();
+        stack_thread.join().unwrap();
+        assert!(
+            t_join.elapsed() < std::time::Duration::from_millis(250),
+            "event-driven stack thread took {:?} to exit after cmd_tx drop",
+            t_join.elapsed()
+        );
+        unsafe {
+            libc::close(guest_fd);
             libc::close(host_fd);
         }
     }

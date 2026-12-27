@@ -5,7 +5,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-use crate::stack::{ConnectionId, StackCommand};
+use crate::stack::{ConnectionId, StackCommand, StackSender};
 
 /// AsyncRead + AsyncWrite adapter over smoltcp channel-based data flow.
 ///
@@ -14,7 +14,7 @@ use crate::stack::{ConnectionId, StackCommand};
 pub struct ChannelStream {
     id: ConnectionId,
     data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cmd_tx: mpsc::UnboundedSender<StackCommand>,
+    cmd_tx: StackSender,
     read_buf: Vec<u8>,
     read_pos: usize,
 }
@@ -23,7 +23,7 @@ impl ChannelStream {
     pub fn new(
         id: ConnectionId,
         data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-        cmd_tx: mpsc::UnboundedSender<StackCommand>,
+        cmd_tx: StackSender,
     ) -> Self {
         ChannelStream {
             id,

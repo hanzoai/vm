@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 
 use lru::LruCache;
 use proxy::ProxyEngine;
-use stack::NetworkStack;
+use stack::{NetworkStack, StackSender};
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -120,13 +120,14 @@ pub fn start(host_fd: RawFd, config: ProxyConfig) -> anyhow::Result<ProxyHandle>
     )));
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx, wake_reader) = StackSender::channel_with_waker();
 
     let guest_cidr = config.guest_cidr;
     let stack_thread = std::thread::Builder::new()
         .name("vm-netstack".into())
         .spawn(move || {
-            let mut stack = NetworkStack::new(host_fd, guest_cidr, event_tx, cmd_rx);
+            let mut stack =
+                NetworkStack::with_waker(host_fd, guest_cidr, event_tx, cmd_rx, wake_reader);
             stack.run();
         })?;
 

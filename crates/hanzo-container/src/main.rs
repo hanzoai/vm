@@ -1,9 +1,8 @@
 //! `hanzo-container` CLI: native binary ZAP microVM runtime (`hanzo-vm`),
 //! HIP-1146 bundle validator, capabilities reporter, and benchmark runner.
 //!
-//! For containerd Runtime v2 auto-discovery (`runtime_type = "io.containerd.kvm.v2"`),
-//! install the discovery symlink:
-//! `ln -s /usr/local/bin/hanzo-container /usr/local/bin/containerd-shim-kvm-v2`
+//! Strictly 100% native binary ZAP (`zap-v1` over `zap+unix://`, `zap+vsock://`,
+//! and PQ TLS 1.3 `MLKEM1024` `zap+tcp://`).
 
 #![deny(unsafe_code)]
 
@@ -248,11 +247,13 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
 
         // Wait briefly for the listener socket to accept connections (not merely exist).
         let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        let mut wait_ms = 1u64;
         while Instant::now() < deadline {
             if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            wait_ms = (wait_ms * 2).min(10);
         }
     }
 
@@ -442,6 +443,17 @@ struct LatencyStats {
 }
 
 #[derive(Debug, Serialize)]
+struct MicroLatencyStats {
+    count: usize,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    min_us: f64,
+    max_us: f64,
+    ops_per_sec: f64,
+}
+
+#[derive(Debug, Serialize)]
 struct BenchmarkReport {
     runtime: String,
     version: String,
@@ -455,6 +467,9 @@ struct BenchmarkReport {
     measured_boot_sha384: LatencyStats,
     sealed_checkpoint_roundtrip: LatencyStats,
     simulated_pod_lifecycle: LatencyStats,
+    zap_unix_rpc_roundtrip: MicroLatencyStats,
+    zap_unix_connect_and_rpc: MicroLatencyStats,
+    vm_proto_frame_roundtrip: MicroLatencyStats,
     capabilities: hanzo_container::RuntimeCapabilities,
 }
 
@@ -558,6 +573,104 @@ fn run_benchmark(iterations: usize) -> Result<BenchmarkReport> {
         }
     }
 
+    // 4. Native ZAP1 Unix RPC roundtrip latency & throughput (persistent connection)
+    let rpc_iters = (iterations * 40).max(100);
+    let zap_sock = tmp.join("bench-zap.sock");
+    let zap_listener = bind_unix_socket(&zap_sock)?;
+    let bench_rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+        assets: assets.clone(),
+        digest_cache_path: None,
+        ..Default::default()
+    }));
+    let bench_svc = Arc::new(TaskService::with_state_dir(bench_rt, tmp.join("zap-state")));
+    let srv_svc = Arc::clone(&bench_svc);
+    let zap_server = std::thread::spawn(move || serve_zap_unix_listener(zap_listener, srv_svc));
+
+    let mut zap_client = ZapUnixClient::connect(&zap_sock)?;
+    let rpc_req = TaskRpcRequest::CriVersion {
+        version: hanzo_container::CRI_API_VERSION.into(),
+    };
+    for _ in 0..20 {
+        let _ = zap_client.call(&rpc_req)?;
+    }
+    let mut rpc_samples_us = Vec::with_capacity(rpc_iters);
+    let rpc_total_t0 = Instant::now();
+    for _ in 0..rpc_iters {
+        let t0 = Instant::now();
+        let resp = zap_client.call(&rpc_req)?;
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if resp.code != hanzo_container::RpcCode::Ok {
+            bail!("benchmark ZAP RPC failed: {:?}", resp.error);
+        }
+        rpc_samples_us.push(elapsed_us);
+    }
+    let rpc_total_secs = rpc_total_t0.elapsed().as_secs_f64();
+
+    // 5. Native ZAP1 Unix fresh connect + accept + single RPC latency
+    let mut conn_samples_us = Vec::with_capacity(iterations);
+    let conn_total_t0 = Instant::now();
+    for i in 0..(warmups + iterations) {
+        let t0 = Instant::now();
+        let mut c = ZapUnixClient::connect(&zap_sock)?;
+        let resp = c.call(&rpc_req)?;
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if resp.code != hanzo_container::RpcCode::Ok {
+            bail!("benchmark ZAP connect+RPC failed: {:?}", resp.error);
+        }
+        if i >= warmups {
+            conn_samples_us.push(elapsed_us);
+        }
+    }
+    let conn_total_secs = conn_total_t0.elapsed().as_secs_f64();
+
+    let _ = zap_client.call(&TaskRpcRequest::Shutdown {
+        id: String::new(),
+        now: true,
+    });
+    drop(zap_client);
+    let _ = zap_server.join();
+
+    // 6. vm-proto ZAP1 frame write+read roundtrip over Unix socketpair
+    let (mut sock_a, mut sock_b) = std::os::unix::net::UnixStream::pair()?;
+    let frame_payload = [0xABu8; 256];
+    let frame_iters = rpc_iters;
+    let echo = std::thread::spawn(move || {
+        while let Ok(Some((mt, flags, req_id, data))) =
+            vm_proto::frame::read_zap_frame(&mut sock_b, vm_proto::frame::MAX_FRAME)
+        {
+            if vm_proto::frame::write_zap_frame(&mut sock_b, mt, flags, req_id, &data).is_err() {
+                break;
+            }
+        }
+    });
+    for _ in 0..20 {
+        vm_proto::frame::write_zap_frame(
+            &mut sock_a,
+            vm_proto::frame::STDOUT,
+            0,
+            1,
+            &frame_payload,
+        )?;
+        let _ = vm_proto::frame::read_zap_frame(&mut sock_a, vm_proto::frame::MAX_FRAME)?;
+    }
+    let mut frame_samples_us = Vec::with_capacity(frame_iters);
+    let frame_total_t0 = Instant::now();
+    for seq in 0..frame_iters {
+        let t0 = Instant::now();
+        vm_proto::frame::write_zap_frame(
+            &mut sock_a,
+            vm_proto::frame::STDOUT,
+            0,
+            seq as u32,
+            &frame_payload,
+        )?;
+        let _ = vm_proto::frame::read_zap_frame(&mut sock_a, vm_proto::frame::MAX_FRAME)?;
+        frame_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let frame_total_secs = frame_total_t0.elapsed().as_secs_f64();
+    drop(sock_a);
+    let _ = echo.join();
+
     let _ = std::fs::remove_dir_all(&tmp);
 
     Ok(BenchmarkReport {
@@ -573,6 +686,9 @@ fn run_benchmark(iterations: usize) -> Result<BenchmarkReport> {
         measured_boot_sha384: summarize_ms(&measure_samples),
         sealed_checkpoint_roundtrip: summarize_ms(&ckpt_samples),
         simulated_pod_lifecycle: summarize_ms(&lifecycle_samples),
+        zap_unix_rpc_roundtrip: summarize_us(&rpc_samples_us, rpc_total_secs),
+        zap_unix_connect_and_rpc: summarize_us(&conn_samples_us, conn_total_secs),
+        vm_proto_frame_roundtrip: summarize_us(&frame_samples_us, frame_total_secs),
         capabilities: caps,
     })
 }
@@ -639,6 +755,25 @@ fn summarize_ms(samples: &[f64]) -> LatencyStats {
         p99_ms: nearest_rank(&sorted, 99.0),
         min_ms: *sorted.first().unwrap_or(&0.0),
         max_ms: *sorted.last().unwrap_or(&0.0),
+    }
+}
+
+fn summarize_us(samples: &[f64], total_secs: f64) -> MicroLatencyStats {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let ops_per_sec = if total_secs > 0.0 {
+        sorted.len() as f64 / total_secs
+    } else {
+        0.0
+    };
+    MicroLatencyStats {
+        count: sorted.len(),
+        p50_us: nearest_rank(&sorted, 50.0),
+        p95_us: nearest_rank(&sorted, 95.0),
+        p99_us: nearest_rank(&sorted, 99.0),
+        min_us: *sorted.first().unwrap_or(&0.0),
+        max_us: *sorted.last().unwrap_or(&0.0),
+        ops_per_sec,
     }
 }
 

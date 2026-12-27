@@ -3,12 +3,11 @@ use std::time::{Duration, Instant};
 
 use simple_dns::{Packet, PacketFlag};
 use smoltcp::wire::IpEndpoint;
-use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::config::ProxyConfig;
 use crate::reach;
-use crate::stack::StackCommand;
+use crate::stack::{StackCommand, StackSender};
 use crate::AllowedIps;
 
 /// Handle a DNS query from the guest.
@@ -19,7 +18,7 @@ use crate::AllowedIps;
 pub async fn handle_dns_query(
     src: IpEndpoint,
     payload: Vec<u8>,
-    cmd_tx: mpsc::UnboundedSender<StackCommand>,
+    cmd_tx: StackSender,
     config: &ProxyConfig,
     allowed_ips: &AllowedIps,
 ) {

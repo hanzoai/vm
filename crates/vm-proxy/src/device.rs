@@ -5,6 +5,7 @@ use smoltcp::phy::{self, Checksum, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
 const MTU: usize = 1514; // 14-byte Ethernet header + 1500-byte IP payload
+const TX_STACK_BUF: usize = 2048;
 const MAX_PENDING_FRAMES: usize = 256;
 
 /// smoltcp Device backed by a Unix datagram socketpair fd.
@@ -14,15 +15,22 @@ const MAX_PENDING_FRAMES: usize = 256;
 /// giving us raw L2 Ethernet frames from/to the guest.
 pub struct VZDevice {
     fd: RawFd,
+    wake_fd: Option<RawFd>,
     recv_buf: Vec<u8>,
     /// Frames pre-read by `drain_recv()`, waiting to be consumed by smoltcp.
     pending_rx: VecDeque<Vec<u8>>,
 }
 
 impl VZDevice {
+    #[cfg(test)]
     pub fn new(fd: RawFd) -> Self {
+        Self::with_wake_fd(fd, None)
+    }
+
+    pub fn with_wake_fd(fd: RawFd, wake_fd: Option<RawFd>) -> Self {
         VZDevice {
             fd,
+            wake_fd,
             recv_buf: vec![0u8; MTU + 64], // slack for oversized frames
             pending_rx: VecDeque::new(),
         }
@@ -80,20 +88,45 @@ impl VZDevice {
     }
 
     pub fn wait_readable(&self, timeout_ms: i32) -> bool {
-        let mut pfd = libc::pollfd {
-            fd: self.fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if self.wake_fd.is_some() { 2 } else { 1 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             return err.kind() == std::io::ErrorKind::Interrupted;
         }
-        if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        if let Some(wfd) = self.wake_fd {
+            if pfds[1].revents & libc::POLLIN != 0 {
+                let mut drain = [0u8; 64];
+                loop {
+                    let n = unsafe {
+                        libc::read(
+                            wfd,
+                            drain.as_mut_ptr() as *mut libc::c_void,
+                            drain.len(),
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
             return false;
         }
-        if pfd.revents & libc::POLLHUP != 0 && pfd.revents & libc::POLLIN == 0 {
+        if pfds[0].revents & libc::POLLHUP != 0 && pfds[0].revents & libc::POLLIN == 0 {
             return false;
         }
         true
@@ -122,20 +155,38 @@ impl phy::TxToken for VZTxToken {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buffer = vec![0u8; len];
-        let result = f(&mut buffer);
-        let sent = unsafe {
-            libc::send(
-                self.fd,
-                buffer.as_ptr() as *const libc::c_void,
-                buffer.len(),
-                0,
-            )
-        };
-        if sent < 0 {
-            tracing::debug!("TX {len} bytes failed: sent={sent}");
+        if len <= TX_STACK_BUF {
+            let mut stack_buf = [0u8; TX_STACK_BUF];
+            let slice = &mut stack_buf[..len];
+            let result = f(slice);
+            let sent = unsafe {
+                libc::send(
+                    self.fd,
+                    slice.as_ptr() as *const libc::c_void,
+                    slice.len(),
+                    0,
+                )
+            };
+            if sent < 0 {
+                tracing::debug!("TX {len} bytes failed: sent={sent}");
+            }
+            result
+        } else {
+            let mut buffer = vec![0u8; len];
+            let result = f(&mut buffer);
+            let sent = unsafe {
+                libc::send(
+                    self.fd,
+                    buffer.as_ptr() as *const libc::c_void,
+                    buffer.len(),
+                    0,
+                )
+            };
+            if sent < 0 {
+                tracing::debug!("TX {len} bytes failed: sent={sent}");
+            }
+            result
         }
-        result
     }
 }
 

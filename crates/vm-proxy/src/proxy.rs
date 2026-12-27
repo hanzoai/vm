@@ -12,7 +12,7 @@ use crate::config::ProxyConfig;
 use crate::dns;
 use crate::reach;
 use crate::secrets::SecretResolver;
-use crate::stack::{ConnectionId, StackCommand, StackEvent, TcpConnection};
+use crate::stack::{ConnectionId, StackCommand, StackEvent, StackSender, TcpConnection};
 use crate::stream::ChannelStream;
 use crate::substitute::RequestStream;
 use crate::tls::CertificateAuthority;
@@ -21,6 +21,14 @@ use crate::AllowedIps;
 /// How often a live relay re-resolves its secrets, so a rotation reaches a
 /// long-lived connection without waiting for it to reconnect.
 const SECRET_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Connect to a TCP upstream with `TCP_NODELAY` enabled unconditionally to avoid
+/// 40ms Nagle / delayed-ACK stalls on small RPC and TLS handshake packets.
+async fn connect_tcp_nodelay(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
 
 /// The async proxy engine.
 ///
@@ -33,7 +41,7 @@ const SECRET_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_s
 pub struct ProxyEngine {
     config: Arc<ProxyConfig>,
     event_rx: mpsc::UnboundedReceiver<StackEvent>,
-    cmd_tx: mpsc::UnboundedSender<StackCommand>,
+    cmd_tx: StackSender,
     connections: HashMap<ConnectionId, mpsc::UnboundedSender<Vec<u8>>>,
     secrets: Arc<SecretResolver>,
     ca: Arc<tokio::sync::Mutex<CertificateAuthority>>,
@@ -45,7 +53,7 @@ impl ProxyEngine {
     pub fn new(
         config: ProxyConfig,
         event_rx: mpsc::UnboundedReceiver<StackEvent>,
-        cmd_tx: mpsc::UnboundedSender<StackCommand>,
+        cmd_tx: StackSender,
         ca: CertificateAuthority,
         placeholders: HashMap<String, String>,
         allowed_ips: AllowedIps,
@@ -117,7 +125,7 @@ impl ProxyEngine {
                 conn.id,
                 conn.dst,
                 data_rx,
-                cmd_tx,
+                cmd_tx.into(),
                 &config,
                 ca,
                 secrets,
@@ -138,7 +146,7 @@ async fn handle_connection(
     id: ConnectionId,
     dst: SocketAddr,
     mut data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cmd_tx: mpsc::UnboundedSender<StackCommand>,
+    cmd_tx: StackSender,
     config: &ProxyConfig,
     ca: Arc<tokio::sync::Mutex<CertificateAuthority>>,
     secrets: Arc<SecretResolver>,
@@ -155,7 +163,7 @@ async fn handle_connection(
                 svc.domain,
                 svc.upstream
             );
-            let upstream = match TcpStream::connect(svc.upstream).await {
+            let upstream = match connect_tcp_nodelay(svc.upstream).await {
                 Ok(stream) => stream,
                 Err(e) => {
                     let _ = cmd_tx.send(StackCommand::Close { id });
@@ -179,7 +187,7 @@ async fn handle_connection(
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 host_port,
             );
-            let upstream = TcpStream::connect(local_dst).await?;
+            let upstream = connect_tcp_nodelay(local_dst).await?;
             let (mut upstream_rd, mut upstream_wr) = upstream.into_split();
             return blind_relay(id, &mut upstream_rd, &mut upstream_wr, data_rx, cmd_tx).await;
         }
@@ -298,7 +306,7 @@ async fn handle_connection(
 
         // Blind tunnel: forward the buffered data and relay the rest
         debug!("blind tunnel to {dst}");
-        let upstream = TcpStream::connect(dst).await?;
+        let upstream = connect_tcp_nodelay(dst).await?;
         let (mut upstream_rd, mut upstream_wr) = upstream.into_split();
 
         // Send the buffered TLS data
@@ -309,7 +317,7 @@ async fn handle_connection(
 
     // Non-TLS: blind tunnel
     debug!("TCP tunnel to {dst}");
-    let upstream = TcpStream::connect(dst).await?;
+    let upstream = connect_tcp_nodelay(dst).await?;
     let (mut upstream_rd, mut upstream_wr) = upstream.into_split();
 
     blind_relay(id, &mut upstream_rd, &mut upstream_wr, data_rx, cmd_tx).await
@@ -321,7 +329,7 @@ async fn blind_relay(
     upstream_rd: &mut tokio::net::tcp::OwnedReadHalf,
     upstream_wr: &mut tokio::net::tcp::OwnedWriteHalf,
     mut data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cmd_tx: mpsc::UnboundedSender<StackCommand>,
+    cmd_tx: StackSender,
 ) -> anyhow::Result<()> {
     let cmd_tx_clone = cmd_tx.clone();
     let upstream_to_guest = async {
@@ -369,7 +377,7 @@ async fn handle_mitm(
     domain: String,
     first_chunk: Vec<u8>,
     data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cmd_tx: mpsc::UnboundedSender<StackCommand>,
+    cmd_tx: StackSender,
     ca: Arc<tokio::sync::Mutex<CertificateAuthority>>,
     secrets: Arc<SecretResolver>,
     substitutions: Vec<(String, String)>,
@@ -387,7 +395,7 @@ async fn handle_mitm(
     let guest_tls = acceptor.accept(guest_stream).await?;
 
     // Upstream: BoringSSL — Chrome's TLS fingerprint passes Cloudflare
-    let upstream_tcp = TcpStream::connect(dst).await?;
+    let upstream_tcp = connect_tcp_nodelay(dst).await?;
     let upstream_tls = tokio_boring::connect(upstream_ssl.configure()?, &domain, upstream_tcp)
         .await
         .map_err(|e| anyhow::anyhow!("BoringSSL connect to {domain}: {e}"))?;
@@ -591,7 +599,7 @@ mod tests {
                 id,
                 dst,
                 data_rx,
-                cmd_tx,
+                cmd_tx.into(),
                 &config,
                 ca,
                 secrets,
@@ -635,7 +643,7 @@ mod tests {
                 ConnectionId::dummy(),
                 local,
                 data_rx,
-                cmd_tx,
+                cmd_tx.into(),
                 &config,
                 ca,
                 secrets,
@@ -692,7 +700,7 @@ mod tests {
                 id,
                 dst,
                 data_rx,
-                cmd_tx,
+                cmd_tx.into(),
                 &config,
                 ca,
                 secrets,
@@ -754,7 +762,7 @@ mod tests {
                 id,
                 dst,
                 data_rx,
-                cmd_tx,
+                cmd_tx.into(),
                 &config,
                 ca,
                 secrets,
@@ -815,7 +823,7 @@ mod tests {
                 id,
                 dst,
                 data_rx,
-                cmd_tx,
+                cmd_tx.into(),
                 &config,
                 ca,
                 secrets,
