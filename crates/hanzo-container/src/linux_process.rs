@@ -586,14 +586,20 @@ impl MicroVmInstance for LinuxSandboxInstance {
         // Isolate container environment: clear host env and pass only container env.
         cmd.env_clear();
         let mut has_path = false;
+        let mut has_home = false;
         for (k, v) in &process.env {
             if k == "PATH" {
                 has_path = true;
+            } else if k == "HOME" {
+                has_home = true;
             }
             cmd.env(k, v);
         }
         if !has_path {
             cmd.env("PATH", HOST_SAFE_PATH);
+        }
+        if !has_home {
+            cmd.env("HOME", default_home_for_user(rootfs, process.user.uid));
         }
 
         if !stdio.stdin.is_empty() {
@@ -704,6 +710,35 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 }
 
+fn default_home_for_user(rootfs: &Path, uid: u32) -> String {
+    if let Ok(passwd) = fs::read_to_string(rootfs.join("etc/passwd")) {
+        for line in passwd.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split(':');
+            let _name = fields.next();
+            let _pw = fields.next();
+            let entry_uid = fields.next();
+            let _gid = fields.next();
+            let _gecos = fields.next();
+            let home = fields.next();
+            if entry_uid.and_then(|s| s.parse::<u32>().ok()) == Some(uid) {
+                if let Some(dir) = home.filter(|d| !d.is_empty()) {
+                    return dir.to_string();
+                }
+                break;
+            }
+        }
+    }
+    if uid == 0 {
+        "/root".to_string()
+    } else {
+        "/".to_string()
+    }
+}
+
 fn format_user_spec(user: &crate::oci::OciUser) -> (String, String, String) {
     let groups = if user.additional_gids.is_empty() {
         "-".to_string()
@@ -767,6 +802,26 @@ mod tests {
             format_user_spec(&non_root),
             ("1000".into(), "1000".into(), "995,44".into())
         );
+    }
+
+    #[test]
+    fn resolves_default_home_from_passwd_and_uid_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(default_home_for_user(tmp.path(), 0), "/root");
+        assert_eq!(default_home_for_user(tmp.path(), 1000), "/");
+
+        let etc = tmp.path().join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(
+            etc.join("passwd"),
+            "# comment\nroot:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\nempty:x:2000:2000:::/bin/false\n",
+        )
+        .unwrap();
+
+        assert_eq!(default_home_for_user(tmp.path(), 0), "/root");
+        assert_eq!(default_home_for_user(tmp.path(), 1000), "/home/app");
+        assert_eq!(default_home_for_user(tmp.path(), 2000), "/");
+        assert_eq!(default_home_for_user(tmp.path(), 65532), "/");
     }
 
     #[test]
