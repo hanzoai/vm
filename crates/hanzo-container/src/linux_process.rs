@@ -44,6 +44,8 @@ HC_BIN="$7"
 READONLY_ROOTFS="$8"
 NMOUNTS="$9"
 shift 9
+IMAGE_HOME="$1"
+shift
 
 mkdir_0755() {
   _dir="$1"
@@ -70,6 +72,41 @@ chmod 0755 "$ROOTFS" 2>/dev/null || true
 mkdir -p -m 0755 "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/tmp" "$ROOTFS/etc"
 chmod 0755 "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/etc" 2>/dev/null || true
 chmod 1777 "$ROOTFS/tmp" 2>/dev/null || true
+# Set ownership only on image directories, before attaching any volumes.
+# A mount or its children belong to the volume owner, including writable PVCs.
+own_image_dir() {
+  _dir="$1"
+  shift
+  case "$_dir" in
+    ""|/|/root|/bin|/sbin|/usr|/etc|/lib|/lib64|/proc|/sys|/dev|/boot|/tmp|/var|/run) return 0 ;;
+  esac
+  _left="$NMOUNTS"
+  while [ "$_left" -gt 0 ]; do
+    if [ "$2" = "/" ]; then return 0; fi
+    case "$_dir" in "$2"|"$2"/*) return 0 ;; esac
+    shift 3
+    _left=$((_left - 1))
+  done
+  _target="$ROOTFS$_dir"
+  if [ -d "$_target" ] && [ ! -L "$_target" ] && [ "$(stat -c '%u' "$_target" 2>/dev/null)" = "0" ]; then
+    chown -h "${UID_VAL}:${GID_VAL}" "$_target" 2>/dev/null || true
+  fi
+}
+
+if [ -z "$CWD" ]; then
+  CWD="/"
+fi
+if [ "$CWD" != "/" ] && [ ! -d "${ROOTFS}${CWD}" ]; then
+  mkdir_0755 "${ROOTFS}${CWD}" 2>/dev/null || CWD="/"
+fi
+
+if [ "$READONLY_ROOTFS" != "1" ] && [ "$UID_VAL" != "0" ]; then
+  own_image_dir "$CWD" "$@"
+  if [ "$IMAGE_HOME" != "$CWD" ]; then
+    own_image_dir "$IMAGE_HOME" "$@"
+  fi
+fi
+
 mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
 mount -t sysfs -o ro,nosuid,noexec,nodev sysfs "$ROOTFS/sys" 2>/dev/null || true
 
@@ -123,34 +160,6 @@ while [ "$i" -lt "$NMOUNTS" ]; do
   fi
   i=$((i + 1))
 done
-
-if [ -z "$CWD" ]; then
-  CWD="/"
-fi
-if [ "$CWD" != "/" ] && [ ! -d "${ROOTFS}${CWD}" ]; then
-  mkdir_0755 "${ROOTFS}${CWD}" 2>/dev/null || CWD="/"
-fi
-
-if [ "$READONLY_ROOTFS" != "1" ] && [ "$UID_VAL" != "0" ]; then
-  case "$CWD" in
-    /|/root|/bin|/sbin|/usr|/etc|/lib|/lib64|/proc|/sys|/dev|/boot|/tmp|/var|/run) ;;
-    *)
-      if [ -d "${ROOTFS}${CWD}" ] && [ ! -L "${ROOTFS}${CWD}" ] && [ "$(stat -c '%u' "${ROOTFS}${CWD}" 2>/dev/null || echo 0)" = "0" ]; then
-        chown "${UID_VAL}:${GID_VAL}" "${ROOTFS}${CWD}" 2>/dev/null || true
-      fi
-      ;;
-  esac
-  if [ -n "${HOME:-}" ]; then
-    case "$HOME" in
-      /|/root|/bin|/sbin|/usr|/etc|/lib|/lib64|/proc|/sys|/dev|/boot|/tmp|/var|/run) ;;
-      *)
-        if [ -d "${ROOTFS}${HOME}" ] && [ ! -L "${ROOTFS}${HOME}" ] && [ "$(stat -c '%u' "${ROOTFS}${HOME}" 2>/dev/null || echo 0)" = "0" ]; then
-          chown -Rh "${UID_VAL}:${GID_VAL}" "${ROOTFS}${HOME}" 2>/dev/null || chown -R "${UID_VAL}:${GID_VAL}" "${ROOTFS}${HOME}" 2>/dev/null || true
-        fi
-        ;;
-    esac
-  fi
-fi
 
 UNSHARE_BIN="$(command -v unshare)"
 CHROOT_BIN="$(command -v chroot || true)"
@@ -610,6 +619,11 @@ impl MicroVmInstance for LinuxSandboxInstance {
         } else {
             resolve_path_in_rootfs(rootfs, &process.cwd)?.1
         };
+        let home = process
+            .env
+            .get("HOME")
+            .cloned()
+            .unwrap_or_else(|| default_home_for_user(rootfs, process.user.uid));
         cmd.args([
             "--mount",
             "--pid",
@@ -629,7 +643,8 @@ impl MicroVmInstance for LinuxSandboxInstance {
         .arg(groups_arg)
         .arg(&hc_bin)
         .arg(if process.readonly_rootfs { "1" } else { "0" })
-        .arg(process.mounts.len().to_string());
+        .arg(process.mounts.len().to_string())
+        .arg(image_home(rootfs, &home));
 
         for m in &process.mounts {
             append_mount_args(&mut cmd, rootfs, m)?;
@@ -637,23 +652,10 @@ impl MicroVmInstance for LinuxSandboxInstance {
         cmd.args(&process.args);
 
         // Isolate container environment: clear host env and pass only container env.
-        cmd.env_clear();
-        let mut has_path = false;
-        let mut has_home = false;
-        for (k, v) in &process.env {
-            if k == "PATH" {
-                has_path = true;
-            } else if k == "HOME" {
-                has_home = true;
-            }
-            cmd.env(k, v);
-        }
-        if !has_path {
-            cmd.env("PATH", HOST_SAFE_PATH);
-        }
-        if !has_home {
-            cmd.env("HOME", default_home_for_user(rootfs, process.user.uid));
-        }
+        cmd.env_clear()
+            .env("PATH", HOST_SAFE_PATH)
+            .env("HOME", home)
+            .envs(&process.env);
 
         if !stdio.stdin.is_empty() {
             if let Ok(in_file) = OpenOptions::new().read(true).open(&stdio.stdin) {
@@ -760,6 +762,16 @@ impl MicroVmInstance for LinuxSandboxInstance {
             })?;
 
         Ok(Arc::new(LinuxProcessHandle { pid, exit_state }))
+    }
+}
+
+// Pass HOME through to the process unchanged. Only a canonical absolute
+// image path can be used for ownership changes during bootstrap.
+fn image_home<'a>(rootfs: &Path, home: &'a str) -> &'a str {
+    if home.starts_with('/') && resolve_path_in_rootfs(rootfs, home).is_ok_and(|(_, p)| p == home) {
+        home
+    } else {
+        ""
     }
 }
 
@@ -1012,31 +1024,62 @@ mod tests {
         assert!(CONTAINER_BOOTSTRAP_SH.contains("[ -L \"$TARGET\" ] && [ ! -e \"$TARGET\" ]"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn bootstrap_script_repairs_root_owned_cwd_and_home_for_non_root_writable_rootfs() {
-        assert!(CONTAINER_BOOTSTRAP_SH.contains("READONLY_ROOTFS=\"$8\""));
-        assert!(CONTAINER_BOOTSTRAP_SH.contains("NMOUNTS=\"$9\""));
-        assert!(CONTAINER_BOOTSTRAP_SH.contains("shift 9"));
-        assert!(
-            CONTAINER_BOOTSTRAP_SH
-                .contains("if [ \"$READONLY_ROOTFS\" != \"1\" ] && [ \"$UID_VAL\" != \"0\" ]; then")
+    fn bootstrap_owns_only_image_directories_before_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["var/lib/datastore", "run/keys/client", "work", "home/app"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let (setup, mounts) = CONTAINER_BOOTSTRAP_SH.split_once("mount -t proc").unwrap();
+        assert!(!mounts.contains("chown"));
+        let script = format!("stat() {{ echo 0; }}\nchown() {{ printf '%s\\n' \"$*\"; }}\n{setup}");
+        let run = |cwd: &str, home: &str, uid: &str, readonly: &str| {
+            let out = Command::new("sh")
+                .args(["-eu", "-c", &script, "--"])
+                .arg(root)
+                .args([cwd, "", uid, "1000", "-", "", readonly, "2", home])
+                .args([
+                    "/pvc",
+                    "/var/lib/datastore",
+                    "0",
+                    "/secret",
+                    "/run/keys",
+                    "1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(
+            run("/run/keys/client", "/var/lib/datastore", "1000", "0"),
+            ""
         );
-        assert!(
-            CONTAINER_BOOTSTRAP_SH
-                .contains("stat -c '%u' \"${ROOTFS}${CWD}\"")
+        assert_eq!(run("/var/lib/datastore", "/run/keys", "1000", "0"), "");
+        assert_eq!(run("/work", "/home/app", "0", "0"), "");
+        assert_eq!(run("/work", "/home/app", "1000", "1"), "");
+        let path = root.display();
+        assert_eq!(
+            run("/work", "/home/app", "1000", "0"),
+            format!("-h 1000:1000 {path}/work\n-h 1000:1000 {path}/home/app\n"),
         );
-        assert!(
-            CONTAINER_BOOTSTRAP_SH
-                .contains("chown \"${UID_VAL}:${GID_VAL}\" \"${ROOTFS}${CWD}\"")
-        );
-        assert!(
-            CONTAINER_BOOTSTRAP_SH
-                .contains("stat -c '%u' \"${ROOTFS}${HOME}\"")
-        );
-        assert!(
-            CONTAINER_BOOTSTRAP_SH
-                .contains("chown -Rh \"${UID_VAL}:${GID_VAL}\" \"${ROOTFS}${HOME}\"")
-        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_home_ignores_aliases_and_relative_paths() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/var/lib", root.path().join("link")).unwrap();
+        assert_eq!(image_home(root.path(), "/home/app"), "/home/app");
+        for home in ["", "relative", "/link/data", "/home/../etc", "/../tmp"] {
+            assert_eq!(image_home(root.path(), home), "");
+        }
     }
 
     #[test]
