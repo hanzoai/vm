@@ -318,4 +318,28 @@ fn cli_serve_listen_without_tls_certs_fails_closed() {
         stderr.contains("--tls-cert") && stderr.contains("ML-KEM-1024"),
         "unexpected stderr: {stderr}"
     );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cert = tmp.path().join("srv.crt");
+    let key = tmp.path().join("srv.key");
+    std::fs::write(&cert, "dummy").unwrap();
+    std::fs::write(&key, "dummy").unwrap();
+    let no_ca_out = Command::new(bin())
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--tls-cert",
+            cert.to_str().unwrap(),
+            "--tls-key",
+            key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_ca_out.status.success());
+    let no_ca_stderr = String::from_utf8_lossy(&no_ca_out.stderr);
+    assert!(
+        no_ca_stderr.contains("--tls-client-ca") && no_ca_stderr.contains("ML-KEM-1024"),
+        "unexpected stderr without --tls-client-ca: {no_ca_stderr}"
+    );
 }

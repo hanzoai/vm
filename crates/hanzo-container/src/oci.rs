@@ -456,6 +456,9 @@ pub struct ProcessPlan {
     /// Unpacked OCI bundle rootfs directory for workload containers (omitted for sandbox pause).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<PathBuf>,
+    /// Whether the container rootfs is configured read-only (`root.readonly`).
+    #[serde(default)]
+    pub readonly_rootfs: bool,
     /// Validated bind/virtio-fs mounts attached to this workload container.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<SharedMount>,
@@ -590,6 +593,7 @@ impl VmPlan {
         )?;
         if role == ContainerRole::Workload {
             process.rootfs = Some(mounts.rootfs.path.clone());
+            process.readonly_rootfs = mounts.rootfs.readonly;
             process.mounts = mounts.virtio_fs.clone();
         }
 
@@ -936,6 +940,7 @@ fn translate_process(
         terminal: process.is_some_and(|p| p.terminal),
         seccomp: seccomp_mode,
         rootfs: None,
+        readonly_rootfs: false,
         mounts: Vec::new(),
     })
 }

@@ -41,8 +41,9 @@ UID_VAL="$4"
 GID_VAL="$5"
 EXTRA_GIDS="$6"
 HC_BIN="$7"
-NMOUNTS="$8"
-shift 8
+READONLY_ROOTFS="$8"
+NMOUNTS="$9"
+shift 9
 
 mkdir_0755() {
   _dir="$1"
@@ -128,6 +129,27 @@ if [ -z "$CWD" ]; then
 fi
 if [ "$CWD" != "/" ] && [ ! -d "${ROOTFS}${CWD}" ]; then
   mkdir_0755 "${ROOTFS}${CWD}" 2>/dev/null || CWD="/"
+fi
+
+if [ "$READONLY_ROOTFS" != "1" ] && [ "$UID_VAL" != "0" ]; then
+  case "$CWD" in
+    /|/root|/bin|/sbin|/usr|/etc|/lib|/lib64|/proc|/sys|/dev|/boot|/tmp|/var|/run) ;;
+    *)
+      if [ -d "${ROOTFS}${CWD}" ] && [ ! -L "${ROOTFS}${CWD}" ] && [ "$(stat -c '%u' "${ROOTFS}${CWD}" 2>/dev/null || echo 0)" = "0" ]; then
+        chown "${UID_VAL}:${GID_VAL}" "${ROOTFS}${CWD}" 2>/dev/null || true
+      fi
+      ;;
+  esac
+  if [ -n "${HOME:-}" ]; then
+    case "$HOME" in
+      /|/root|/bin|/sbin|/usr|/etc|/lib|/lib64|/proc|/sys|/dev|/boot|/tmp|/var|/run) ;;
+      *)
+        if [ -d "${ROOTFS}${HOME}" ] && [ ! -L "${ROOTFS}${HOME}" ] && [ "$(stat -c '%u' "${ROOTFS}${HOME}" 2>/dev/null || echo 0)" = "0" ]; then
+          chown -Rh "${UID_VAL}:${GID_VAL}" "${ROOTFS}${HOME}" 2>/dev/null || chown -R "${UID_VAL}:${GID_VAL}" "${ROOTFS}${HOME}" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  fi
 fi
 
 UNSHARE_BIN="$(command -v unshare)"
@@ -606,6 +628,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
         .arg(gid_arg)
         .arg(groups_arg)
         .arg(&hc_bin)
+        .arg(if process.readonly_rootfs { "1" } else { "0" })
         .arg(process.mounts.len().to_string());
 
         for m in &process.mounts {
@@ -987,6 +1010,33 @@ mod tests {
         assert!(CONTAINER_BOOTSTRAP_SH.contains("__chroot-exec"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("chmod 0755 \"$ROOTFS\""));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("[ -L \"$TARGET\" ] && [ ! -e \"$TARGET\" ]"));
+    }
+
+    #[test]
+    fn bootstrap_script_repairs_root_owned_cwd_and_home_for_non_root_writable_rootfs() {
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("READONLY_ROOTFS=\"$8\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("NMOUNTS=\"$9\""));
+        assert!(CONTAINER_BOOTSTRAP_SH.contains("shift 9"));
+        assert!(
+            CONTAINER_BOOTSTRAP_SH
+                .contains("if [ \"$READONLY_ROOTFS\" != \"1\" ] && [ \"$UID_VAL\" != \"0\" ]; then")
+        );
+        assert!(
+            CONTAINER_BOOTSTRAP_SH
+                .contains("stat -c '%u' \"${ROOTFS}${CWD}\"")
+        );
+        assert!(
+            CONTAINER_BOOTSTRAP_SH
+                .contains("chown \"${UID_VAL}:${GID_VAL}\" \"${ROOTFS}${CWD}\"")
+        );
+        assert!(
+            CONTAINER_BOOTSTRAP_SH
+                .contains("stat -c '%u' \"${ROOTFS}${HOME}\"")
+        );
+        assert!(
+            CONTAINER_BOOTSTRAP_SH
+                .contains("chown -Rh \"${UID_VAL}:${GID_VAL}\" \"${ROOTFS}${HOME}\"")
+        );
     }
 
     #[test]

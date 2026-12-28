@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,16 +16,18 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use hanzo_container::cri::oci::current_oci_arch;
+use hanzo_container::cri::oci::{current_oci_arch, parse_image_ref};
 use hanzo_container::{
-    bind_unix_socket, format_zap_unix_address, serve_zap_unix_listener, CniManager, CriAuthConfig,
-    CriContainerConfig, CriContainerFilter, CriContainerMetadata, CriContainerState,
-    CriImageFilter, CriImageSpec, CriKeyValue, CriLinuxContainerConfig, CriLinuxPodSandboxConfig,
-    CriLinuxResources, CriMount, CriPodSandboxConfig, CriPodSandboxFilter, CriPodSandboxMetadata,
-    CriPodSandboxState, CriService, OciSpec, RpcCode, RuntimeConfig, RuntimeManager,
-    TaskRpcRequest, TaskRpcResult, TaskService, VmAssets, ZapOpcode, ZapUnixClient,
-    CRI_API_VERSION, CRI_RUNTIME_API_VERSION, RUNTIME_TYPE,
+    bind_unix_socket, format_zap_unix_address, load_pq_tls_server_config, serve_zap_unix_listener,
+    CniManager, CriAuthConfig, CriContainerConfig, CriContainerFilter, CriContainerMetadata,
+    CriContainerState, CriImageFilter, CriImageSpec, CriKeyValue, CriLinuxContainerConfig,
+    CriLinuxPodSandboxConfig, CriLinuxResources, CriMount, CriPodSandboxConfig,
+    CriPodSandboxFilter, CriPodSandboxMetadata, CriPodSandboxState, CriService, OciSpec, RpcCode,
+    RuntimeConfig, RuntimeManager, TaskRpcRequest, TaskRpcResult, TaskService, VmAssets,
+    ZapOpcode, ZapUnixClient, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, RUNTIME_TYPE,
 };
+use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+use rustls::{ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 
 fn bin() -> &'static str {
@@ -491,9 +493,47 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
         }]
     }))
     .unwrap();
+    let index_dig = format!("sha256:{:x}", Sha256::digest(&index_bytes));
+
+    // Production (`not(test)`) library build rejects ALL plaintext http:// OCI references,
+    // including loopback http://127.0.0.1!
+    assert!(parse_image_ref("http://127.0.0.1:5000/hanzo/api:v2").is_err());
+    assert!(parse_image_ref("http://oci.hanzo.ai/hanzo/api:v2").is_err());
+    assert_eq!(
+        parse_image_ref("127.0.0.1:5000/hanzo/api:v2").unwrap().scheme,
+        "https"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.distinguished_name = DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Hanzo PQ CRI Test CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let mut srv_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+    srv_params.distinguished_name = DistinguishedName::new();
+    srv_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+    let ca_pem_path = tmp.path().join("pq-ca.crt");
+    let srv_cert_path = tmp.path().join("pq-srv.crt");
+    let srv_key_path = tmp.path().join("pq-srv.key");
+    fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
+    fs::write(&srv_cert_path, format!("{}{}", srv_cert.pem(), ca_cert.pem())).unwrap();
+    fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+    std::env::set_var("HANZO_PQ_CA_CERT", &ca_pem_path);
+
+    let tls_cfg = load_pq_tls_server_config(&srv_cert_path, &srv_key_path, None).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let reg_addr = listener.local_addr().unwrap();
+    let reg_port = listener.local_addr().unwrap().port();
     let token_val = "cri-e2e-bearer-tok";
     let expected_basic = format!(
         "Basic {}",
@@ -508,17 +548,30 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
     let reg_thread = std::thread::spawn(move || {
         let mut first_layer_gets = 0;
         let mut second_layer_gets = 0;
-        for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        for tcp in listener.incoming().flatten() {
+            let conn = ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+            let mut s = StreamOwned::new(conn, tcp);
+            let mut req_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while s.read(&mut byte).unwrap_or(0) == 1 {
+                req_buf.push(byte[0]);
+                if req_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if req_buf.is_empty() {
                 continue;
             }
+            assert_eq!(
+                s.conn.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(rustls::NamedGroup::MLKEM1024)
+            );
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let mut lines = req_text.lines();
+            let req_line = lines.next().unwrap_or("");
             let path = req_line.split_whitespace().nth(1).unwrap_or("");
             let mut auth_hdr = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+            for line in lines {
                 if line.trim().is_empty() {
                     break;
                 }
@@ -528,7 +581,6 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
                     }
                 }
             }
-            let mut s = stream;
             if path.starts_with("/auth/token") {
                 assert_eq!(auth_hdr, expected_basic);
                 let body = format!(r#"{{"access_token":"{token_val}"}}"#);
@@ -538,13 +590,15 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
                     body
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
                 continue;
             }
             if auth_hdr != format!("Bearer {token_val}") {
                 let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{reg_addr}/auth/token\",service=\"test-reg\",scope=\"repository:hanzo/api:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"https://localhost:{reg_port}/auth/token\",service=\"test-reg\",scope=\"repository:hanzo/api:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
                 continue;
             }
             let (ct, body): (&str, &[u8]) = if path == "/v2/hanzo/api/manifests/v2" {
@@ -566,6 +620,7 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
                         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .unwrap();
+                    let _ = s.flush();
                     continue;
                 }
                 ("application/vnd.oci.image.layer.v1.tar+gzip", &layer2)
@@ -573,6 +628,7 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
                 let _ = s.write_all(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
+                let _ = s.flush();
                 continue;
             };
             let hdr = format!(
@@ -583,9 +639,11 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
             if path == format!("/v2/hanzo/api/blobs/{l2_d}") && second_layer_gets == 2 {
                 // Drop a successful response mid-stream, after the 502 retry.
                 s.write_all(&body[..body.len() / 2]).unwrap();
+                let _ = s.flush();
                 continue;
             }
             let _ = s.write_all(body);
+            let _ = s.flush();
             if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
                 assert_eq!((first_layer_gets, second_layer_gets), (1, 3));
                 break;
@@ -593,7 +651,6 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
         }
     });
 
-    let tmp = tempfile::tempdir().unwrap();
     let host_data = tmp.path().join("host-vol");
     fs::create_dir_all(&host_data).unwrap();
 
@@ -607,7 +664,19 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
         ),
     );
 
-    let img_ref_str = format!("{reg_addr}/hanzo/api:v2");
+    // Plaintext http:// image ref is rejected by CriService::pull_image
+    assert!(cri
+        .pull_image(
+            CriImageSpec {
+                image: format!("http://localhost:{reg_port}/hanzo/api:v2"),
+                annotations: BTreeMap::new(),
+            },
+            None,
+            None,
+        )
+        .is_err());
+
+    let img_ref_str = format!("localhost:{reg_port}/hanzo/api:v2");
     let pulled = cri
         .pull_image(
             CriImageSpec {
@@ -629,6 +698,43 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
         other => panic!("unexpected pull result: {other:?}"),
     };
     assert_eq!(pulled_id, cfg_dig);
+
+    // Both top-level OCI Image Index digest and child manifest digest must be cached in repo_digests
+    // so subsequent pulls by `@index_dig` or `:v2@index_dig` hit the cache with zero network traffic,
+    // while `:v2@<different_sha256>` does NOT false-match the stale tag!
+    let cached_by_index = cri
+        .pull_image(
+            CriImageSpec {
+                image: format!("localhost:{reg_port}/hanzo/api:v2@{index_dig}"),
+                annotations: BTreeMap::new(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    match cached_by_index {
+        TaskRpcResult::CriPullImage(r) => assert_eq!(r.image_ref, cfg_dig),
+        other => panic!("unexpected cached index pull result: {other:?}"),
+    }
+
+    let stale_check = cri
+        .image_status(
+            CriImageSpec {
+                image: format!(
+                    "localhost:{reg_port}/hanzo/api:v2@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                ),
+                annotations: BTreeMap::new(),
+            },
+            false,
+        )
+        .unwrap();
+    match stale_check {
+        TaskRpcResult::CriImageStatus(st) => assert!(
+            st.image.is_none(),
+            "stale :v2 tag must not match a different @sha256 digest"
+        ),
+        other => panic!("unexpected status result: {other:?}"),
+    }
 
     let sb_id = match cri
         .run_pod_sandbox(

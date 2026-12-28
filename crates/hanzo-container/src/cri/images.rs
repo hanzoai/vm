@@ -160,7 +160,8 @@ impl ImageStore {
             return self.pull_local_offline(local_name, image.annotations);
         }
 
-        let normalized = normalize_image_ref(raw_ref);
+        let parsed_ref = parse_image_ref(raw_ref)?;
+        let normalized = parsed_ref.display_normalized();
 
         // Return cached image immediately if already pulled AND unpacked on disk.
         if let Some(image_ref) = self.cached(raw_ref, &normalized) {
@@ -183,16 +184,26 @@ impl ImageStore {
             {
                 Some(a.clone())
             }
-            _ => parse_image_ref(raw_ref)
-                .ok()
-                .and_then(|r| load_registries_yaml_auth(&r.registry)),
+            _ => load_registries_yaml_auth(&parsed_ref.registry),
         };
 
         // Perform real OCI Distribution v2 pull outside the index lock.
         let pulled = pull_oci_image(&self.images_dir, raw_ref, effective_auth.as_ref())?;
         let repo_digest = format!("{}@{}", pulled.display_repo, pulled.manifest_digest);
+        let index_repo_digest = pulled
+            .index_digest
+            .as_ref()
+            .map(|idx_digest| format!("{}@{}", pulled.display_repo, idx_digest));
+        let repo_tag = parsed_ref.display_tag();
 
         let mut map = self.images.lock().unwrap();
+        if let Some(ref tag) = repo_tag {
+            for (id, other) in map.iter_mut() {
+                if id != &pulled.image_id {
+                    other.repo_tags.retain(|t| t != tag);
+                }
+            }
+        }
         let entry = map
             .entry(pulled.image_id.clone())
             .or_insert_with(|| CriImage {
@@ -208,8 +219,15 @@ impl ImageStore {
                 }),
                 pinned: false,
             });
-        if !entry.repo_tags.iter().any(|t| t == &pulled.normalized_ref) {
-            entry.repo_tags.push(pulled.normalized_ref.clone());
+        if let Some(tag) = repo_tag {
+            if !entry.repo_tags.iter().any(|t| t == &tag) {
+                entry.repo_tags.push(tag);
+            }
+        }
+        if let Some(idx_rd) = index_repo_digest {
+            if !entry.repo_digests.iter().any(|d| d == &idx_rd) {
+                entry.repo_digests.push(idx_rd);
+            }
         }
         if !entry.repo_digests.iter().any(|d| d == &repo_digest) {
             entry.repo_digests.push(repo_digest);
@@ -353,10 +371,25 @@ fn image_matches(img: &CriImage, query: &str) -> bool {
     if q.is_empty() {
         return true;
     }
-    let norm = normalize_image_ref(q);
+    if q.starts_with("sha256:") {
+        return img.id == q;
+    }
+    if let Ok(parsed) = parse_image_ref(q) {
+        if let Some(ref d) = parsed.digest {
+            let repo_digest = format!("{}@{d}", parsed.display_repo());
+            return img.id == *d || img.repo_digests.iter().any(|rd| rd == &repo_digest);
+        }
+        let norm = parsed.display_normalized();
+        return img.id == q
+            || img.repo_tags.iter().any(|t| t == q || t == &norm)
+            || img.repo_digests.iter().any(|d| d == q || d == &norm);
+    }
+    if let Some((_, d)) = q.split_once('@') {
+        return img.id == d || img.repo_digests.iter().any(|rd| rd == q);
+    }
     img.id == q
-        || img.repo_tags.iter().any(|t| t == q || t == &norm)
-        || img.repo_digests.iter().any(|d| d == q || d == &norm)
+        || img.repo_tags.iter().any(|t| t == q)
+        || img.repo_digests.iter().any(|d| d == q)
 }
 
 fn load_image_index(path: &Path) -> BTreeMap<String, CriImage> {
@@ -423,5 +456,56 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(held);
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn image_matches_respects_index_and_manifest_digests_and_rejects_stale_tag() {
+        let cfg_id = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let idx_dig = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let man_dig = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+        let new_dig = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+
+        let img = CriImage {
+            id: cfg_id.into(),
+            repo_tags: vec!["oci.hanzo.ai/hanzoai/kv:9.2.2".into()],
+            repo_digests: vec![
+                format!("oci.hanzo.ai/hanzoai/kv@{idx_dig}"),
+                format!("oci.hanzo.ai/hanzoai/kv@{man_dig}"),
+            ],
+            size: 1024,
+            uid: None,
+            username: String::new(),
+            spec: None,
+            pinned: false,
+        };
+
+        assert!(image_matches(&img, "oci.hanzo.ai/hanzoai/kv:9.2.2"));
+        assert!(image_matches(
+            &img,
+            &format!("oci.hanzo.ai/hanzoai/kv@{idx_dig}")
+        ));
+        assert!(image_matches(
+            &img,
+            &format!("oci.hanzo.ai/hanzoai/kv:9.2.2@{idx_dig}")
+        ));
+        assert!(image_matches(
+            &img,
+            &format!("oci.hanzo.ai/hanzoai/kv@{man_dig}")
+        ));
+        assert!(image_matches(&img, cfg_id));
+
+        // Explicit @sha256:... MUST NOT false-match a stale :tag with a different digest!
+        assert!(!image_matches(
+            &img,
+            &format!("oci.hanzo.ai/hanzoai/kv:9.2.2@{new_dig}")
+        ));
+        assert!(!image_matches(
+            &img,
+            &format!("oci.hanzo.ai/hanzoai/kv@{new_dig}")
+        ));
+        assert!(!image_matches(
+            &img,
+            &format!("oci.hanzo.ai/hanzoai/other@{idx_dig}")
+        ));
     }
 }

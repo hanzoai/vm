@@ -96,13 +96,13 @@ enum Commands {
         /// Optional TCP listen address for `zap+tcp://` (e.g. `0.0.0.0:9654`).
         #[arg(long)]
         listen: Option<String>,
-        /// PEM certificate chain path for mandatory TLS 1.3 ML-KEM-1024 on `--listen`.
+        /// PEM certificate chain path for mandatory mutual TLS 1.3 ML-KEM-1024 on `--listen`.
         #[arg(long)]
         tls_cert: Option<PathBuf>,
-        /// PEM private key path for mandatory TLS 1.3 ML-KEM-1024 on `--listen`.
+        /// PEM private key path for mandatory mutual TLS 1.3 ML-KEM-1024 on `--listen`.
         #[arg(long)]
         tls_key: Option<PathBuf>,
-        /// Optional PEM client CA bundle path to require mutual TLS on `--listen`.
+        /// PEM client CA bundle path for mandatory mutual TLS 1.3 ML-KEM-1024 on `--listen`.
         #[arg(long)]
         tls_client_ca: Option<PathBuf>,
     },
@@ -442,15 +442,18 @@ fn cmd_serve(
 
     let tcp_tls = if listen_addr.is_some() {
         let cert = tls_cert.as_deref().context(
-            "--listen requires --tls-cert and --tls-key (TLS 1.3 ML-KEM-1024; plaintext zap+tcp is disabled)",
+            "--listen requires --tls-cert, --tls-key, and --tls-client-ca (mutual Pure-PQ TLS 1.3 ML-KEM-1024; plaintext and unauthenticated zap+tcp are disabled)",
         )?;
         let key = tls_key.as_deref().context(
-            "--listen requires --tls-cert and --tls-key (TLS 1.3 ML-KEM-1024; plaintext zap+tcp is disabled)",
+            "--listen requires --tls-cert, --tls-key, and --tls-client-ca (mutual Pure-PQ TLS 1.3 ML-KEM-1024; plaintext and unauthenticated zap+tcp are disabled)",
+        )?;
+        let client_ca = tls_client_ca.as_deref().context(
+            "--listen requires --tls-client-ca (mandatory mutual Pure-PQ TLS 1.3 ML-KEM-1024; unauthenticated server-only zap+tcp is disabled)",
         )?;
         Some(load_pq_tls_server_config(
             cert,
             key,
-            tls_client_ca.as_deref(),
+            Some(client_ca),
         )?)
     } else {
         None

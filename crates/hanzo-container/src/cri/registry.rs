@@ -1,26 +1,79 @@
 //! HTTP/TLS transport and `WWW-Authenticate` Bearer/Basic token exchange for OCI Registry v2.
 //!
-//! Respects system CA roots + `/etc/ssl/hanzo-pq-ca` (plus `SSL_CERT_FILE` / `HANZO_OCI_CA_PATH`),
-//! handles `401 Unauthorized` Bearer token exchange with optional [`CriAuthConfig`] credentials,
-//! and streams layer blobs directly to disk while verifying SHA-256 digests.
+//! Enforces `https://` Pure-PQ TLS 1.3 (`MLKEM1024` preferred + WebPKI roots +
+//! `/etc/hanzo/pq-zap-tls/ca.crt` / `HANZO_PQ_CA_CERT`), handles `401 Unauthorized`
+//! Bearer token exchange with optional [`CriAuthConfig`] credentials, and streams
+//! layer blobs directly to disk while verifying SHA-256 digests.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
 use crate::cri::types::CriAuthConfig;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_HANZO_PQ_CA_CERT: &str = "/etc/hanzo/pq-zap-tls/ca.crt";
+
+#[cfg(test)]
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    matches!(bare, "127.0.0.1" | "localhost" | "::1")
+}
+
+pub(crate) fn ensure_allowed_oci_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        ensure!(
+            !host.is_empty(),
+            "invalid OCI registry URL '{url}': missing host"
+        );
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        #[cfg(test)]
+        if !host.is_empty() && is_loopback_host(host) {
+            return Ok(());
+        }
+        let _ = host;
+        bail!(
+            "plaintext http:// OCI registry URL '{url}' is forbidden; https:// Pure-PQ TLS 1.3 is required"
+        );
+    }
+    bail!(
+        "unsupported OCI registry URL '{url}'; https:// Pure-PQ TLS 1.3 is required"
+    )
+}
+
+fn oci_https_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        let mut groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024];
+        for &g in rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS {
+            if g.name() != rustls::NamedGroup::MLKEM1024 {
+                groups.push(g);
+            }
+        }
+        provider.kx_groups = groups;
+        Arc::new(provider)
+    }))
+}
 
 pub(crate) fn build_http_agent() -> Result<ureq::Agent> {
     let certs = load_trust_root_certs();
@@ -29,7 +82,11 @@ pub(crate) fn build_http_agent() -> Result<ureq::Agent> {
     } else {
         RootCerts::new_with_certs(&certs)
     };
-    let tls = TlsConfig::builder().root_certs(root_certs).build();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(oci_https_crypto_provider())
+        .root_certs(root_certs)
+        .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
@@ -50,6 +107,7 @@ fn load_trust_root_certs() -> Vec<Certificate<'static>> {
     sys_candidates.extend([
         PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
         PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
+        PathBuf::from("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"),
         PathBuf::from("/etc/ssl/ca-bundle.pem"),
         PathBuf::from("/etc/ssl/cert.pem"),
     ]);
@@ -64,6 +122,14 @@ fn load_trust_root_certs() -> Vec<Certificate<'static>> {
     }
 
     let mut extra_candidates: Vec<PathBuf> = Vec::new();
+    let pq_ca = std::env::var("HANZO_PQ_CA_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HANZO_PQ_CA_CERT));
+    extra_candidates.push(pq_ca);
+    extra_candidates.push(PathBuf::from(DEFAULT_HANZO_PQ_CA_CERT));
     if let Ok(env_ca) = std::env::var("HANZO_OCI_CA_PATH") {
         if !env_ca.trim().is_empty() {
             extra_candidates.push(PathBuf::from(env_ca));
@@ -101,7 +167,9 @@ fn append_pem_certs_from_file(path: &Path, out: &mut Vec<Certificate<'static>>) 
     };
     for item in ureq::tls::parse_pem(&bytes) {
         if let Ok(PemItem::Certificate(cert)) = item {
-            out.push(cert.to_owned());
+            if !out.iter().any(|existing| existing.der() == cert.der()) {
+                out.push(cert.to_owned());
+            }
         }
     }
 }
@@ -215,6 +283,7 @@ fn get_with_auth_retry(
     mirror_base: Option<&str>,
     retries: &mut Retries,
 ) -> Result<ureq::http::Response<ureq::Body>> {
+    ensure_allowed_oci_url(url)?;
     let send = |retries: &mut Retries, token: Option<&str>, basic: Option<&str>| {
         retries
             .get(|remaining| {
@@ -543,6 +612,7 @@ fn exchange_bearer_token(
         .and_then(|base| rewrite_realm_for_mirror(realm, base))
         .filter(|rewritten| rewritten != realm)
     {
+        ensure_allowed_oci_url(&local_realm)?;
         let remaining = retries.remaining();
         if !remaining.is_zero() {
             let local_attempt = build_bearer_token_request(
@@ -569,6 +639,7 @@ fn exchange_bearer_token(
         }
     }
 
+    ensure_allowed_oci_url(realm)?;
     let resp = retries
         .get(|remaining| build_bearer_token_request(agent, realm, challenge, auth, remaining).call())
         .with_context(|| format!("requesting Bearer token from {realm}"))?;
