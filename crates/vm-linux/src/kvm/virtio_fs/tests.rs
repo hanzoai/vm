@@ -1591,3 +1591,289 @@ fn fsync_and_fsyncdir_work_concurrently_and_across_passivated_fds() {
         g.release(fh);
     }
 }
+
+#[test]
+fn direct_io_mode_sets_fopen_direct_io_and_zero_cache_ttls() {
+    // Default (Auto): cache TTLs are 1 and open_flags is 0.
+    let g_auto = Guest::new();
+    let create_req = FuseCreateIn {
+        flags: libc::O_RDWR as u32,
+        mode: 0o644,
+        ..Default::default()
+    };
+    let out = g_auto
+        .call(FUSE_CREATE, ROOT, &[bytes(&create_req), cstr("a")].concat())
+        .unwrap();
+    let e_auto: FuseEntryOut = parse(&out);
+    let o_auto: FuseOpenOut = parse(&out[std::mem::size_of::<FuseEntryOut>()..]);
+    assert_eq!((e_auto.entry_valid, e_auto.attr_valid), (1, 1));
+    assert_eq!(o_auto.open_flags, 0);
+    g_auto.release(o_auto.fh);
+
+    let l_auto = g_auto.entry(FUSE_LOOKUP, ROOT, &cstr("a")).unwrap();
+    assert_eq!((l_auto.entry_valid, l_auto.attr_valid), (1, 1));
+    let a_auto: FuseAttrOut = parse(
+        &g_auto
+            .call(FUSE_GETATTR, e_auto.nodeid, &bytes(&FuseGetattrIn::default()))
+            .unwrap(),
+    );
+    assert_eq!(a_auto.attr_valid, 1);
+    let open_auto: FuseOpenOut = parse(
+        &g_auto
+            .call(
+                FUSE_OPEN,
+                e_auto.nodeid,
+                &bytes(&FuseOpenIn {
+                    flags: libc::O_RDONLY as u32,
+                    unused: 0,
+                }),
+            )
+            .unwrap(),
+    );
+    assert_eq!(open_auto.open_flags, 0);
+    g_auto.release(open_auto.fh);
+
+    // MountCacheMode::Never (direct_io = true): FOPEN_DIRECT_IO on open/create and zero TTLs.
+    let g_dir = std::env::temp_dir().join(format!("virtio-fs-dio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&g_dir);
+    std::fs::create_dir_all(&g_dir).unwrap();
+    let g = Guest {
+        mem: GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap(),
+        fs: VirtioFsBackend::new("t", g_dir.to_str().unwrap(), false, Owner::default())
+            .unwrap()
+            .with_direct_io(true),
+        dir: g_dir,
+    };
+
+    let out = g
+        .call(FUSE_CREATE, ROOT, &[bytes(&create_req), cstr("b")].concat())
+        .unwrap();
+    let e_create: FuseEntryOut = parse(&out);
+    let o_create: FuseOpenOut = parse(&out[std::mem::size_of::<FuseEntryOut>()..]);
+    assert_eq!((e_create.entry_valid, e_create.attr_valid), (0, 0));
+    assert_ne!(o_create.open_flags & FOPEN_DIRECT_IO, 0);
+    g.release(o_create.fh);
+
+    let open_out: FuseOpenOut = parse(
+        &g.call(
+            FUSE_OPEN,
+            e_create.nodeid,
+            &bytes(&FuseOpenIn {
+                flags: libc::O_RDONLY as u32,
+                unused: 0,
+            }),
+        )
+        .unwrap(),
+    );
+    assert_ne!(open_out.open_flags & FOPEN_DIRECT_IO, 0);
+    g.release(open_out.fh);
+
+    let l_out = g.entry(FUSE_LOOKUP, ROOT, &cstr("b")).unwrap();
+    assert_eq!((l_out.entry_valid, l_out.attr_valid), (0, 0));
+
+    let mk = g
+        .entry(
+            FUSE_MKDIR,
+            ROOT,
+            &[
+                bytes(&FuseMkdirIn {
+                    mode: 0o755,
+                    umask: 0,
+                }),
+                cstr("sub"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+    assert_eq!((mk.entry_valid, mk.attr_valid), (0, 0));
+
+    let a_out: FuseAttrOut = parse(
+        &g.call(FUSE_GETATTR, e_create.nodeid, &bytes(&FuseGetattrIn::default()))
+            .unwrap(),
+    );
+    assert_eq!(a_out.attr_valid, 0);
+
+    let s_out: FuseAttrOut = parse(
+        &g.call(
+            FUSE_SETATTR,
+            e_create.nodeid,
+            &bytes(&FuseSetattrIn {
+                valid: FATTR_SIZE,
+                size: 0,
+                ..Default::default()
+            }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(s_out.attr_valid, 0);
+
+    // op_opendir keeps open_flags == 0 (FOPEN_DIRECT_IO applies to regular files).
+    let dfh = parse::<FuseOpenOut>(
+        &g.call(FUSE_OPENDIR, ROOT, &bytes(&FuseOpenIn::default()))
+            .unwrap(),
+    );
+    assert_eq!(dfh.open_flags, 0);
+
+    // FUSE_READDIRPLUS entries also report entry_valid = 0, attr_valid = 0.
+    let rd = g
+        .call(
+            FUSE_READDIRPLUS,
+            ROOT,
+            &bytes(&FuseReadIn {
+                fh: dfh.fh,
+                size: 4096,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let mut off = 0usize;
+    let mut saw_named = false;
+    while off + std::mem::size_of::<FuseEntryOut>() + std::mem::size_of::<FuseDirent>() <= rd.len()
+    {
+        let ent: FuseEntryOut = parse(&rd[off..]);
+        off += std::mem::size_of::<FuseEntryOut>();
+        let d: FuseDirent = parse(&rd[off..]);
+        off += std::mem::size_of::<FuseDirent>();
+        let name = &rd[off..off + d.namelen as usize];
+        off += (d.namelen as usize).next_multiple_of(8);
+        if name != b"." && name != b".." {
+            assert_eq!((ent.entry_valid, ent.attr_valid), (0, 0));
+            saw_named = true;
+        }
+    }
+    assert!(saw_named);
+    g.call(
+        FUSE_RELEASEDIR,
+        ROOT,
+        &bytes(&FuseReleaseIn {
+            fh: dfh.fh,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn volume_peer_direct_io_sets_fopen_direct_io_and_zero_ttls() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = std::env::temp_dir().join(format!("virtio-fs-vol-dio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("v.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut hdr_buf = [0u8; std::mem::size_of::<FuseInHeader>()];
+        while s.read_exact(&mut hdr_buf).is_ok() {
+            let hdr: FuseInHeader = parse(&hdr_buf);
+            let mut body = vec![0u8; hdr.len as usize - hdr_buf.len()];
+            s.read_exact(&mut body).unwrap();
+            let reply_body = match hdr.opcode {
+                FUSE_CREATE => {
+                    let e = FuseEntryOut {
+                        nodeid: 9,
+                        entry_valid: 60,
+                        attr_valid: 60,
+                        ..Default::default()
+                    };
+                    let o = FuseOpenOut {
+                        fh: 3,
+                        open_flags: 0,
+                        padding: 0,
+                    };
+                    [bytes(&e), bytes(&o)].concat()
+                }
+                FUSE_OPEN => bytes(&FuseOpenOut {
+                    fh: 4,
+                    open_flags: 0,
+                    padding: 0,
+                }),
+                FUSE_GETATTR => bytes(&FuseAttrOut {
+                    attr_valid: 60,
+                    ..Default::default()
+                }),
+                FUSE_READDIRPLUS => {
+                    let e = FuseEntryOut {
+                        nodeid: 9,
+                        entry_valid: 60,
+                        attr_valid: 60,
+                        ..Default::default()
+                    };
+                    let d = FuseDirent {
+                        ino: 9,
+                        off: 1,
+                        namelen: 1,
+                        kind: 8,
+                    };
+                    [bytes(&e), bytes(&d), b"f\0\0\0\0\0\0\0".to_vec()].concat()
+                }
+                other => panic!("unexpected opcode {other}"),
+            };
+            let out = FuseOutHeader {
+                len: (std::mem::size_of::<FuseOutHeader>() + reply_body.len()) as u32,
+                error: 0,
+                unique: hdr.unique,
+            };
+            s.write_all(&bytes(&out)).unwrap();
+            s.write_all(&reply_body).unwrap();
+        }
+    });
+
+    let spec = format!("{}{}", vm_proto::volume::SCHEME, sock.display());
+    let fs = VirtioFsBackend::new("v", &spec, false, Owner::default())
+        .unwrap()
+        .with_direct_io(true);
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+
+    let call = |opcode: u32, body: &[u8]| -> Vec<u8> {
+        let head = FuseInHeader {
+            len: (std::mem::size_of::<FuseInHeader>() + body.len()) as u32,
+            opcode,
+            unique: 5,
+            nodeid: 1,
+            ..Default::default()
+        };
+        let ask = [bytes(&head), body.to_vec()].concat();
+        mem.write_slice(&ask, GuestAddress(ASK)).unwrap();
+        let spans = [
+            DescSpan {
+                addr: ASK,
+                len: ask.len() as u32,
+                writable: false,
+            },
+            DescSpan {
+                addr: REPLY,
+                len: 0x1_0000,
+                writable: true,
+            },
+        ];
+        let len = fs.handle_request(&mem, &spans) as usize;
+        let mut out = vec![0u8; len];
+        mem.read_slice(&mut out, GuestAddress(REPLY)).unwrap();
+        let hdr: FuseOutHeader = parse(&out);
+        assert_eq!(hdr.error, 0);
+        out.split_off(std::mem::size_of::<FuseOutHeader>())
+    };
+
+    let c_out = call(FUSE_CREATE, &[bytes(&FuseCreateIn::default()), cstr("f")].concat());
+    let c_ent: FuseEntryOut = parse(&c_out);
+    let c_open: FuseOpenOut = parse(&c_out[std::mem::size_of::<FuseEntryOut>()..]);
+    assert_eq!((c_ent.entry_valid, c_ent.attr_valid), (0, 0));
+    assert_ne!(c_open.open_flags & FOPEN_DIRECT_IO, 0);
+
+    let o_out: FuseOpenOut = parse(&call(FUSE_OPEN, &bytes(&FuseOpenIn::default())));
+    assert_ne!(o_out.open_flags & FOPEN_DIRECT_IO, 0);
+
+    let a_out: FuseAttrOut = parse(&call(FUSE_GETATTR, &bytes(&FuseGetattrIn::default())));
+    assert_eq!(a_out.attr_valid, 0);
+
+    let rd_ent: FuseEntryOut = parse(&call(FUSE_READDIRPLUS, &bytes(&FuseReadIn::default())));
+    assert_eq!((rd_ent.entry_valid, rd_ent.attr_valid), (0, 0));
+
+    drop(fs);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

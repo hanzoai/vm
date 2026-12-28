@@ -79,8 +79,8 @@ pub struct VmCreateConfig {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
-    /// Virtio-fs mounts: (tag, host_path, read_only).
-    pub mounts: Vec<(String, String, bool)>,
+    /// Virtio-fs mounts: (tag, host_path, read_only, direct_io).
+    pub mounts: Vec<(String, String, bool, bool)>,
     /// Expose hardware virtualization (VMX/SVM) to the guest. x86_64 only.
     #[allow(dead_code)]
     pub nested_virt: bool,
@@ -155,7 +155,7 @@ impl KvmVm {
             mounts: snap_cfg
                 .fs
                 .into_iter()
-                .map(|m| (m.tag, m.host_path, m.read_only))
+                .map(|m| (m.tag, m.host_path, m.read_only, m.direct_io))
                 .collect(),
             nested_virt: snap_cfg.nested_virt,
             balloon: None,
@@ -270,15 +270,15 @@ impl KvmVm {
         // VM are mapped to the guest's default owner.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let owner = vm_proto::owner::Owner::of(uid, gid).unwrap_or_default();
-        for (tag, host_path, read_only) in &config.mounts {
-            let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only, owner).map_err(
-                |e| {
+        for (tag, host_path, read_only, direct_io) in &config.mounts {
+            let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only, owner)
+                .map(|fs| fs.with_direct_io(*direct_io))
+                .map_err(|e| {
                     VzError::new(format!(
                         "failed to set up virtio-fs for tag '{}': {}",
                         tag, e
                     ))
-                },
-            )?;
+                })?;
             backends.push(Box::new(fs));
         }
 
@@ -494,10 +494,11 @@ impl KvmVm {
                 .config
                 .mounts
                 .iter()
-                .map(|(tag, host_path, read_only)| snapshot::SnapshotMount {
+                .map(|(tag, host_path, read_only, direct_io)| snapshot::SnapshotMount {
                     tag: tag.clone(),
                     host_path: host_path.clone(),
                     read_only: *read_only,
+                    direct_io: *direct_io,
                 })
                 .collect(),
             has_vsock: self.config.has_vsock,

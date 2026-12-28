@@ -31,7 +31,7 @@ pub(crate) struct ConfigData {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
-    pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
+    pub mounts: Vec<(String, String, bool, bool)>, // (tag, host_path, read_only, direct_io)
     pub nested_virt: bool,
     pub balloon: Option<VirtioMemoryBalloonDevice>,
     pub pin_cpus: bool,
@@ -139,9 +139,12 @@ impl VirtualMachineConfiguration {
     pub fn set_directory_sharing_devices(&self, devices: &[VirtioFileSystemDevice]) {
         let mut inner = self.inner.borrow_mut();
         for dev in devices {
-            inner
-                .mounts
-                .push((dev.tag.clone(), dev.host_path.clone(), dev.read_only));
+            inner.mounts.push((
+                dev.tag.clone(),
+                dev.host_path.clone(),
+                dev.read_only,
+                dev.direct_io,
+            ));
         }
     }
 
@@ -173,6 +176,37 @@ mod tests {
     use super::*;
     use crate::network::{MACAddress, TapNetworkAttachment};
     use crate::storage::{DiskImageAttachment, VirtioBlockDevice};
+
+    #[test]
+    fn records_directory_sharing_direct_io_cache_mode() {
+        use crate::directory_sharing::{SharedDirectory, VirtioFileSystemDevice};
+
+        let bl = LinuxBootLoader::new_with_kernel("/boot/Image");
+        let cfg = VirtualMachineConfiguration::new(&bl, 2, 1024 * 1024 * 1024);
+
+        let d_default = SharedDirectory::new("/tmp/a", true);
+        let d_never = SharedDirectory::new("/tmp/b", false).with_cache_mode("never");
+        let d_auto = SharedDirectory::new("/tmp/c", true).with_cache_mode("auto");
+        let d_always = SharedDirectory::new("/tmp/d", true).with_cache_mode("always");
+
+        cfg.set_directory_sharing_devices(&[
+            VirtioFileSystemDevice::new("mount0", &d_default),
+            VirtioFileSystemDevice::new("mount1", &d_never),
+            VirtioFileSystemDevice::new("mount2", &d_auto),
+            VirtioFileSystemDevice::new("mount3", &d_always),
+        ]);
+
+        let inner = cfg.inner.borrow();
+        assert_eq!(
+            inner.mounts,
+            vec![
+                ("mount0".into(), "/tmp/a".into(), true, false),
+                ("mount1".into(), "/tmp/b".into(), false, true),
+                ("mount2".into(), "/tmp/c".into(), true, false),
+                ("mount3".into(), "/tmp/d".into(), true, false),
+            ]
+        );
+    }
 
     #[test]
     fn records_multiple_storage_devices_and_tap_network() {

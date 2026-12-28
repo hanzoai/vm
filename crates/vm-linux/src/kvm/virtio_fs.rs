@@ -458,6 +458,7 @@ struct Dir {
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
     read_only: bool,
+    direct_io: bool,
     /// Guest ids to host ids and back.
     owner: Owner,
 }
@@ -505,6 +506,7 @@ impl VirtioFsBackend {
                     inodes: Arc::new(Mutex::new(inodes)),
                     fhs: Arc::new(Mutex::new(FhTable::new(limits.max_open_fds))),
                     read_only,
+                    direct_io: false,
                     owner,
                 })
             }
@@ -513,6 +515,17 @@ impl VirtioFsBackend {
             tag: tag.to_string(),
             files,
         })
+    }
+
+    /// When `true` (`MountCacheMode::Never`), replies set `FOPEN_DIRECT_IO` on
+    /// `FUSE_OPEN`/`FUSE_CREATE` and `entry_valid = 0` / `attr_valid = 0` so the
+    /// guest kernel does not duplicate host page-cache RSS.
+    pub fn with_direct_io(mut self, direct_io: bool) -> Self {
+        match &mut self.files {
+            Files::Dir(dir) => dir.direct_io = direct_io,
+            Files::Volume(peer) => peer.direct_io = direct_io,
+        }
+        self
     }
 
     #[allow(dead_code)]

@@ -58,6 +58,9 @@ pub(super) const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
 pub(super) const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
 pub(super) const FUSE_ASYNC_DIO: u32 = 1 << 15;
 
+// Open reply flags
+pub(super) const FOPEN_DIRECT_IO: u32 = 1 << 0;
+
 pub(super) const MAX_WRITE: u32 = 128 * 1024;
 
 // ===========================================================================

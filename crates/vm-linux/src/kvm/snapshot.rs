@@ -41,6 +41,8 @@ pub struct SnapshotMount {
     pub tag: String,
     pub host_path: String,
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_io: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

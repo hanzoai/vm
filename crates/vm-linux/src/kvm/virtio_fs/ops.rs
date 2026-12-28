@@ -66,31 +66,32 @@ fn attr(meta: &Metadata, owner: Owner) -> FuseAttr {
     }
 }
 
-fn entry(nodeid: u64, meta: &Metadata, owner: Owner) -> FuseEntryOut {
+fn entry(nodeid: u64, meta: &Metadata, owner: Owner, direct_io: bool) -> FuseEntryOut {
+    let valid = if direct_io { 0 } else { 1 };
     FuseEntryOut {
         nodeid,
         generation: 0,
-        entry_valid: 1,
-        attr_valid: 1,
+        entry_valid: valid,
+        attr_valid: valid,
         entry_valid_nsec: 0,
         attr_valid_nsec: 0,
         attr: attr(meta, owner),
     }
 }
 
-fn attr_out(meta: &Metadata, owner: Owner) -> FuseAttrOut {
+fn attr_out(meta: &Metadata, owner: Owner, direct_io: bool) -> FuseAttrOut {
     FuseAttrOut {
-        attr_valid: 1,
+        attr_valid: if direct_io { 0 } else { 1 },
         attr_valid_nsec: 0,
         dummy: 0,
         attr: attr(meta, owner),
     }
 }
 
-fn open_out(fh: u64) -> FuseOpenOut {
+fn open_out(fh: u64, direct_io: bool) -> FuseOpenOut {
     FuseOpenOut {
         fh,
-        open_flags: 0,
+        open_flags: if direct_io { FOPEN_DIRECT_IO } else { 0 },
         padding: 0,
     }
 }
@@ -103,11 +104,12 @@ fn give_entry(
     name: &CStr,
     writer: &mut ResponseWriter,
     owner: Owner,
+    direct_io: bool,
 ) -> Result<u32> {
     let meta = at(dir, name)?.metadata()?;
     let id = inodes.intern(parent, name, &meta);
     inodes.reclaim_if_over_cap();
-    give(writer, &entry(id, &meta, owner)).inspect_err(|_| inodes.forget(id, 1))
+    give(writer, &entry(id, &meta, owner, direct_io)).inspect_err(|_| inodes.forget(id, 1))
 }
 
 /// Open the regular file behind an `O_PATH` handle. The guest opens pipes, sockets and
@@ -195,7 +197,15 @@ impl Dir {
         let name = take_name(reader)?;
         let mut inodes = self.inodes.lock().unwrap();
         let dir = inodes.node(parent)?;
-        give_entry(&mut inodes, parent, &dir, &name, writer, self.owner)
+        give_entry(
+            &mut inodes,
+            parent,
+            &dir,
+            &name,
+            writer,
+            self.owner,
+            self.direct_io,
+        )
     }
 
     pub(super) fn op_getattr(
@@ -207,11 +217,17 @@ impl Dir {
         let req: FuseGetattrIn = take(reader)?;
         if req.getattr_flags & FUSE_GETATTR_FH != 0 {
             if let Ok(file) = self.file_for_fh(req.fh) {
-                return give(writer, &attr_out(&file.metadata()?, self.owner));
+                return give(
+                    writer,
+                    &attr_out(&file.metadata()?, self.owner, self.direct_io),
+                );
             }
         }
         let node = self.inodes.lock().unwrap().node(nodeid)?;
-        give(writer, &attr_out(&node.metadata()?, self.owner))
+        give(
+            writer,
+            &attr_out(&node.metadata()?, self.owner, self.direct_io),
+        )
     }
 
     pub(super) fn op_setattr(
@@ -287,7 +303,10 @@ impl Dir {
             ];
             check(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) })?;
         }
-        give(writer, &attr_out(&node.metadata()?, self.owner))
+        give(
+            writer,
+            &attr_out(&node.metadata()?, self.owner, self.direct_io),
+        )
     }
 
     pub(super) fn op_readlink(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
@@ -391,7 +410,15 @@ impl Dir {
         inodes.writable()?;
         let dir = inodes.node(parent)?;
         check(call(dir.as_raw_fd()))?;
-        give_entry(&mut inodes, parent, &dir, name, writer, self.owner)
+        give_entry(
+            &mut inodes,
+            parent,
+            &dir,
+            name,
+            writer,
+            self.owner,
+            self.direct_io,
+        )
     }
 
     pub(super) fn op_unlink(
@@ -436,7 +463,7 @@ impl Dir {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY;
         let dir = reopen(&node, flags)?;
         let fh = fhs.insert(nodeid, flags, true, dir);
-        give(writer, &open_out(fh))
+        give(writer, &open_out(fh, false))
     }
 
     /// One buffer of entries. An offset is the host filesystem's own position after an
@@ -505,7 +532,12 @@ impl Dir {
                     _ => at(&dir, name).and_then(|f| f.metadata()).ok(),
                 };
                 let out = found.map_or_else(FuseEntryOut::default, |meta| {
-                    entry(inodes.intern(nodeid, name, &meta), &meta, self.owner)
+                    entry(
+                        inodes.intern(nodeid, name, &meta),
+                        &meta,
+                        self.owner,
+                        self.direct_io,
+                    )
                 });
                 give(writer, &out)?;
             }
@@ -542,7 +574,7 @@ impl Dir {
         let node = inodes.node(nodeid)?;
         let file = open_regular(&node, req.flags)?;
         let fh = fhs.insert(nodeid, req.flags as i32 & !GUEST_ONLY, false, file);
-        give(writer, &open_out(fh))
+        give(writer, &open_out(fh, self.direct_io))
     }
 
     pub(super) fn op_create(
@@ -579,7 +611,10 @@ impl Dir {
         let id = inodes.intern(parent, &name, &meta);
         inodes.reclaim_if_over_cap();
         let fh = fhs.insert(id, req.flags as i32 & !GUEST_ONLY, false, file);
-        Ok(give(writer, &entry(id, &meta, self.owner))? + give(writer, &open_out(fh))?)
+        Ok(
+            give(writer, &entry(id, &meta, self.owner, self.direct_io))?
+                + give(writer, &open_out(fh, self.direct_io))?,
+        )
     }
 
     pub(super) fn op_read(

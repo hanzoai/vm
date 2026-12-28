@@ -41,6 +41,7 @@ const OUT: usize = size_of::<FuseOutHeader>();
 pub(super) struct Peer {
     path: PathBuf,
     read_only: bool,
+    pub(super) direct_io: bool,
     owner: Owner,
     conn: Mutex<Option<UnixStream>>,
 }
@@ -54,6 +55,7 @@ impl Peer {
         Ok(Peer {
             path: path.into(),
             read_only,
+            direct_io: false,
             owner,
             conn: Mutex::new(Some(conn)),
         })
@@ -180,10 +182,31 @@ impl Peer {
                 let pages = u16::from_ne_bytes(reply[at..at + 2].try_into().unwrap());
                 reply[at..at + 2].copy_from_slice(&pages.min(MAX_PAGES).to_ne_bytes());
             }
+            FUSE_OPEN => {
+                if self.direct_io {
+                    map(reply, OUT + offset_of!(FuseOpenOut, open_flags), |f| {
+                        f | FOPEN_DIRECT_IO
+                    });
+                }
+            }
             FUSE_LOOKUP | FUSE_MKDIR | FUSE_MKNOD | FUSE_SYMLINK | FUSE_LINK | FUSE_CREATE => {
+                if self.direct_io {
+                    set_u64(reply, OUT + offset_of!(FuseEntryOut, entry_valid), 0);
+                    set_u64(reply, OUT + offset_of!(FuseEntryOut, attr_valid), 0);
+                    if opcode == FUSE_CREATE {
+                        map(
+                            reply,
+                            OUT + size_of::<FuseEntryOut>() + offset_of!(FuseOpenOut, open_flags),
+                            |f| f | FOPEN_DIRECT_IO,
+                        );
+                    }
+                }
                 self.attr_to_guest(reply, entry)
             }
             FUSE_GETATTR | FUSE_SETATTR => {
+                if self.direct_io {
+                    set_u64(reply, OUT + offset_of!(FuseAttrOut, attr_valid), 0);
+                }
                 self.attr_to_guest(reply, OUT + offset_of!(FuseAttrOut, attr))
             }
             FUSE_READDIRPLUS => {
@@ -193,6 +216,10 @@ impl Peer {
                 while at + head <= reply.len() {
                     let nodeid = u64::from_ne_bytes(reply[at..at + 8].try_into().unwrap());
                     if nodeid != 0 {
+                        if self.direct_io {
+                            set_u64(reply, at + offset_of!(FuseEntryOut, entry_valid), 0);
+                            set_u64(reply, at + offset_of!(FuseEntryOut, attr_valid), 0);
+                        }
                         self.attr_to_guest(reply, at + offset_of!(FuseEntryOut, attr));
                     }
                     let name = u32_at(reply, at + size_of::<FuseEntryOut>() + 16) as usize;
@@ -252,5 +279,12 @@ fn map(b: &mut [u8], at: usize, f: impl Fn(u32) -> u32) {
     if let Some(field) = b.get_mut(at..at + 4) {
         let id = f(u32::from_ne_bytes((&*field).try_into().unwrap()));
         field.copy_from_slice(&id.to_ne_bytes());
+    }
+}
+
+/// Set the u64 at `at`, where the message has one.
+fn set_u64(b: &mut [u8], at: usize, val: u64) {
+    if let Some(field) = b.get_mut(at..at + 8) {
+        field.copy_from_slice(&val.to_ne_bytes());
     }
 }
