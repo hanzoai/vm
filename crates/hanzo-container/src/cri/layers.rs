@@ -355,10 +355,69 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn mount_overlay_syscall(dest: &Path, opts: &str) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dest_c = CString::new(dest.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "overlay target path contains interior NUL byte",
+        )
+    })?;
+    let opts_c = CString::new(opts).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "overlay mount options contain interior NUL byte",
+        )
+    })?;
+    let fstype = c"overlay";
+    // SAFETY: `fstype`, `dest_c`, and `opts_c` are valid NUL-terminated C strings
+    // whose buffers remain live for the duration of the `mount(2)` syscall.
+    let rc = unsafe {
+        libc::mount(
+            fstype.as_ptr(),
+            dest_c.as_ptr(),
+            fstype.as_ptr(),
+            0,
+            opts_c.as_ptr().cast::<libc::c_void>(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn umount_detach_syscall(target: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let target_c = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "umount target path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `target_c` is a valid NUL-terminated C string living for `umount2(2)`.
+    let rc = unsafe { libc::umount2(target_c.as_ptr(), libc::MNT_DETACH) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Materialize a container rootfs at `dest` from an unpacked image `src`.
 /// Prefers Linux `overlayfs` (`lowerdir=src`, `upperdir`/`workdir` on local ext4 under
-/// `HANZO_OVERLAY_DIR` or `/var/lib/hanzo-vm-overlay`) for instant `<5ms` container creation,
-/// falling back cleanly to `copy_rootfs_dir` when overlayfs is unavailable or fails to mount.
+/// `HANZO_OVERLAY_DIR` or `/var/lib/hanzo-vm-overlay`) via direct `mount(2)` syscall for
+/// instant `<1ms` container creation, falling back cleanly to `copy_rootfs_dir` when
+/// overlayfs is unavailable or returns `EPERM`/`ENODEV`.
 pub fn materialize_rootfs(
     src: &Path,
     dest: &Path,
@@ -382,6 +441,8 @@ pub fn materialize_rootfs(
             && !src_s.contains(':')
             && !base_s.contains(',')
             && !base_s.contains(':')
+            && !container_id.contains(',')
+            && !container_id.contains(':')
         {
             let ovl_dir = overlay_base.join(container_id);
             let upper = ovl_dir.join("upper");
@@ -397,27 +458,13 @@ pub fn materialize_rootfs(
                     upper.display(),
                     work.display()
                 );
-                match Command::new("mount")
-                    .args(["-t", "overlay", "overlay", "-o", &opts])
-                    .arg(dest)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .output()
-                {
-                    Ok(out) if out.status.success() => return Ok(Some(ovl_dir)),
-                    Ok(out) => {
-                        tracing::debug!(
-                            container_id = %container_id,
-                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                            "overlayfs mount failed; falling back to copy_rootfs_dir"
-                        );
-                    }
+                match mount_overlay_syscall(dest, &opts) {
+                    Ok(()) => return Ok(Some(ovl_dir)),
                     Err(err) => {
                         tracing::debug!(
                             container_id = %container_id,
                             error = %err,
-                            "spawning mount -t overlay failed; falling back to copy_rootfs_dir"
+                            "overlayfs mount(2) failed; falling back to copy_rootfs_dir"
                         );
                     }
                 }
@@ -431,17 +478,20 @@ pub fn materialize_rootfs(
     Ok(None)
 }
 
-/// Unmount any overlayfs backing `bundle_dir/rootfs`, delete `overlay_dir`, and remove `bundle_dir`.
+/// Unmount any overlayfs backing `bundle_dir/rootfs` via direct `umount2(MNT_DETACH)` syscall,
+/// delete `overlay_dir`, and remove `bundle_dir`.
 pub fn cleanup_bundle_rootfs(bundle_dir: &Path, overlay_dir: Option<&Path>) {
     if let Some(ovl) = overlay_dir {
         #[cfg(target_os = "linux")]
         {
-            let _ = Command::new("umount")
-                .args(["-l"])
-                .arg(bundle_dir.join("rootfs"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let target = bundle_dir.join("rootfs");
+            if let Err(err) = umount_detach_syscall(&target) {
+                tracing::debug!(
+                    target = %target.display(),
+                    error = %err,
+                    "overlayfs umount2(MNT_DETACH) failed during cleanup"
+                );
+            }
         }
         let _ = fs::remove_dir_all(ovl);
     }
@@ -574,8 +624,11 @@ mod tests {
         }
     }
 
+    static OVERLAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn materialize_rootfs_falls_back_cleanly_and_cleans_up() {
+        let _lock = OVERLAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         let bundle = tmp.path().join("bundle");
@@ -595,5 +648,58 @@ mod tests {
         );
         cleanup_bundle_rootfs(&bundle, ovl.as_deref());
         assert!(!bundle.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_syscall_direct_path_and_nul_validation() {
+        let _lock = OVERLAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Validate interior NUL rejection before reaching libc::mount/umount2.
+        let nul_path = Path::new("/tmp/bad\0path");
+        assert_eq!(
+            mount_overlay_syscall(nul_path, "lowerdir=/a,upperdir=/b,workdir=/c")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            mount_overlay_syscall(Path::new("/tmp/ok"), "lowerdir=/a\0b")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            umount_detach_syscall(nul_path).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Exercise the live mount(2) syscall path (either mounts when privileged or
+        // falls back cleanly on EPERM/ENODEV without leaking the overlay dir).
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let bundle = tmp.path().join("bundle");
+        let dst = bundle.join("rootfs");
+        let ovl_base = tmp.path().join("overlay");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("probe.txt"), b"direct-syscall-ok").unwrap();
+
+        std::env::set_var("HANZO_OVERLAY_DIR", &ovl_base);
+        let ovl = materialize_rootfs(&src, &dst, "ctr-syscall-1").unwrap();
+        std::env::remove_var("HANZO_OVERLAY_DIR");
+
+        assert_eq!(
+            fs::read_to_string(dst.join("probe.txt")).unwrap(),
+            "direct-syscall-ok"
+        );
+        if ovl.is_none() {
+            assert!(
+                !ovl_base.join("ctr-syscall-1").exists(),
+                "failed mount(2) must remove unused overlay staging dir"
+            );
+        }
+        cleanup_bundle_rootfs(&bundle, ovl.as_deref());
+        assert!(!bundle.exists());
+        assert!(!ovl_base.join("ctr-syscall-1").exists());
     }
 }

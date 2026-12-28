@@ -2833,8 +2833,7 @@ fn write_zap_request_frame_fast(
     Ok(header)
 }
 
-fn write_zap_response_frame_fast(
-    writer: &mut impl Write,
+fn encode_zap_response_into(
     transport: ZapTransport,
     opcode: ZapOpcode,
     request_id: u32,
@@ -2846,14 +2845,25 @@ fn write_zap_response_frame_fast(
     } else {
         ZAP_FLAG_ERROR
     };
-    let header = encode_zap_frame_into(
+    encode_zap_frame_into(
         tx_buf,
         ZAP_FLAG_RESPONSE | transport.flag() | err_flag,
         opcode,
         request_id,
         transport.as_str(),
         resp,
-    )?;
+    )
+}
+
+fn write_zap_response_frame_fast(
+    writer: &mut impl Write,
+    transport: ZapTransport,
+    opcode: ZapOpcode,
+    request_id: u32,
+    resp: &TaskRpcResponse,
+    tx_buf: &mut Vec<u8>,
+) -> Result<ZapFrameHeader> {
+    let header = encode_zap_response_into(transport, opcode, request_id, resp, tx_buf)?;
     writer.write_all(tx_buf)?;
     writer.flush()?;
     maybe_shrink_scratch(tx_buf);
@@ -3212,6 +3222,7 @@ type PoolHandler<T> = Arc<dyn Fn(T, &mut Vec<u8>, &mut Vec<u8>) + Send + Sync>;
 
 struct WorkerPool<T: Send + 'static> {
     name: &'static str,
+    max_workers: usize,
     state: Arc<(Mutex<PoolState<T>>, Condvar)>,
     handler: PoolHandler<T>,
 }
@@ -3221,8 +3232,17 @@ impl<T: Send + 'static> WorkerPool<T> {
         name: &'static str,
         handler: impl Fn(T, &mut Vec<u8>, &mut Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
+        Self::new_bounded(name, usize::MAX, handler)
+    }
+
+    fn new_bounded(
+        name: &'static str,
+        max_workers: usize,
+        handler: impl Fn(T, &mut Vec<u8>, &mut Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             name,
+            max_workers: max_workers.max(1),
             state: Arc::new((
                 Mutex::new(PoolState {
                     queue: VecDeque::new(),
@@ -3243,7 +3263,7 @@ impl<T: Send + 'static> WorkerPool<T> {
             return;
         }
         st.queue.push_back(item);
-        if st.idle_workers >= st.queue.len() {
+        if st.idle_workers >= st.queue.len() || st.total_workers >= self.max_workers {
             drop(st);
             cvar.notify_one();
             return;
@@ -3387,44 +3407,143 @@ where
     }
 }
 
-/// Wrapper implementing `BufRead + Write` over `BufReader<SharedUnixStream>` with zero `try_clone()`.
-struct BufferedUnixConn(BufReader<SharedUnixStream>);
+/// Bounded worker concurrency for I/O-bound / blocking RPCs multiplexed on a single
+/// persistent `zap+unix://` connection.
+const MAX_ZAP_DISPATCH_WORKERS: usize = 64;
 
-impl Read for BufferedUnixConn {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
+/// Fast in-memory RPCs and `Shutdown` execute inline on the reader thread (zero thread-hop
+/// overhead, preserving sub-30us p50 latency). Potentially blocking or I/O-heavy RPCs
+/// (image pulls, rootfs materialization, CNI, VM start/stop/exec/checkpoint) dispatch onto
+/// the shared RPC pool so a slow call never head-of-line blocks subsequent requests sent on
+/// the same multiplexed `zap+unix://` socket.
+const fn opcode_runs_concurrently(opcode: ZapOpcode) -> bool {
+    !matches!(
+        opcode,
+        ZapOpcode::Shutdown
+            | ZapOpcode::Capabilities
+            | ZapOpcode::Connect
+            | ZapOpcode::State
+            | ZapOpcode::Pids
+            | ZapOpcode::Stats
+            | ZapOpcode::Update
+            | ZapOpcode::ResizePty
+            | ZapOpcode::CloseIO
+            | ZapOpcode::CriVersion
+            | ZapOpcode::CriStatus
+            | ZapOpcode::CriPodSandboxStatus
+            | ZapOpcode::CriListPodSandbox
+            | ZapOpcode::CriContainerStatus
+            | ZapOpcode::CriListContainers
+            | ZapOpcode::CriImageStatus
+            | ZapOpcode::CriListImages
+    )
 }
 
-impl BufRead for BufferedUnixConn {
-    #[inline]
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.0.fill_buf()
-    }
-
-    #[inline]
-    fn consume(&mut self, amt: usize) {
-        self.0.consume(amt);
-    }
+struct UnixRpcJob {
+    header: ZapFrameHeader,
+    req: TaskRpcRequest,
+    writer: Arc<Mutex<SharedUnixStream>>,
+    _conn_guard: Arc<ConnGuard<Arc<UnixStream>>>,
 }
 
-impl Write for BufferedUnixConn {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.get_mut().write(buf)
-    }
+fn write_encoded_unix_frame(
+    writer: &Mutex<SharedUnixStream>,
+    tx_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let res = {
+        let mut w = writer.lock().unwrap();
+        w.write_all(tx_buf).and_then(|()| w.flush())
+    };
+    maybe_shrink_scratch(tx_buf);
+    res
+}
 
-    #[inline]
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.get_mut().flush()
+fn serve_zap_unix_conn(
+    stream: UnixStream,
+    service: &TaskService,
+    tracker: &Arc<ListenerTracker<Arc<UnixStream>>>,
+    dispatch_pool: &WorkerPool<UnixRpcJob>,
+    rx_buf: &mut Vec<u8>,
+    tx_buf: &mut Vec<u8>,
+) {
+    let shared = Arc::new(stream);
+    let conn_id = Some(tracker.register(Arc::clone(&shared)));
+    let conn_guard = Arc::new(ConnGuard {
+        tracker: Arc::clone(tracker),
+        conn_id,
+    });
+    let writer = Arc::new(Mutex::new(SharedUnixStream(Arc::clone(&shared))));
+    let mut reader = BufReader::with_capacity(ZAP_READ_BUF_CAP, SharedUnixStream(shared));
+
+    loop {
+        if service.runtime().is_shutdown() {
+            return;
+        }
+        let (header, req) =
+            match read_zap_request_frame_bufread(&mut reader, ZapTransport::Unix, rx_buf) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return,
+                Err(e) => {
+                    if service.runtime().is_shutdown() {
+                        return;
+                    }
+                    if let Some(io_err) = e.downcast_ref::<io::Error>() {
+                        if matches!(
+                            io_err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) {
+                            continue;
+                        }
+                    }
+                    tracing::warn!("rejected invalid/non-ZAP frame on zap+unix stream: {e:#}");
+                    return;
+                }
+            };
+
+        if opcode_runs_concurrently(header.opcode) {
+            dispatch_pool.submit(UnixRpcJob {
+                header,
+                req,
+                writer: Arc::clone(&writer),
+                _conn_guard: Arc::clone(&conn_guard),
+            });
+            continue;
+        }
+
+        let held = if header.opcode == ZapOpcode::Shutdown {
+            conn_id.and_then(|id| tracker.unregister(id))
+        } else {
+            None
+        };
+
+        let resp = service.dispatch(req);
+        let write_res = encode_zap_response_into(
+            ZapTransport::Unix,
+            header.opcode,
+            header.request_id,
+            &resp,
+            tx_buf,
+        )
+        .and_then(|_| write_encoded_unix_frame(&writer, tx_buf).map_err(anyhow::Error::from));
+
+        if service.runtime().is_shutdown() {
+            return;
+        }
+        if let (Some(id), Some(s)) = (conn_id, held) {
+            tracker.conns.lock().unwrap().insert(id, s);
+        }
+        if let Err(e) = write_res {
+            tracing::warn!("ZAP write error on zap+unix: {e:#}");
+            return;
+        }
     }
 }
 
 /// Serve native ZAP1 (`zap-v1` / `zap+unix://`) Task & CRI RPC requests concurrently until `Shutdown`.
 ///
-/// Uses blocking `accept()` with an instant shutdown waker (~0% idle CPU, zero 10ms accept jitter)
-/// and an elastic worker pool reusing warm threads and scratch buffers.
+/// Uses blocking `accept()` with an instant shutdown waker (~0% idle CPU, zero 10ms accept jitter),
+/// an elastic connection worker pool, and a bounded concurrent RPC dispatch pool so blocking calls
+/// (such as `CriPullImage`) never head-of-line block other RPCs even on a single multiplexed socket.
 /// Connections sending non-ZAP1 frames are cleanly rejected and closed without crashing the server.
 pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
     let wake_path = listener
@@ -3453,28 +3572,39 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
         });
     }
 
+    let svc_rpc = Arc::clone(&service);
+    let dispatch_pool = Arc::new(WorkerPool::new_bounded(
+        "hc-zap-rpc",
+        MAX_ZAP_DISPATCH_WORKERS,
+        move |job: UnixRpcJob, _rx_buf, tx_buf| {
+            if svc_rpc.runtime().is_shutdown() {
+                return;
+            }
+            let resp = svc_rpc.dispatch(job.req);
+            if let Err(e) = encode_zap_response_into(
+                ZapTransport::Unix,
+                job.header.opcode,
+                job.header.request_id,
+                &resp,
+                tx_buf,
+            ) {
+                tracing::warn!("ZAP encode error on zap+unix: {e:#}");
+                return;
+            }
+            if let Err(e) = write_encoded_unix_frame(&job.writer, tx_buf) {
+                if !svc_rpc.runtime().is_shutdown() {
+                    tracing::warn!("ZAP write error on zap+unix: {e:#}");
+                }
+                let _ = job.writer.lock().unwrap().0.shutdown(Shutdown::Both);
+            }
+        },
+    ));
+
     let svc_pool = Arc::clone(&service);
     let trk_pool = Arc::clone(&tracker);
+    let rpc_pool = Arc::clone(&dispatch_pool);
     let pool = WorkerPool::new("hc-zap-unix", move |stream: UnixStream, rx_buf, tx_buf| {
-        let shared = Arc::new(stream);
-        let conn_id = Some(trk_pool.register(Arc::clone(&shared)));
-        let _guard = ConnGuard {
-            tracker: Arc::clone(&trk_pool),
-            conn_id,
-        };
-        let mut conn = BufferedUnixConn(BufReader::with_capacity(
-            ZAP_READ_BUF_CAP,
-            SharedUnixStream(shared),
-        ));
-        serve_zap_buffered(
-            &mut conn,
-            ZapTransport::Unix,
-            &svc_pool,
-            &trk_pool,
-            conn_id,
-            rx_buf,
-            tx_buf,
-        );
+        serve_zap_unix_conn(stream, &svc_pool, &trk_pool, &rpc_pool, rx_buf, tx_buf);
     });
 
     while !service.runtime().is_shutdown() {
@@ -3501,6 +3631,7 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
         }
     }
     pool.close_and_join();
+    dispatch_pool.close_and_join();
     Ok(())
 }
 

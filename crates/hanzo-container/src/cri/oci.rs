@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -22,6 +24,25 @@ use crate::cri::registry::{
 #[cfg(test)]
 use crate::cri::registry::is_loopback_host;
 use crate::cri::types::CriAuthConfig;
+
+const DEFAULT_OCI_PULL_CONCURRENCY: usize = 4;
+const MAX_OCI_PULL_CONCURRENCY: usize = 8;
+
+fn oci_pull_concurrency() -> usize {
+    std::env::var("HANZO_OCI_PULL_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_OCI_PULL_CONCURRENCY))
+        .unwrap_or(DEFAULT_OCI_PULL_CONCURRENCY)
+}
+
+struct OciPullCtx<'a> {
+    agent: &'a ureq::Agent,
+    base_url: &'a str,
+    repository: &'a str,
+    auth: Option<&'a CriAuthConfig>,
+    mirror_base: Option<&'a str>,
+}
 
 /// Accept header covering OCI Image Index, Docker Manifest List, OCI Manifest, and Docker v2 Manifest.
 pub const MANIFEST_ACCEPT_HEADER: &str = concat!(
@@ -611,26 +632,22 @@ fn pull_oci_image_from_endpoint(
     crate::cri::layers::set_dir_0755(&staging_rootfs);
 
     let mut total_bytes = manifest_bytes.len() as u64 + config_bytes.len() as u64;
+    let pull_ctx = OciPullCtx {
+        agent,
+        base_url,
+        repository: &parsed.repository,
+        auth,
+        mirror_base,
+    };
     let unpack_result: Result<()> = (|| {
-        for (idx, layer) in manifest.layers.iter().enumerate() {
-            let blob_url = format!("{base_url}/v2/{}/blobs/{}", parsed.repository, layer.digest);
-            let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
-            let layer_bytes = download_and_verify_blob(
-                agent,
-                &blob_url,
-                &layer.digest,
-                &tmp_blob,
-                auth,
-                &mut bearer_token,
-                mirror_base,
-            )
-            .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
-            total_bytes += layer_bytes;
-
-            unpack_oci_layer(&tmp_blob, &layer.media_type, &staging_rootfs)
-                .with_context(|| format!("unpacking layer {idx} ({})", layer.digest))?;
-            let _ = fs::remove_file(&tmp_blob);
-        }
+        let layer_bytes = download_and_unpack_layers(
+            &pull_ctx,
+            &manifest.layers,
+            &staging_dir,
+            &staging_rootfs,
+            &mut bearer_token,
+        )?;
+        total_bytes += layer_bytes;
 
         let cfg_json = serde_json::to_vec_pretty(&image_config)?;
         fs::write(staging_dir.join("config.json"), cfg_json)?;
@@ -656,6 +673,146 @@ fn pull_oci_image_from_endpoint(
         config: image_config,
         size_bytes: total_bytes,
         rootfs_dir: final_dir.join("rootfs"),
+    })
+}
+
+/// Download OCI layers with bounded concurrency (`HANZO_OCI_PULL_CONCURRENCY`, default 4,
+/// clamped `1..=8`) while unpacking them in strict OCI layer order (`0, 1, 2, ...`).
+fn download_and_unpack_layers(
+    ctx: &OciPullCtx<'_>,
+    layers: &[OciDescriptor],
+    staging_dir: &Path,
+    staging_rootfs: &Path,
+    bearer_token: &mut Option<String>,
+) -> Result<u64> {
+    if layers.is_empty() {
+        return Ok(0);
+    }
+
+    let concurrency = oci_pull_concurrency().min(layers.len());
+    if concurrency <= 1 {
+        let mut total_bytes = 0u64;
+        for (idx, layer) in layers.iter().enumerate() {
+            let blob_url = format!("{}/v2/{}/blobs/{}", ctx.base_url, ctx.repository, layer.digest);
+            let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
+            let layer_bytes = download_and_verify_blob(
+                ctx.agent,
+                &blob_url,
+                &layer.digest,
+                &tmp_blob,
+                ctx.auth,
+                bearer_token,
+                ctx.mirror_base,
+            )
+            .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
+            total_bytes += layer_bytes;
+
+            unpack_oci_layer(&tmp_blob, &layer.media_type, staging_rootfs)
+                .with_context(|| format!("unpacking layer {idx} ({})", layer.digest))?;
+            let _ = fs::remove_file(&tmp_blob);
+        }
+        return Ok(total_bytes);
+    }
+
+    let initial_token = bearer_token.clone();
+    let next_job = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<Result<(usize, u64)>>();
+
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            let tx = tx.clone();
+            let mut worker_token = initial_token.clone();
+            let next_job = &next_job;
+            let cancelled = &cancelled;
+            scope.spawn(move || {
+                while !cancelled.load(Ordering::Acquire) {
+                    let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                    if idx >= layers.len() {
+                        break;
+                    }
+                    let layer = &layers[idx];
+                    let blob_url =
+                        format!("{}/v2/{}/blobs/{}", ctx.base_url, ctx.repository, layer.digest);
+                    let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
+                    match download_and_verify_blob(
+                        ctx.agent,
+                        &blob_url,
+                        &layer.digest,
+                        &tmp_blob,
+                        ctx.auth,
+                        &mut worker_token,
+                        ctx.mirror_base,
+                    )
+                    .with_context(|| format!("downloading layer {idx} ({})", layer.digest))
+                    {
+                        Ok(bytes) => {
+                            if tx.send(Ok((idx, bytes))).is_err() {
+                                let _ = fs::remove_file(&tmp_blob);
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp_blob);
+                            cancelled.store(true, Ordering::Release);
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut ready: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut next_unpack = 0usize;
+        let mut total_bytes = 0u64;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        while next_unpack < layers.len() {
+            match rx.recv() {
+                Ok(Ok((idx, bytes))) => {
+                    total_bytes += bytes;
+                    ready.insert(idx, bytes);
+                    while ready.remove(&next_unpack).is_some() {
+                        let layer = &layers[next_unpack];
+                        let tmp_blob = staging_dir.join(format!("layer-{next_unpack}.blob"));
+                        let res = unpack_oci_layer(&tmp_blob, &layer.media_type, staging_rootfs)
+                            .with_context(|| {
+                                format!("unpacking layer {next_unpack} ({})", layer.digest)
+                            });
+                        let _ = fs::remove_file(&tmp_blob);
+                        if let Err(err) = res {
+                            cancelled.store(true, Ordering::Release);
+                            first_err = Some(err);
+                            break;
+                        }
+                        next_unpack += 1;
+                    }
+                    if first_err.is_some() {
+                        break;
+                    }
+                }
+                Ok(Err(err)) => {
+                    cancelled.store(true, Ordering::Release);
+                    first_err = Some(err);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        drop(rx);
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        ensure!(
+            next_unpack == layers.len(),
+            "OCI layer pipeline exited after {next_unpack}/{} layers",
+            layers.len()
+        );
+        Ok(total_bytes)
     })
 }
 
@@ -1011,6 +1168,8 @@ mod tests {
         let l2_dig = layer2_digest.clone();
 
         let server = std::thread::spawn(move || {
+            let mut served_l1 = false;
+            let mut served_l2 = false;
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -1057,8 +1216,10 @@ mod tests {
                 } else if path == format!("/v2/hanzo/demo/blobs/{c_dig}") {
                     ("application/vnd.oci.image.config.v1+json", &config_json)
                 } else if path == format!("/v2/hanzo/demo/blobs/{l1_dig}") {
+                    served_l1 = true;
                     ("application/vnd.oci.image.layer.v1.tar+gzip", &layer1)
                 } else if path == format!("/v2/hanzo/demo/blobs/{l2_dig}") {
+                    served_l2 = true;
                     ("application/vnd.oci.image.layer.v1.tar+gzip", &layer2)
                 } else {
                     let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1070,7 +1231,7 @@ mod tests {
                 );
                 let _ = s.write_all(hdr.as_bytes());
                 let _ = s.write_all(body);
-                if path == format!("/v2/hanzo/demo/blobs/{l2_dig}") {
+                if served_l1 && served_l2 {
                     break;
                 }
             }
@@ -1873,5 +2034,369 @@ mirrors:
             fs::read_to_string(pulled.rootfs_dir.join("etc/source.txt")).unwrap(),
             "from-mirror-with-upstream-auth\n"
         );
+    }
+
+    #[test]
+    fn pulls_layers_concurrently_and_unpacks_in_strict_oci_order() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[("HANZO_OCI_PULL_CONCURRENCY", Some("4"))]);
+
+        // 4 synthetic layers with overwrites, single whiteout, opaque dir whiteout,
+        // and re-creation of a previously whiteout'd file.
+        // Layer 0 intentionally has higher latency than layers 1..3 so later layers
+        // finish downloading FIRST, proving strict in-order OCI unpacking.
+        let l0 = build_gzip_tar(&[
+            ("etc/order.txt", b"layer-0\n"),
+            ("etc/keep0.txt", b"from-0\n"),
+            ("etc/delete-me.txt", b"stale-0\n"),
+            ("etc/reborn.txt", b"v0\n"),
+            ("var/cache/old-a.txt", b"old-a\n"),
+        ]);
+        let l1 = build_gzip_tar(&[
+            ("etc/order.txt", b"layer-1\n"),
+            ("etc/.wh.delete-me.txt", b""),
+            ("etc/.wh.reborn.txt", b""),
+            ("var/cache/old-b.txt", b"old-b\n"),
+        ]);
+        let l2 = build_gzip_tar(&[
+            ("etc/order.txt", b"layer-2\n"),
+            ("var/cache/.wh..wh..opq", b""),
+            ("var/cache/fresh.txt", b"from-2\n"),
+            ("etc/reborn.txt", b"v2\n"),
+        ]);
+        let l3 = build_gzip_tar(&[
+            ("etc/order.txt", b"layer-3\n"),
+            ("etc/final.txt", b"from-3\n"),
+        ]);
+
+        let layers_data: Vec<(String, Vec<u8>, Duration)> = vec![
+            (
+                format!("sha256:{:x}", Sha256::digest(&l0)),
+                l0,
+                Duration::from_millis(160),
+            ),
+            (
+                format!("sha256:{:x}", Sha256::digest(&l1)),
+                l1,
+                Duration::from_millis(100),
+            ),
+            (
+                format!("sha256:{:x}", Sha256::digest(&l2)),
+                l2,
+                Duration::from_millis(100),
+            ),
+            (
+                format!("sha256:{:x}", Sha256::digest(&l3)),
+                l3,
+                Duration::from_millis(100),
+            ),
+        ];
+
+        let config_json = serde_json::to_vec(&serde_json::json!({
+            "architecture": current_oci_arch(),
+            "os": "linux",
+            "config": {}
+        }))
+        .unwrap();
+        let config_digest = format!("sha256:{:x}", Sha256::digest(&config_json));
+        let manifest_layers: Vec<serde_json::Value> = layers_data
+            .iter()
+            .map(|(dig, bytes, _)| {
+                serde_json::json!({
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": dig,
+                    "size": bytes.len(),
+                })
+            })
+            .collect();
+        let manifest_json = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len(),
+            },
+            "layers": manifest_layers,
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let layer_window: Arc<std::sync::Mutex<(Option<Instant>, Option<Instant>)>> =
+            Arc::new(std::sync::Mutex::new((None, None)));
+
+        let srv_stop = Arc::clone(&stop);
+        let srv_in_flight = Arc::clone(&in_flight);
+        let srv_max = Arc::clone(&max_in_flight);
+        let srv_window = Arc::clone(&layer_window);
+        let srv_cfg_dig = config_digest.clone();
+        let srv_cfg = Arc::new(config_json);
+        let srv_manifest = Arc::new(manifest_json);
+        let srv_layers = Arc::new(layers_data);
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for stream in listener.incoming().flatten() {
+                if srv_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let in_flight = Arc::clone(&srv_in_flight);
+                let max_in_flight = Arc::clone(&srv_max);
+                let window = Arc::clone(&srv_window);
+                let cfg_dig = srv_cfg_dig.clone();
+                let cfg = Arc::clone(&srv_cfg);
+                let manifest = Arc::clone(&srv_manifest);
+                let layers = Arc::clone(&srv_layers);
+                handlers.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut s = stream;
+                    let (ct, body): (&str, &[u8]) = if path == "/v2/hanzo/pipe/manifests/v1" {
+                        ("application/vnd.oci.image.manifest.v1+json", manifest.as_slice())
+                    } else if path == format!("/v2/hanzo/pipe/blobs/{cfg_dig}") {
+                        ("application/vnd.oci.image.config.v1+json", cfg.as_slice())
+                    } else if let Some((_, bytes, delay)) = layers
+                        .iter()
+                        .find(|(dig, _, _)| path == format!("/v2/hanzo/pipe/blobs/{dig}"))
+                    {
+                        let t_start = Instant::now();
+                        {
+                            let mut w = window.lock().unwrap();
+                            w.0.get_or_insert(t_start);
+                        }
+                        let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::sleep(*delay);
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        {
+                            let mut w = window.lock().unwrap();
+                            w.1 = Some(Instant::now());
+                        }
+                        ("application/vnd.oci.image.layer.v1.tar+gzip", bytes.as_slice())
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(body);
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let pulled =
+            pull_oci_image(tmp.path(), &format!("{addr}/hanzo/pipe:v1"), None).unwrap();
+        let total_elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().unwrap();
+
+        let observed_peak = max_in_flight.load(Ordering::Acquire);
+        let (first_layer_at, last_layer_at) = *layer_window.lock().unwrap();
+        let layer_span = last_layer_at
+            .unwrap()
+            .saturating_duration_since(first_layer_at.unwrap());
+        eprintln!(
+            "BENCH oci_concurrent_pull: peak={observed_peak} layer_span={layer_span:?} total={total_elapsed:?} (sequential_sum=460ms)"
+        );
+        assert!(
+            observed_peak >= 2,
+            "expected >=2 concurrent in-flight layer GETs, observed {observed_peak}"
+        );
+        // Sequential sum of per-layer delays is 160 + 100 + 100 + 100 = 460ms;
+        // concurrent 4-way pull overlaps all 4 transfers into ~160ms.
+        assert!(
+            layer_span < Duration::from_millis(380),
+            "expected concurrent layer download span << 460ms sequential sum, got {layer_span:?} (peak={observed_peak}, total={total_elapsed:?})"
+        );
+
+        // Verify strict OCI layer ordering 0 -> 1 -> 2 -> 3 despite layer 0 finishing last.
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/order.txt")).unwrap(),
+            "layer-3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/keep0.txt")).unwrap(),
+            "from-0\n"
+        );
+        assert!(!pulled.rootfs_dir.join("etc/delete-me.txt").exists());
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/reborn.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(!pulled.rootfs_dir.join("var/cache/old-a.txt").exists());
+        assert!(!pulled.rootfs_dir.join("var/cache/old-b.txt").exists());
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("var/cache/fresh.txt")).unwrap(),
+            "from-2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/final.txt")).unwrap(),
+            "from-3\n"
+        );
+
+        // Verify no leftover staging directories or .blob files remain.
+        for entry in fs::read_dir(tmp.path()).unwrap().flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            assert!(!s.starts_with(".pull-"), "leftover staging dir {s}");
+        }
+    }
+
+    #[test]
+    fn cancels_concurrent_layer_downloads_and_cleans_staging_on_error() {
+        use std::sync::Arc;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[("HANZO_OCI_PULL_CONCURRENCY", Some("2"))]);
+
+        let good = build_gzip_tar(&[("a.txt", b"ok\n")]);
+        let good_dig = format!("sha256:{:x}", Sha256::digest(&good));
+        let bad_dig =
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+
+        let config_json = serde_json::to_vec(&serde_json::json!({
+            "architecture": current_oci_arch(),
+            "os": "linux",
+            "config": {}
+        }))
+        .unwrap();
+        let config_digest = format!("sha256:{:x}", Sha256::digest(&config_json));
+        let manifest_json = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len(),
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": good_dig,
+                    "size": good.len(),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": bad_dig,
+                    "size": good.len(),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": good_dig,
+                    "size": good.len(),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": good_dig,
+                    "size": good.len(),
+                }
+            ]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+        let cfg_dig = config_digest.clone();
+        let g_dig = good_dig.clone();
+        let b_dig = bad_dig.clone();
+        let srv = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for stream in listener.incoming().flatten() {
+                if srv_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let cfg_dig = cfg_dig.clone();
+                let g_dig = g_dig.clone();
+                let b_dig = b_dig.clone();
+                let cfg = config_json.clone();
+                let manifest = manifest_json.clone();
+                let good_bytes = good.clone();
+                handlers.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut s = stream;
+                    let body: &[u8] = if path == "/v2/hanzo/fail/manifests/v1" {
+                        &manifest
+                    } else if path == format!("/v2/hanzo/fail/blobs/{cfg_dig}") {
+                        &cfg
+                    } else if path == format!("/v2/hanzo/fail/blobs/{g_dig}")
+                        || path == format!("/v2/hanzo/fail/blobs/{b_dig}")
+                    {
+                        &good_bytes
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(body);
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let err = pull_oci_image(tmp.path(), &format!("{addr}/hanzo/fail:v1"), None).unwrap_err();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        srv.join().unwrap();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("downloading layer 1"), "unexpected err: {msg}");
+        assert!(msg.contains("digest mismatch"), "unexpected err: {msg}");
+
+        // Staging dir must be cleaned up on error.
+        for entry in fs::read_dir(tmp.path()).unwrap().flatten() {
+            let s = entry.file_name().to_string_lossy().to_string();
+            assert!(!s.starts_with(".pull-"), "leftover staging dir {s}");
+        }
     }
 }

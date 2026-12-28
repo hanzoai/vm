@@ -92,6 +92,7 @@ pub(crate) fn build_http_agent() -> Result<ureq::Agent> {
         .http_status_as_error(false)
         .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
         .timeout_global(Some(DEFAULT_GLOBAL_TIMEOUT))
+        .max_idle_connections_per_host(8)
         .build();
     Ok(config.new_agent())
 }

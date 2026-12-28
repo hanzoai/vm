@@ -12,7 +12,7 @@
 //!   (`seal_manifest` / `unseal_manifest`, `CompatSpec`, `SuspendKind`),
 //!   delivering a strict feature superset over Kata Containers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -806,7 +806,51 @@ impl Default for RuntimeConfig {
 struct RuntimeInner {
     sandboxes: HashMap<String, SandboxRecord>,
     containers: HashMap<String, ContainerRecord>,
+    starting: HashSet<(String, String)>,
+    checkpointing: HashSet<String>,
     shutdown_requested: bool,
+}
+
+struct StartGuard<'a> {
+    inner: &'a Mutex<RuntimeInner>,
+    key: Option<(String, String)>,
+}
+
+impl<'a> StartGuard<'a> {
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.starting.remove(&key);
+            }
+        }
+    }
+}
+
+struct CheckpointGuard<'a> {
+    inner: &'a Mutex<RuntimeInner>,
+    sandbox_id: Option<String>,
+}
+
+impl<'a> CheckpointGuard<'a> {
+    fn disarm(&mut self) {
+        self.sandbox_id = None;
+    }
+}
+
+impl Drop for CheckpointGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sb_id) = self.sandbox_id.take() {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.checkpointing.remove(&sb_id);
+            }
+        }
+    }
 }
 
 /// Thread-safe Pod Sandbox and multi-container lifecycle manager.
@@ -829,6 +873,8 @@ impl RuntimeManager {
             inner: Mutex::new(RuntimeInner {
                 sandboxes: HashMap::new(),
                 containers: HashMap::new(),
+                starting: HashSet::new(),
+                checkpointing: HashSet::new(),
                 shutdown_requested: false,
             }),
             state_notify: Condvar::new(),
@@ -1049,79 +1095,29 @@ impl RuntimeManager {
     }
 
     /// Start a sandbox microVM, workload container, or exec process.
+    ///
+    /// Never holds `self.inner` across blocking hypervisor operations (`vm.start()`,
+    /// `vm.wait_ready()`, or `vm.spawn_process()`), so concurrent status/create/start
+    /// RPCs on other sandboxes and containers never stall.
     pub fn start(&self, id: &str, exec_id: &str) -> Result<u32> {
-        let mut inner = self.inner.lock().unwrap();
-        let (role, sandbox_id) = {
-            let ctr = inner
-                .containers
-                .get(id)
-                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
-            (ctr.role, ctr.sandbox_id.clone())
-        };
-
-        if !exec_id.is_empty() {
-            let vm = {
-                let sb = inner
-                    .sandboxes
-                    .get(&sandbox_id)
-                    .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
-                ensure!(
-                    sb.state == SandboxState::Running,
-                    "cannot start exec '{}' when sandbox '{}' is {:?}",
-                    exec_id,
-                    sandbox_id,
-                    sb.state
-                );
-                Arc::clone(&sb.vm)
+        let start_key = (id.to_string(), exec_id.to_string());
+        let (role, sandbox_id, vm, plan, stdio) = {
+            let mut inner = self.inner.lock().unwrap();
+            ensure!(
+                !inner.starting.contains(&start_key),
+                "process '{}' (exec='{}') is already starting",
+                id,
+                exec_id
+            );
+            let (role, sandbox_id) = {
+                let ctr = inner
+                    .containers
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+                (ctr.role, ctr.sandbox_id.clone())
             };
 
-            let ctr = inner.containers.get_mut(id).unwrap();
-            let proc = ctr
-                .execs
-                .get_mut(exec_id)
-                .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?;
-            ensure!(
-                proc.status == TaskStatus::Created,
-                "exec '{}' is in state {:?}, expected CREATED",
-                exec_id,
-                proc.status
-            );
-            let handle = vm.spawn_process(&proc.plan, &proc.stdio)?;
-            let pid = handle.pid();
-            proc.pid = pid;
-            proc.status = TaskStatus::Running;
-            proc.handle = Some(handle);
-            self.state_notify.notify_all();
-            return Ok(pid);
-        }
-
-        match role {
-            ContainerRole::Sandbox => {
-                let sb = inner
-                    .sandboxes
-                    .get_mut(&sandbox_id)
-                    .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
-                ensure!(
-                    matches!(sb.state, SandboxState::Created | SandboxState::Checkpointed),
-                    "sandbox '{}' cannot start from state {:?}",
-                    sandbox_id,
-                    sb.state
-                );
-                sb.vm.start()?;
-                sb.vm.wait_ready()?;
-                sb.state = SandboxState::Running;
-                let vm = Arc::clone(&sb.vm);
-
-                let ctr = inner.containers.get_mut(id).unwrap();
-                let handle = vm.spawn_process(&ctr.main_process.plan, &ctr.main_process.stdio)?;
-                let pid = handle.pid();
-                ctr.main_process.pid = pid;
-                ctr.main_process.status = TaskStatus::Running;
-                ctr.main_process.handle = Some(handle);
-                self.state_notify.notify_all();
-                Ok(pid)
-            }
-            ContainerRole::Workload => {
+            let (vm, plan, stdio) = if !exec_id.is_empty() {
                 let vm = {
                     let sb = inner
                         .sandboxes
@@ -1129,30 +1125,140 @@ impl RuntimeManager {
                         .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
                     ensure!(
                         sb.state == SandboxState::Running,
-                        "parent sandbox '{}' must be RUNNING before starting workload container '{}' (state={:?})",
+                        "cannot start exec '{}' when sandbox '{}' is {:?}",
+                        exec_id,
                         sandbox_id,
-                        id,
                         sb.state
                     );
                     Arc::clone(&sb.vm)
                 };
-
-                let ctr = inner.containers.get_mut(id).unwrap();
+                let ctr = inner.containers.get(id).unwrap();
+                let proc = ctr
+                    .execs
+                    .get(exec_id)
+                    .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?;
                 ensure!(
-                    ctr.main_process.status == TaskStatus::Created,
-                    "workload container '{}' is in state {:?}, expected CREATED",
-                    id,
-                    ctr.main_process.status
+                    proc.status == TaskStatus::Created,
+                    "exec '{}' is in state {:?}, expected CREATED",
+                    exec_id,
+                    proc.status
                 );
-                let handle = vm.spawn_process(&ctr.main_process.plan, &ctr.main_process.stdio)?;
-                let pid = handle.pid();
-                ctr.main_process.pid = pid;
-                ctr.main_process.status = TaskStatus::Running;
-                ctr.main_process.handle = Some(handle);
-                self.state_notify.notify_all();
-                Ok(pid)
-            }
+                (vm, proc.plan.clone(), proc.stdio.clone())
+            } else {
+                match role {
+                    ContainerRole::Sandbox => {
+                        let sb = inner
+                            .sandboxes
+                            .get(&sandbox_id)
+                            .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
+                        ensure!(
+                            matches!(sb.state, SandboxState::Created | SandboxState::Checkpointed),
+                            "sandbox '{}' cannot start from state {:?}",
+                            sandbox_id,
+                            sb.state
+                        );
+                        let vm = Arc::clone(&sb.vm);
+                        let ctr = inner.containers.get(id).unwrap();
+                        (
+                            vm,
+                            ctr.main_process.plan.clone(),
+                            ctr.main_process.stdio.clone(),
+                        )
+                    }
+                    ContainerRole::Workload => {
+                        let vm = {
+                            let sb = inner
+                                .sandboxes
+                                .get(&sandbox_id)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("sandbox '{}' not found", sandbox_id)
+                                })?;
+                            ensure!(
+                                sb.state == SandboxState::Running,
+                                "parent sandbox '{}' must be RUNNING before starting workload container '{}' (state={:?})",
+                                sandbox_id,
+                                id,
+                                sb.state
+                            );
+                            Arc::clone(&sb.vm)
+                        };
+                        let ctr = inner.containers.get(id).unwrap();
+                        ensure!(
+                            ctr.main_process.status == TaskStatus::Created,
+                            "workload container '{}' is in state {:?}, expected CREATED",
+                            id,
+                            ctr.main_process.status
+                        );
+                        (
+                            vm,
+                            ctr.main_process.plan.clone(),
+                            ctr.main_process.stdio.clone(),
+                        )
+                    }
+                }
+            };
+
+            inner.starting.insert(start_key.clone());
+            (role, sandbox_id, vm, plan, stdio)
+        };
+
+        let mut start_guard = StartGuard {
+            inner: &self.inner,
+            key: Some(start_key.clone()),
+        };
+
+        // Execute blocking hypervisor boot/ready/spawn outside the runtime mutex.
+        if exec_id.is_empty() && role == ContainerRole::Sandbox {
+            vm.start()?;
+            vm.wait_ready()?;
         }
+        let handle = vm.spawn_process(&plan, &stdio)?;
+        let pid = handle.pid();
+
+        let mut inner = self.inner.lock().unwrap();
+        inner.starting.remove(&start_key);
+        start_guard.disarm();
+
+        if !exec_id.is_empty() {
+            let Some(ctr) = inner.containers.get_mut(id) else {
+                drop(inner);
+                let _ = handle.send_signal(9);
+                bail!("container '{}' removed while starting exec '{}'", id, exec_id);
+            };
+            let Some(proc) = ctr.execs.get_mut(exec_id) else {
+                drop(inner);
+                let _ = handle.send_signal(9);
+                bail!("exec '{}' removed while starting in '{}'", exec_id, id);
+            };
+            proc.pid = pid;
+            proc.status = TaskStatus::Running;
+            proc.handle = Some(handle);
+            self.state_notify.notify_all();
+            return Ok(pid);
+        }
+
+        if role == ContainerRole::Sandbox {
+            let Some(sb) = inner.sandboxes.get_mut(&sandbox_id) else {
+                drop(inner);
+                let _ = handle.send_signal(9);
+                let _ = vm.stop();
+                bail!("sandbox '{}' removed while starting", sandbox_id);
+            };
+            sb.state = SandboxState::Running;
+        }
+        let Some(ctr) = inner.containers.get_mut(id) else {
+            drop(inner);
+            let _ = handle.send_signal(9);
+            if role == ContainerRole::Sandbox {
+                let _ = vm.stop();
+            }
+            bail!("container '{}' removed while starting", id);
+        };
+        ctr.main_process.pid = pid;
+        ctr.main_process.status = TaskStatus::Running;
+        ctr.main_process.handle = Some(handle);
+        self.state_notify.notify_all();
+        Ok(pid)
     }
 
     /// Query state of a container or exec process.
@@ -1233,18 +1339,17 @@ impl RuntimeManager {
 
     /// Pause the sandbox microVM vCPUs and mark attached running containers PAUSED.
     pub fn pause(&self, id: &str) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let sandbox_id = inner
-            .containers
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?
-            .sandbox_id
-            .clone();
-
-        let attached = {
+        let (sandbox_id, vm) = {
+            let inner = self.inner.lock().unwrap();
+            let sandbox_id = inner
+                .containers
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?
+                .sandbox_id
+                .clone();
             let sb = inner
                 .sandboxes
-                .get_mut(&sandbox_id)
+                .get(&sandbox_id)
                 .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
             ensure!(
                 sb.state == SandboxState::Running,
@@ -1252,7 +1357,17 @@ impl RuntimeManager {
                 sandbox_id,
                 sb.state
             );
-            sb.vm.pause()?;
+            (sandbox_id, Arc::clone(&sb.vm))
+        };
+
+        vm.pause()?;
+
+        let mut inner = self.inner.lock().unwrap();
+        let attached = {
+            let sb = inner
+                .sandboxes
+                .get_mut(&sandbox_id)
+                .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
             sb.state = SandboxState::Paused;
             sb.containers.clone()
         };
@@ -1274,18 +1389,17 @@ impl RuntimeManager {
 
     /// Resume a paused sandbox microVM and restore attached containers to RUNNING.
     pub fn resume(&self, id: &str) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let sandbox_id = inner
-            .containers
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?
-            .sandbox_id
-            .clone();
-
-        let attached = {
+        let (sandbox_id, vm) = {
+            let inner = self.inner.lock().unwrap();
+            let sandbox_id = inner
+                .containers
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?
+                .sandbox_id
+                .clone();
             let sb = inner
                 .sandboxes
-                .get_mut(&sandbox_id)
+                .get(&sandbox_id)
                 .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
             ensure!(
                 sb.state == SandboxState::Paused,
@@ -1293,7 +1407,17 @@ impl RuntimeManager {
                 sandbox_id,
                 sb.state
             );
-            sb.vm.resume()?;
+            (sandbox_id, Arc::clone(&sb.vm))
+        };
+
+        vm.resume()?;
+
+        let mut inner = self.inner.lock().unwrap();
+        let attached = {
+            let sb = inner
+                .sandboxes
+                .get_mut(&sandbox_id)
+                .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
             sb.state = SandboxState::Running;
             sb.containers.clone()
         };
@@ -1315,36 +1439,52 @@ impl RuntimeManager {
 
     /// Forward a POSIX signal to a container process or exec process (or all processes in container).
     pub fn kill(&self, id: &str, exec_id: &str, signal: u32, all: bool) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let ctr = inner
-            .containers
-            .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+        let (primary_handle, extra_handles) = {
+            let inner = self.inner.lock().unwrap();
+            let ctr = inner
+                .containers
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
 
-        if !exec_id.is_empty() {
-            let proc = ctr
-                .execs
-                .get_mut(exec_id)
-                .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?;
-            if let Some(ref handle) = proc.handle {
-                handle.send_signal(signal)?;
+            if !exec_id.is_empty() {
+                let proc = ctr
+                    .execs
+                    .get(exec_id)
+                    .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?;
+                (proc.handle.clone(), Vec::new())
+            } else {
+                let extras = if all {
+                    ctr.execs
+                        .values()
+                        .filter_map(|p| p.handle.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (ctr.main_process.handle.clone(), extras)
             }
-            proc.refresh_exit();
-            self.state_notify.notify_all();
-            return Ok(());
-        }
+        };
 
-        if let Some(ref handle) = ctr.main_process.handle {
+        if let Some(ref handle) = primary_handle {
             handle.send_signal(signal)?;
         }
-        ctr.main_process.refresh_exit();
+        for handle in &extra_handles {
+            let _ = handle.send_signal(signal);
+        }
 
-        if all {
-            for proc in ctr.execs.values_mut() {
-                if let Some(ref handle) = proc.handle {
-                    let _ = handle.send_signal(signal);
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(ctr) = inner.containers.get_mut(id) {
+            if !exec_id.is_empty() {
+                if let Some(proc) = ctr.execs.get_mut(exec_id) {
+                    proc.refresh_exit();
                 }
-                proc.refresh_exit();
+            } else {
+                ctr.main_process.refresh_exit();
+                if all {
+                    for proc in ctr.execs.values_mut() {
+                        proc.refresh_exit();
+                    }
+                }
             }
         }
         self.state_notify.notify_all();
@@ -1643,25 +1783,52 @@ impl RuntimeManager {
 
     /// Seal a Pod Sandbox checkpoint using `vm-store` AES-256-GCM authenticated
     /// manifests plus optional live memory snapshot (strict superset over Kata).
+    ///
+    /// Releases `self.inner` before memory snapshot, disk hashing, and manifest I/O.
     pub fn checkpoint(&self, params: CheckpointParams) -> Result<CheckpointReceipt> {
-        let mut inner = self.inner.lock().unwrap();
-        let sandbox_id = inner
-            .containers
-            .get(&params.id)
-            .ok_or_else(|| anyhow::anyhow!("container '{}' not found", params.id))?
-            .sandbox_id
-            .clone();
+        let (sandbox_id, vm, was_running, cpus, memory_mb, launch_digest, next_gen, next_round, parent_manifest_digest) = {
+            let mut inner = self.inner.lock().unwrap();
+            let sandbox_id = inner
+                .containers
+                .get(&params.id)
+                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", params.id))?
+                .sandbox_id
+                .clone();
 
-        let sb = inner
-            .sandboxes
-            .get_mut(&sandbox_id)
-            .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
-        ensure!(
-            matches!(sb.state, SandboxState::Running | SandboxState::Paused),
-            "cannot checkpoint sandbox '{}' from state {:?}",
-            sandbox_id,
-            sb.state
-        );
+            ensure!(
+                !inner.checkpointing.contains(&sandbox_id),
+                "sandbox '{}' already has a checkpoint in progress",
+                sandbox_id
+            );
+            let sb = inner
+                .sandboxes
+                .get(&sandbox_id)
+                .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
+            ensure!(
+                matches!(sb.state, SandboxState::Running | SandboxState::Paused),
+                "cannot checkpoint sandbox '{}' from state {:?}",
+                sandbox_id,
+                sb.state
+            );
+            let snapshot = (
+                sandbox_id.clone(),
+                Arc::clone(&sb.vm),
+                sb.state == SandboxState::Running,
+                sb.plan.cpus,
+                sb.plan.memory_mb,
+                sb.launch_digest.clone(),
+                sb.generation + 1,
+                sb.round + 1,
+                sb.last_manifest_digest.clone(),
+            );
+            inner.checkpointing.insert(sandbox_id);
+            snapshot
+        };
+
+        let mut ckpt_guard = CheckpointGuard {
+            inner: &self.inner,
+            sandbox_id: Some(sandbox_id.clone()),
+        };
 
         std::fs::create_dir_all(&params.checkpoint_dir).with_context(|| {
             format!(
@@ -1670,15 +1837,16 @@ impl RuntimeManager {
             )
         })?;
 
-        let was_running = sb.state == SandboxState::Running;
         if was_running {
-            sb.vm.pause()?;
-            sb.state = SandboxState::Paused;
+            vm.pause()?;
+            if let Some(sb) = self.inner.lock().unwrap().sandboxes.get_mut(&sandbox_id) {
+                sb.state = SandboxState::Paused;
+            }
         }
 
         let mem_dir = params.checkpoint_dir.join("memory-snapshot");
         let took_memory_snapshot = if params.include_memory {
-            sb.vm.snapshot(&mem_dir)?
+            vm.snapshot(&mem_dir)?
         } else {
             false
         };
@@ -1690,21 +1858,18 @@ impl RuntimeManager {
         };
 
         // Compute deterministic disk chunk root over rootfs state (or logical disk descriptor).
-        let (disk_size, chunk_hashes) = hash_rootfs_or_descriptor(&self.config.assets, &sb.id)?;
+        let (disk_size, chunk_hashes) = hash_rootfs_or_descriptor(&self.config.assets, &sandbox_id)?;
         let disk_root = compute_disk_root(disk_size, &chunk_hashes);
-
-        let next_gen = sb.generation + 1;
-        let next_round = sb.round + 1;
-        let compat = CompatSpec::current_host(sb.plan.cpus, sb.plan.memory_mb * 1024 * 1024);
+        let compat = CompatSpec::current_host(cpus, memory_mb * 1024 * 1024);
 
         let bindings = ManifestBindings {
             owner: params.owner.clone(),
-            workload_id: sb.id.clone(),
+            workload_id: sandbox_id.clone(),
             generation: next_gen,
             round: next_round,
-            image_digest: sb.launch_digest.clone(),
+            image_digest: launch_digest,
             compat,
-            parent_manifest_digest: sb.last_manifest_digest.clone(),
+            parent_manifest_digest,
             disk_root: disk_root.clone(),
             kind: kind.clone(),
         };
@@ -1725,6 +1890,13 @@ impl RuntimeManager {
         let manifest_path = params.checkpoint_dir.join("manifest.sealed.json");
         std::fs::write(&manifest_path, serde_json::to_vec(&envelope)?)?;
 
+        let mut inner = self.inner.lock().unwrap();
+        inner.checkpointing.remove(&sandbox_id);
+        ckpt_guard.disarm();
+        let sb = inner
+            .sandboxes
+            .get_mut(&sandbox_id)
+            .ok_or_else(|| anyhow::anyhow!("sandbox '{}' removed during checkpoint", sandbox_id))?;
         sb.generation = next_gen;
         sb.round = next_round;
         sb.checkpoints_taken += 1;
@@ -1733,7 +1905,7 @@ impl RuntimeManager {
         self.total_checkpoints.fetch_add(1, Ordering::Relaxed);
 
         Ok(CheckpointReceipt {
-            sandbox_id: sb.id.clone(),
+            sandbox_id,
             generation: next_gen,
             round: next_round,
             kind,
@@ -1780,24 +1952,33 @@ impl RuntimeManager {
             Some(&expected_compat),
         )?;
 
+        let vm_to_resume = {
+            let inner = self.inner.lock().unwrap();
+            let sb = inner
+                .sandboxes
+                .get(&sandbox_id)
+                .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
+            ensure!(
+                manifest.bindings.round >= sb.round,
+                "fencing violation: checkpoint round {} is older than active round {}",
+                manifest.bindings.round,
+                sb.round
+            );
+            matches!(sb.state, SandboxState::Checkpointed | SandboxState::Paused)
+                .then(|| Arc::clone(&sb.vm))
+        };
+
+        if let Some(vm) = vm_to_resume {
+            vm.resume()?;
+        }
+
         let mut inner = self.inner.lock().unwrap();
-        let current_round = inner
-            .sandboxes
-            .get(&sandbox_id)
-            .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?
-            .round;
-
-        ensure!(
-            manifest.bindings.round >= current_round,
-            "fencing violation: checkpoint round {} is older than active round {}",
-            manifest.bindings.round,
-            current_round
-        );
-
         let attached = {
-            let sb = inner.sandboxes.get_mut(&sandbox_id).unwrap();
+            let sb = inner
+                .sandboxes
+                .get_mut(&sandbox_id)
+                .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", sandbox_id))?;
             if matches!(sb.state, SandboxState::Checkpointed | SandboxState::Paused) {
-                sb.vm.resume()?;
                 sb.state = SandboxState::Running;
             }
             sb.round = manifest.bindings.round + 1;
@@ -1817,83 +1998,94 @@ impl RuntimeManager {
 
     /// Delete a stopped workload container, exec process, or Pod Sandbox (reclaiming VM & netns).
     pub fn delete(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
-        let mut inner = self.inner.lock().unwrap();
+        let (outcome, removed_sb) = {
+            let mut inner = self.inner.lock().unwrap();
 
-        if !exec_id.is_empty() {
-            let ctr = inner
-                .containers
-                .get_mut(id)
-                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
-            if let Some(proc) = ctr.execs.get_mut(exec_id) {
-                proc.refresh_exit();
-                ensure!(
-                    matches!(proc.status, TaskStatus::Created | TaskStatus::Stopped),
-                    "cannot delete running exec '{}' in '{}'",
-                    exec_id,
-                    id
-                );
+            if !exec_id.is_empty() {
+                let ctr = inner
+                    .containers
+                    .get_mut(id)
+                    .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+                if let Some(proc) = ctr.execs.get_mut(exec_id) {
+                    proc.refresh_exit();
+                    ensure!(
+                        matches!(proc.status, TaskStatus::Created | TaskStatus::Stopped),
+                        "cannot delete running exec '{}' in '{}'",
+                        exec_id,
+                        id
+                    );
+                }
+                let proc = ctr
+                    .execs
+                    .remove(exec_id)
+                    .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?;
+                return Ok(ExitOutcome {
+                    pid: proc.pid,
+                    exit_status: proc.exit_status,
+                    exited_at_unix_ns: proc.exited_at_unix_ns,
+                });
             }
-            let proc = ctr
-                .execs
-                .remove(exec_id)
-                .ok_or_else(|| anyhow::anyhow!("exec '{}' not found in '{}'", exec_id, id))?;
-            return Ok(ExitOutcome {
-                pid: proc.pid,
-                exit_status: proc.exit_status,
-                exited_at_unix_ns: proc.exited_at_unix_ns,
-            });
-        }
 
-        let (role, sandbox_id) = {
-            let ctr = inner
-                .containers
-                .get_mut(id)
-                .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
-            ctr.main_process.refresh_exit();
-            ensure!(
-                matches!(
-                    ctr.main_process.status,
-                    TaskStatus::Created | TaskStatus::Stopped
-                ),
-                "cannot delete container '{}' in state {:?} (kill it first)",
-                id,
-                ctr.main_process.status
-            );
-            (ctr.role, ctr.sandbox_id.clone())
+            let (role, sandbox_id) = {
+                let ctr = inner
+                    .containers
+                    .get_mut(id)
+                    .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+                ctr.main_process.refresh_exit();
+                ensure!(
+                    matches!(
+                        ctr.main_process.status,
+                        TaskStatus::Created | TaskStatus::Stopped
+                    ),
+                    "cannot delete container '{}' in state {:?} (kill it first)",
+                    id,
+                    ctr.main_process.status
+                );
+                (ctr.role, ctr.sandbox_id.clone())
+            };
+
+            let removed_sb = if role == ContainerRole::Sandbox {
+                // Ensure no workload containers remain attached to this sandbox.
+                if let Some(sb) = inner.sandboxes.get(&sandbox_id) {
+                    let remaining_workloads: Vec<&String> =
+                        sb.containers.iter().filter(|c| *c != id).collect();
+                    ensure!(
+                        remaining_workloads.is_empty(),
+                        "cannot delete sandbox '{}' while workload containers are still attached: {:?}",
+                        sandbox_id,
+                        remaining_workloads
+                    );
+                }
+                inner.sandboxes.remove(&sandbox_id)
+            } else {
+                if let Some(sb) = inner.sandboxes.get_mut(&sandbox_id) {
+                    sb.containers.retain(|c| c != id);
+                }
+                None
+            };
+
+            let ctr = inner.containers.remove(id).unwrap();
+            self.state_notify.notify_all();
+            (
+                ExitOutcome {
+                    pid: ctr.main_process.pid,
+                    exit_status: ctr.main_process.exit_status,
+                    exited_at_unix_ns: ctr.main_process.exited_at_unix_ns,
+                },
+                removed_sb,
+            )
         };
 
-        if role == ContainerRole::Sandbox {
-            // Ensure no workload containers remain attached to this sandbox.
-            if let Some(sb) = inner.sandboxes.get(&sandbox_id) {
-                let remaining_workloads: Vec<&String> =
-                    sb.containers.iter().filter(|c| *c != id).collect();
-                ensure!(
-                    remaining_workloads.is_empty(),
-                    "cannot delete sandbox '{}' while workload containers are still attached: {:?}",
-                    sandbox_id,
-                    remaining_workloads
-                );
-            }
-            if let Some(sb) = inner.sandboxes.remove(&sandbox_id) {
-                let _ = sb.vm.stop();
-                let _teardown = sb.network_teardown;
-            }
-        } else if let Some(sb) = inner.sandboxes.get_mut(&sandbox_id) {
-            sb.containers.retain(|c| c != id);
+        if let Some(sb) = removed_sb {
+            let _ = sb.vm.stop();
+            let _teardown = sb.network_teardown;
         }
-
-        let ctr = inner.containers.remove(id).unwrap();
-        self.state_notify.notify_all();
-        Ok(ExitOutcome {
-            pid: ctr.main_process.pid,
-            exit_status: ctr.main_process.exit_status,
-            exited_at_unix_ns: ctr.main_process.exited_at_unix_ns,
-        })
+        Ok(outcome)
     }
 
     /// Request runtime daemon shutdown (refused unless `now == true` or all containers are deleted).
     pub fn shutdown(&self, now: bool) -> Result<()> {
-        {
+        let vms_to_stop: Vec<Arc<dyn MicroVmInstance>> = {
             let mut inner = self.inner.lock().unwrap();
             if !now && !inner.containers.is_empty() {
                 bail!(
@@ -1901,16 +2093,24 @@ impl RuntimeManager {
                     inner.containers.len()
                 );
             }
-            if now {
-                for sb in inner.sandboxes.values() {
-                    let _ = sb.vm.stop();
-                }
-                inner.sandboxes.clear();
+            let vms = if now {
+                let drained: Vec<_> = inner
+                    .sandboxes
+                    .drain()
+                    .map(|(_, sb)| sb.vm)
+                    .collect();
                 inner.containers.clear();
-            }
+                drained
+            } else {
+                Vec::new()
+            };
             inner.shutdown_requested = true;
             self.shutdown.store(true, Ordering::Release);
             self.state_notify.notify_all();
+            vms
+        };
+        for vm in vms_to_stop {
+            let _ = vm.stop();
         }
         let wakers: Vec<_> = self.shutdown_wakers.lock().unwrap().drain(..).collect();
         for waker in wakers {
@@ -2325,5 +2525,135 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.to_string().contains("measured boot mismatch"), "{err}");
+    }
+
+    #[test]
+    fn slow_sandbox_start_does_not_block_concurrent_state_or_create() {
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        struct SlowBootVm {
+            gate: Option<(Arc<Barrier>, Arc<(Mutex<bool>, Condvar)>)>,
+            inner: Arc<dyn MicroVmInstance>,
+        }
+
+        impl MicroVmInstance for SlowBootVm {
+            fn start(&self) -> Result<()> {
+                self.inner.start()
+            }
+            fn wait_ready(&self) -> Result<()> {
+                if let Some((ref barrier, ref release)) = self.gate {
+                    barrier.wait();
+                    let (lock, cvar) = &**release;
+                    let mut ready = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*ready {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = cvar.wait_timeout(ready, remaining).unwrap();
+                        ready = guard;
+                    }
+                }
+                self.inner.wait_ready()
+            }
+            fn pause(&self) -> Result<()> {
+                self.inner.pause()
+            }
+            fn resume(&self) -> Result<()> {
+                self.inner.resume()
+            }
+            fn snapshot(&self, dir: &Path) -> Result<bool> {
+                self.inner.snapshot(dir)
+            }
+            fn stop(&self) -> Result<()> {
+                self.inner.stop()
+            }
+            fn spawn_process(
+                &self,
+                process: &ProcessPlan,
+                stdio: &StdioSpec,
+            ) -> Result<Arc<dyn GuestProcessHandle>> {
+                self.inner.spawn_process(process, stdio)
+            }
+        }
+
+        struct SlowFirstHypervisor {
+            sim: SimulatedHypervisor,
+            barrier: Arc<Barrier>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl SandboxHypervisor for SlowFirstHypervisor {
+            fn create_vm(
+                &self,
+                plan: &VmPlan,
+                assets: &VmAssets,
+                restore_snapshot_dir: Option<&Path>,
+            ) -> Result<Arc<dyn MicroVmInstance>> {
+                let inner = self.sim.create_vm(plan, assets, restore_snapshot_dir)?;
+                let gate = (plan.sandbox_id == "sb-slow")
+                    .then(|| (Arc::clone(&self.barrier), Arc::clone(&self.release)));
+                Ok(Arc::new(SlowBootVm { gate, inner }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sb_slow = tmp.path().join("sb-slow");
+        let sb_fast = tmp.path().join("sb-fast");
+        write_bundle(&sb_slow, &sandbox_spec());
+        write_bundle(&sb_fast, &sandbox_spec());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let hv = Arc::new(SlowFirstHypervisor {
+            sim: SimulatedHypervisor::default(),
+            barrier: Arc::clone(&barrier),
+            release: Arc::clone(&release),
+        });
+        let rt = Arc::new(RuntimeManager::new(test_runtime_config(tmp.path()), hv));
+
+        rt.create(CreateParams {
+            id: "sb-slow".into(),
+            bundle: sb_slow,
+            stdio: StdioSpec::default(),
+            restore_snapshot_dir: None,
+            restore_checkpoint_path: None,
+            sealing_key: None,
+        })
+        .unwrap();
+
+        let rt_slow = Arc::clone(&rt);
+        let slow_handle = std::thread::spawn(move || rt_slow.start("sb-slow", "").unwrap());
+
+        // Wait until `sb-slow` is blocked inside `wait_ready()` before running `sb-fast`.
+        barrier.wait();
+
+        rt.create(CreateParams {
+            id: "sb-fast".into(),
+            bundle: sb_fast,
+            stdio: StdioSpec::default(),
+            restore_snapshot_dir: None,
+            restore_checkpoint_path: None,
+            sealing_key: None,
+        })
+        .unwrap();
+        rt.start("sb-fast", "").unwrap();
+        let st = rt.state("sb-fast", "").unwrap();
+        assert_eq!(st.status, TaskStatus::Running);
+        assert!(
+            !slow_handle.is_finished(),
+            "sb-fast must complete while sb-slow is still blocked inside wait_ready()"
+        );
+
+        // Now release `sb-slow` and verify it completes cleanly.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        slow_handle.join().unwrap();
+        assert_eq!(rt.state("sb-slow", "").unwrap().status, TaskStatus::Running);
     }
 }

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,16 +54,18 @@ impl ImageStore {
 
     /// The image id for `raw_ref` when it is indexed and its rootfs is unpacked.
     fn cached(&self, raw_ref: &str, normalized: &str) -> Option<String> {
-        let map = self.images.lock().unwrap();
-        let existing = map
-            .values()
-            .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
-        existing
-            .id
-            .strip_prefix("sha256:")
-            .filter(|h| h.len() >= 24)
-            .is_some_and(|h| self.images_dir.join(&h[..24]).join("rootfs").is_dir())
-            .then(|| existing.id.clone())
+        let candidate = {
+            let map = self.images.lock().unwrap();
+            let existing = map
+                .values()
+                .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
+            let hex = existing.id.strip_prefix("sha256:")?;
+            if hex.len() < 24 {
+                return None;
+            }
+            (existing.id.clone(), self.images_dir.join(&hex[..24]).join("rootfs"))
+        };
+        candidate.1.is_dir().then_some(candidate.0)
     }
 
     /// The gate serialising pulls of one image reference.
@@ -249,14 +252,16 @@ impl ImageStore {
         ensure!(!trimmed.is_empty(), "oci-local:// image name must not be empty");
         let normalized = normalize_image_ref(trimmed);
 
-        let mut map = self.images.lock().unwrap();
-        if let Some(existing) = map
-            .values()
-            .find(|img| image_matches(img, trimmed) || image_matches(img, &normalized))
         {
-            return Ok(CriPullImageResult {
-                image_ref: existing.id.clone(),
-            });
+            let map = self.images.lock().unwrap();
+            if let Some(existing) = map
+                .values()
+                .find(|img| image_matches(img, trimmed) || image_matches(img, &normalized))
+            {
+                return Ok(CriPullImageResult {
+                    image_ref: existing.id.clone(),
+                });
+            }
         }
 
         let mut hasher = Sha256::new();
@@ -303,7 +308,8 @@ impl ImageStore {
             }),
             pinned: false,
         };
-        map.insert(image_id.clone(), record);
+        let mut map = self.images.lock().unwrap();
+        map.entry(image_id.clone()).or_insert(record);
         save_image_index(&self.images_dir.join("index.json"), &map)?;
 
         Ok(CriPullImageResult {
@@ -313,19 +319,43 @@ impl ImageStore {
 
     pub fn remove(&self, image: CriImageSpec) -> Result<()> {
         ensure!(!image.image.is_empty(), "image reference must not be empty");
-        let mut map = self.images.lock().unwrap();
-        let target_id = map
-            .values()
-            .find(|img| image_matches(img, &image.image))
-            .map(|img| img.id.clone());
-        if let Some(id) = target_id {
-            map.remove(&id);
-            if let Some(hex) = id.strip_prefix("sha256:") {
-                if hex.len() >= 24 {
-                    let _ = std::fs::remove_dir_all(self.images_dir.join(&hex[..24]));
-                }
+        // Rename the image directory aside under the index lock (O(1)) so a concurrent
+        // re-pull of the same digest cannot collide, then perform the recursive delete
+        // completely outside the mutex to avoid stalling ImageStatus/CreateContainer.
+        let dir_to_delete = {
+            let mut map = self.images.lock().unwrap();
+            let target_id = map
+                .values()
+                .find(|img| image_matches(img, &image.image))
+                .map(|img| img.id.clone());
+            if let Some(id) = target_id {
+                map.remove(&id);
+                let _ = save_image_index(&self.images_dir.join("index.json"), &map);
+                id.strip_prefix("sha256:")
+                    .filter(|hex| hex.len() >= 24)
+                    .and_then(|hex| {
+                        static RM_SEQ: AtomicU64 = AtomicU64::new(0);
+                        let src = self.images_dir.join(&hex[..24]);
+                        if !src.exists() {
+                            return None;
+                        }
+                        let seq = RM_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let staged = self.images_dir.join(format!(
+                            ".rm-{}-{}-{seq}",
+                            &hex[..24],
+                            std::process::id()
+                        ));
+                        match std::fs::rename(&src, &staged) {
+                            Ok(()) => Some(staged),
+                            Err(_) => Some(src),
+                        }
+                    })
+            } else {
+                None
             }
-            let _ = save_image_index(&self.images_dir.join("index.json"), &map);
+        };
+        if let Some(dir) = dir_to_delete {
+            let _ = std::fs::remove_dir_all(dir);
         }
         Ok(())
     }
@@ -400,13 +430,17 @@ fn load_image_index(path: &Path) -> BTreeMap<String, CriImage> {
 }
 
 fn save_image_index(path: &Path, images: &BTreeMap<String, CriImage>) -> Result<()> {
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         crate::cri::layers::set_dir_0755(parent);
     }
     let raw = serde_json::to_vec_pretty(images)?;
-    std::fs::write(path, raw)?;
-    crate::cri::layers::set_file_0644(path);
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp, raw)?;
+    crate::cri::layers::set_file_0644(&tmp);
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 

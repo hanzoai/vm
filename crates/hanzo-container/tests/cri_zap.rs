@@ -74,6 +74,50 @@ fn build_gzip_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
+fn shared_pq_tls_server_config() -> Arc<rustls::ServerConfig> {
+    static PQ_TLS: std::sync::OnceLock<(tempfile::TempDir, Arc<rustls::ServerConfig>)> =
+        std::sync::OnceLock::new();
+    Arc::clone(
+        &PQ_TLS
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ca_params = CertificateParams::default();
+                ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                ca_params.distinguished_name = DistinguishedName::new();
+                ca_params
+                    .distinguished_name
+                    .push(DnType::CommonName, "Hanzo PQ CRI Test CA");
+                let ca_key = KeyPair::generate().unwrap();
+                let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+                let mut srv_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+                srv_params.distinguished_name = DistinguishedName::new();
+                srv_params
+                    .distinguished_name
+                    .push(DnType::CommonName, "localhost");
+                let srv_key = KeyPair::generate().unwrap();
+                let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+                let ca_pem_path = dir.path().join("pq-ca.crt");
+                let srv_cert_path = dir.path().join("pq-srv.crt");
+                let srv_key_path = dir.path().join("pq-srv.key");
+                fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
+                fs::write(
+                    &srv_cert_path,
+                    format!("{}{}", srv_cert.pem(), ca_cert.pem()),
+                )
+                .unwrap();
+                fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+                std::env::set_var("HANZO_PQ_CA_CERT", &ca_pem_path);
+
+                let tls_cfg =
+                    load_pq_tls_server_config(&srv_cert_path, &srv_key_path, None).unwrap();
+                (dir, tls_cfg)
+            })
+            .1,
+    )
+}
+
 #[test]
 fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
     let tmp = tempfile::tempdir().unwrap();
@@ -505,32 +549,7 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
     );
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name = DistinguishedName::new();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "Hanzo PQ CRI Test CA");
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-    let mut srv_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
-    srv_params.distinguished_name = DistinguishedName::new();
-    srv_params
-        .distinguished_name
-        .push(DnType::CommonName, "localhost");
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
-
-    let ca_pem_path = tmp.path().join("pq-ca.crt");
-    let srv_cert_path = tmp.path().join("pq-srv.crt");
-    let srv_key_path = tmp.path().join("pq-srv.key");
-    fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
-    fs::write(&srv_cert_path, format!("{}{}", srv_cert.pem(), ca_cert.pem())).unwrap();
-    fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
-    std::env::set_var("HANZO_PQ_CA_CERT", &ca_pem_path);
-
-    let tls_cfg = load_pq_tls_server_config(&srv_cert_path, &srv_key_path, None).unwrap();
+    let tls_cfg = shared_pq_tls_server_config();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let reg_port = listener.local_addr().unwrap().port();
@@ -644,8 +663,7 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
             }
             let _ = s.write_all(body);
             let _ = s.flush();
-            if path == format!("/v2/hanzo/api/blobs/{l2_d}") {
-                assert_eq!((first_layer_gets, second_layer_gets), (1, 3));
+            if first_layer_gets == 1 && second_layer_gets == 3 {
                 break;
             }
         }
@@ -1000,4 +1018,291 @@ fn zap_cri_opcodes_roundtrip_and_cli_accepts_zap_unix_scheme() {
         status.success(),
         "hanzo-container serve exited with {status}"
     );
+}
+
+#[test]
+fn slow_pull_image_never_blocks_concurrent_or_multiplexed_cri_rpcs() {
+    use hanzo_container::{
+        read_zap_response_frame, write_zap_request_frame, ZAP_UNIX_TRANSPORT,
+    };
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    // Build a tiny valid OCI image served by a local HTTP server that holds the layer
+    // response on a Condvar gate until all concurrent/multiplexed CRI RPCs finish.
+    let slow_layer = build_gzip_tar(&[("etc/slow.txt", b"slow-image-ok\n")]);
+    let slow_layer_dig = format!("sha256:{:x}", Sha256::digest(&slow_layer));
+    let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+        "architecture": current_oci_arch(),
+        "os": "linux",
+        "config": {}
+    }))
+    .unwrap();
+    let cfg_dig = format!("sha256:{:x}", Sha256::digest(&cfg_bytes));
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": cfg_dig,
+            "size": cfg_bytes.len()
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+            "digest": slow_layer_dig,
+            "size": slow_layer.len()
+        }]
+    }))
+    .unwrap();
+
+    let tls_cfg = shared_pq_tls_server_config();
+    let reg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reg_addr = reg_listener.local_addr().unwrap();
+    let reg_port = reg_addr.port();
+    let reg_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop = Arc::clone(&reg_stop);
+    let pull_started = Arc::new(std::sync::Barrier::new(2));
+    let srv_pull_started = Arc::clone(&pull_started);
+    let release_pull = Arc::new((Mutex::new(false), Condvar::new()));
+    let srv_release_pull = Arc::clone(&release_pull);
+    let c_dig = cfg_dig.clone();
+    let l_dig = slow_layer_dig.clone();
+    let reg_thread = std::thread::spawn(move || {
+        let mut conns = Vec::new();
+        for stream in reg_listener.incoming().flatten() {
+            if srv_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let tls_cfg = Arc::clone(&tls_cfg);
+            let c_dig = c_dig.clone();
+            let l_dig = l_dig.clone();
+            let cfg = cfg_bytes.clone();
+            let manifest = manifest_bytes.clone();
+            let layer = slow_layer.clone();
+            let started_barrier = Arc::clone(&srv_pull_started);
+            let release_gate = Arc::clone(&srv_release_pull);
+            conns.push(std::thread::spawn(move || {
+                let Ok(conn) = ServerConnection::new(tls_cfg) else {
+                    return;
+                };
+                let mut s = StreamOwned::new(conn, stream);
+                let mut req_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while s.read(&mut byte).unwrap_or(0) == 1 {
+                    req_buf.push(byte[0]);
+                    if req_buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if req_buf.is_empty() {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let req_line = req_text.lines().next().unwrap_or("");
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (ct, body): (&str, &[u8]) = if path == "/v2/hanzo/slow/manifests/v1" {
+                    ("application/vnd.oci.image.manifest.v1+json", &manifest)
+                } else if path == format!("/v2/hanzo/slow/blobs/{c_dig}") {
+                    ("application/vnd.oci.image.config.v1+json", &cfg)
+                } else if path == format!("/v2/hanzo/slow/blobs/{l_dig}") {
+                    started_barrier.wait();
+                    let (lock, cvar) = &*release_gate;
+                    let mut released = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*released {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = cvar.wait_timeout(released, rem).unwrap();
+                        released = guard;
+                    }
+                    ("application/vnd.oci.image.layer.v1.tar+gzip", &layer)
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.flush();
+                    return;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+                let _ = s.flush();
+            }));
+        }
+        for h in conns {
+            let _ = h.join();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("cri-hol.sock");
+    let listener = bind_unix_socket(&sock_path).unwrap();
+    let svc = simulated_service(tmp.path());
+    let server_svc = Arc::clone(&svc);
+    let server = std::thread::spawn(move || serve_zap_unix_listener(listener, server_svc).unwrap());
+
+    // Pre-cache a fast local image and create a sandbox so CreateContainer/StartContainer
+    // can run while the slow OCI image pull is in flight.
+    let mut setup_client = ZapUnixClient::connect(&sock_path).unwrap();
+    assert_eq!(
+        setup_client
+            .call(&TaskRpcRequest::CriPullImage {
+                image: CriImageSpec {
+                    image: "oci-local://cached-app:1.0".into(),
+                    annotations: BTreeMap::new(),
+                },
+                auth: None,
+                sandbox_config: None,
+            })
+            .unwrap()
+            .code,
+        RpcCode::Ok
+    );
+    let sb_id = match setup_client
+        .call(&TaskRpcRequest::CriRunPodSandbox {
+            config: CriPodSandboxConfig {
+                metadata: CriPodSandboxMetadata {
+                    name: "hol-pod".into(),
+                    uid: "uid-hol".into(),
+                    namespace: "default".into(),
+                    attempt: 0,
+                },
+                ..Default::default()
+            },
+            runtime_handler: RUNTIME_TYPE.into(),
+        })
+        .unwrap()
+        .result
+    {
+        Some(TaskRpcResult::CriRunPodSandbox(r)) => r.pod_sandbox_id,
+        other => panic!("unexpected sandbox result: {other:?}"),
+    };
+
+    // Open ONE single persistent ZAP Unix socket and multiplex:
+    //   req_id=1: gated CriPullImage (held mid-HTTP until req_id=2,3,4 return!)
+    //   req_id=2: CriCreateContainer on the already-cached image
+    //   req_id=3: CriStatus
+    //   req_id=4: CriListPodSandbox
+    let mut mux_stream = UnixStream::connect(&sock_path).unwrap();
+    mux_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let pull_req = TaskRpcRequest::CriPullImage {
+        image: CriImageSpec {
+            image: format!("localhost:{reg_port}/hanzo/slow:v1"),
+            annotations: BTreeMap::new(),
+        },
+        auth: None,
+        sandbox_config: None,
+    };
+    write_zap_request_frame(&mut mux_stream, ZAP_UNIX_TRANSPORT, 1, &pull_req).unwrap();
+
+    // Synchronize until the server's CriPullImage worker is actively blocked inside the
+    // HTTP layer download.
+    pull_started.wait();
+
+    // Now send 3 more requests on the EXACT SAME multiplexed connection AND also fire a
+    // concurrent CriListPodSandbox on a second connection.
+    let create_req = TaskRpcRequest::CriCreateContainer {
+        pod_sandbox_id: sb_id.clone(),
+        config: CriContainerConfig {
+            metadata: CriContainerMetadata {
+                name: "fast-ctr".into(),
+                attempt: 0,
+            },
+            image: CriImageSpec {
+                image: "cached-app:1.0".into(),
+                annotations: BTreeMap::new(),
+            },
+            ..Default::default()
+        },
+        sandbox_config: None,
+    };
+    write_zap_request_frame(&mut mux_stream, ZAP_UNIX_TRANSPORT, 2, &create_req).unwrap();
+    write_zap_request_frame(
+        &mut mux_stream,
+        ZAP_UNIX_TRANSPORT,
+        3,
+        &TaskRpcRequest::CriStatus { verbose: false },
+    )
+    .unwrap();
+    write_zap_request_frame(
+        &mut mux_stream,
+        ZAP_UNIX_TRANSPORT,
+        4,
+        &TaskRpcRequest::CriListPodSandbox { filter: None },
+    )
+    .unwrap();
+
+    // Verify a separate connection completes CriListPodSandbox while CriPullImage is held.
+    let separate_resp = setup_client
+        .call(&TaskRpcRequest::CriListPodSandbox { filter: None })
+        .unwrap();
+    assert_eq!(separate_resp.code, RpcCode::Ok);
+
+    // Read the 3 fast responses from the SINGLE multiplexed stream WHILE req_id=1 is STILL
+    // held at the Condvar gate — causally impossible if there were any head-of-line blocking!
+    let mut seen_fast = std::collections::BTreeSet::new();
+    let mut created_ctr_id = None;
+    for _ in 0..3 {
+        let (hdr, resp) = read_zap_response_frame(&mut mux_stream, ZAP_UNIX_TRANSPORT)
+            .unwrap()
+            .expect("expected fast multiplexed ZAP response while pull is held");
+        assert_eq!(
+            resp.code,
+            RpcCode::Ok,
+            "req_id={} failed: {:?}",
+            hdr.request_id,
+            resp.error
+        );
+        assert_ne!(
+            hdr.request_id, 1,
+            "pull req_id=1 must still be blocked until released"
+        );
+        seen_fast.insert(hdr.request_id);
+        if hdr.request_id == 2 {
+            if let Some(TaskRpcResult::CriCreateContainer(c)) = resp.result {
+                created_ctr_id = Some(c.container_id);
+            }
+        }
+    }
+    assert_eq!(seen_fast, [2, 3, 4].into_iter().collect());
+    assert!(created_ctr_id.is_some(), "CreateContainer did not return an ID");
+
+    // Now release the gated HTTP layer response and read req_id=1's CriPullImage reply.
+    {
+        let (lock, cvar) = &*release_pull;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    let (pull_hdr, pull_resp) = read_zap_response_frame(&mut mux_stream, ZAP_UNIX_TRANSPORT)
+        .unwrap()
+        .expect("expected CriPullImage response after gate release");
+    assert_eq!(pull_hdr.request_id, 1);
+    assert_eq!(pull_resp.code, RpcCode::Ok, "pull failed: {:?}", pull_resp.error);
+
+    // Clean shutdown.
+    reg_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(reg_addr);
+    reg_thread.join().unwrap();
+
+    drop(mux_stream);
+    assert_eq!(
+        setup_client
+            .call(&TaskRpcRequest::Shutdown {
+                id: "hol".into(),
+                now: true,
+            })
+            .unwrap()
+            .code,
+        RpcCode::Ok
+    );
+    drop(setup_client);
+    server.join().unwrap();
 }
