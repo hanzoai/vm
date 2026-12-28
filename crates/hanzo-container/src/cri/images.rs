@@ -367,7 +367,7 @@ impl ImageStore {
         let usage = CriFilesystemUsage {
             timestamp: now_unix_ns(),
             fs_id: CriFilesystemIdentifier {
-                mountpoint: self.images_dir.display().to_string(),
+                mountpoint: cadvisor_mountpoint(&self.images_dir),
             },
             used_bytes,
             inodes_used,
@@ -377,6 +377,31 @@ impl ImageStore {
             container_filesystems: Vec::new(),
         })
     }
+}
+
+pub(crate) const fn linux_dev_major(dev: u64) -> u64 {
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff_u64)
+}
+
+#[cfg(target_os = "linux")]
+fn cadvisor_mountpoint(images_dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::metadata(images_dir) {
+        if linux_dev_major(meta.dev()) == 0 {
+            if let Ok(root_meta) = std::fs::metadata("/") {
+                if linux_dev_major(root_meta.dev()) != 0 {
+                    return "/".to_string();
+                }
+            }
+        }
+    }
+    images_dir.display().to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cadvisor_mountpoint(images_dir: &Path) -> String {
+    let _ = linux_dev_major(0);
+    images_dir.display().to_string()
 }
 
 pub fn normalize_image_ref(raw: &str) -> String {
@@ -541,5 +566,12 @@ mod tests {
             &img,
             &format!("oci.hanzo.ai/hanzoai/other@{idx_dig}")
         ));
+    }
+
+    #[test]
+    fn linux_dev_major_distinguishes_virtual_from_block_superblocks() {
+        assert_eq!(linux_dev_major(36), 0); // virtiofs / tmpfs anonymous superblock (major 0, minor 36)
+        assert_eq!(linux_dev_major(254 << 8), 254); // virtio-blk /dev/vda
+        assert_eq!(linux_dev_major((259 << 8) | 1), 259); // nvme /dev/nvme0n1p1
     }
 }

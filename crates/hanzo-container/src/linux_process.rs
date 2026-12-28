@@ -88,8 +88,8 @@ own_image_dir() {
     _left=$((_left - 1))
   done
   _target="$ROOTFS$_dir"
-  if [ -d "$_target" ] && [ ! -L "$_target" ] && [ "$(stat -c '%u' "$_target" 2>/dev/null)" = "0" ]; then
-    chown -h "${UID_VAL}:${GID_VAL}" "$_target" 2>/dev/null || true
+  if [ -d "$_target" ] && [ ! -L "$_target" ] && [ "$(stat -c '%u' "$_target" 2>/dev/null || echo 0)" != "${UID_VAL}" ]; then
+    chown -h "${UID_VAL}:${GID_VAL}" "$_target" 2>/dev/null || chmod 0777 "$_target" 2>/dev/null || true
   fi
 }
 
@@ -1068,6 +1068,19 @@ mod tests {
         assert_eq!(
             run("/work", "/home/app", "1000", "0"),
             format!("-h 1000:1000 {path}/work\n-h 1000:1000 {path}/home/app\n"),
+        );
+        let virtiofs_script =
+            format!("stat() {{ echo 996; }}\nchown() {{ printf '%s\\n' \"$*\"; }}\n{setup}");
+        let virtiofs_out = Command::new("sh")
+            .args(["-eu", "-c", &virtiofs_script, "--"])
+            .arg(root)
+            .args(["/work", "", "1001", "1001", "-", "", "0", "0", "/home/app"])
+            .output()
+            .unwrap();
+        assert!(virtiofs_out.status.success());
+        assert_eq!(
+            String::from_utf8(virtiofs_out.stdout).unwrap(),
+            format!("-h 1001:1001 {path}/work\n-h 1001:1001 {path}/home/app\n"),
         );
     }
 
