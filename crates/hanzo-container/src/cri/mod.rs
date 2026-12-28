@@ -54,7 +54,7 @@ struct CriSandboxRecord {
     runtime_handler: String,
     log_directory: String,
     network: CriPodSandboxNetworkStatus,
-    cni_attachment: Option<CniAttachment>,
+    cni_attachment: Arc<Mutex<Option<CniAttachment>>>,
     bundle_dir: PathBuf,
     resolv_conf_path: Option<PathBuf>,
 }
@@ -280,7 +280,7 @@ impl CriService {
             runtime_handler: handler,
             log_directory: config.log_directory,
             network,
-            cni_attachment,
+            cni_attachment: Arc::new(Mutex::new(cni_attachment)),
             bundle_dir,
             resolv_conf_path,
         };
@@ -293,6 +293,17 @@ impl CriService {
         Ok(TaskRpcResult::CriRunPodSandbox(CriRunPodSandboxResult {
             pod_sandbox_id: sandbox_id,
         }))
+    }
+
+    // Kubelet can issue Stop and Remove concurrently. Serialize DEL only for
+    // this sandbox, keeping the attachment for the next request on failure.
+    fn release_network(&self, slot: &Mutex<Option<CniAttachment>>) -> Result<()> {
+        let mut slot = slot.lock().unwrap();
+        if let Some(att) = slot.as_ref() {
+            self.cni.teardown_sandbox(att)?;
+            *slot = None;
+        }
+        Ok(())
     }
 
     pub fn stop_pod_sandbox(&self, pod_sandbox_id: &str) -> Result<TaskRpcResult> {
@@ -326,16 +337,14 @@ impl CriService {
                     }
                 }
             }
-            st.sandboxes.get_mut(pod_sandbox_id).and_then(|sb| {
+            st.sandboxes.get_mut(pod_sandbox_id).map(|sb| {
                 sb.state = CriPodSandboxState::SandboxNotready;
-                sb.cni_attachment.take()
+                Arc::clone(&sb.cni_attachment)
             })
         };
 
-        if let Some(att) = cni_to_teardown {
-            if let Err(err) = self.cni.teardown_sandbox(&att) {
-                tracing::warn!(sandbox_id = pod_sandbox_id, error = %err, "CNI DEL failed on stop_pod_sandbox");
-            }
+        if let Some(slot) = cni_to_teardown {
+            self.release_network(&slot)?;
         }
         Ok(TaskRpcResult::Empty)
     }
@@ -347,7 +356,8 @@ impl CriService {
             let Some(sb) = st.sandboxes.get_mut(pod_sandbox_id) else {
                 return Ok(TaskRpcResult::Empty);
             };
-            let att = sb.cni_attachment.take();
+            sb.state = CriPodSandboxState::SandboxNotready;
+            let att = Arc::clone(&sb.cni_attachment);
             let bundle = sb.bundle_dir.clone();
             let children: Vec<(String, PathBuf, Option<PathBuf>)> = st
                 .containers
@@ -367,11 +377,7 @@ impl CriService {
         let _ = self.runtime.delete(pod_sandbox_id, "");
         let _ = std::fs::remove_dir_all(&sb_bundle);
 
-        if let Some(att) = cni_to_teardown {
-            if let Err(err) = self.cni.teardown_sandbox(&att) {
-                tracing::warn!(sandbox_id = pod_sandbox_id, error = %err, "CNI DEL failed on remove_pod_sandbox");
-            }
-        }
+        self.release_network(&cni_to_teardown)?;
 
         let mut st = self.state.lock().unwrap();
         for (cid, _, _) in &child_ids {
@@ -472,8 +478,14 @@ impl CriService {
                 .sandboxes
                 .get(&pod_sandbox_id)
                 .ok_or_else(|| anyhow::anyhow!("parent sandbox '{pod_sandbox_id}' not found"))?;
+            ensure!(
+                sb.state == CriPodSandboxState::SandboxReady,
+                "parent sandbox '{pod_sandbox_id}' is not ready"
+            );
             let netns_path = sb
                 .cni_attachment
+                .lock()
+                .unwrap()
                 .as_ref()
                 .filter(|a| a.netns.is_approved_host_netns())
                 .map(|a| a.netns.path.display().to_string());
@@ -947,6 +959,59 @@ fn sync_container_live_state(c: &mut CriContainerRecord, ts: &TaskState) {
 mod tests {
     use super::*;
     use crate::runtime::{RuntimeConfig, RuntimeManager};
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_retries_failed_stop_without_releasing_twice() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let plugin = dir.join("mock");
+        fs::write(
+            &plugin,
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+cd "$(dirname "$0")"
+if [ "$CNI_COMMAND" = ADD ]; then
+    echo "$CNI_CONTAINERID" >lease
+elif [ ! -e retry ]; then
+    touch retry
+    exit 1
+else
+    test -z "$CNI_NETNS"
+    test "$(cat lease)" = "$CNI_CONTAINERID"
+    rm lease
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.join("10-test.conf"),
+            r#"{"name":"test","cniVersion":"1.0.0","type":"mock"}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let cni = CniManager::new(dir.into(), vec![dir.into()], dir.join("netns"));
+        let svc = CriService::with_cni(rt, dir.into(), cni);
+        let result = svc
+            .run_pod_sandbox(CriPodSandboxConfig::default(), "hanzo-vm".into())
+            .unwrap();
+        let TaskRpcResult::CriRunPodSandbox(sb) = result else {
+            panic!("expected a sandbox");
+        };
+        let id = &sb.pod_sandbox_id;
+        assert!(svc.stop_pod_sandbox(id).is_err());
+        assert!(dir.join("lease").exists());
+        svc.remove_pod_sandbox(id).unwrap();
+        assert!(!dir.join("lease").exists());
+        svc.remove_pod_sandbox(id).unwrap();
+    }
 
     #[test]
     fn run_pod_sandbox_writes_resolv_conf_and_injects_ro_mount() {

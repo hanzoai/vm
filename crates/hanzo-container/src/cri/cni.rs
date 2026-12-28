@@ -240,68 +240,51 @@ impl CniManager {
         )?;
         let cni_args = format_cni_args(sandbox_id, pod_name, pod_namespace);
 
-        let mut prev_result: Option<Value> = None;
-        let mut added_count = 0usize;
-
-        for (idx, plugin) in config.plugins.iter().enumerate() {
-            let stdin_payload = build_plugin_stdin(&config, plugin, prev_result.as_ref())?;
-            let plugin_type = plugin_type_name(plugin)?;
-            match self.exec_plugin(
-                "ADD",
-                &plugin_type,
-                sandbox_id,
-                &netns.path,
-                &cni_args,
-                &stdin_payload,
-            ) {
-                Ok(stdout) => {
-                    added_count = idx + 1;
-                    if !stdout.trim().is_empty() {
-                        let parsed: Value = serde_json::from_str(&stdout).with_context(|| {
-                            format!("parsing CNI ADD JSON result from plugin '{plugin_type}'")
-                        })?;
-                        prev_result = Some(parsed);
-                    }
-                }
-                Err(err) => {
-                    for rev_idx in (0..added_count).rev() {
-                        if let Ok(pt) = plugin_type_name(&config.plugins[rev_idx]) {
-                            if let Ok(payload) = build_plugin_stdin(
-                                &config,
-                                &config.plugins[rev_idx],
-                                prev_result.as_ref(),
-                            ) {
-                                let _ = self.exec_plugin(
-                                    "DEL",
-                                    &pt,
-                                    sandbox_id,
-                                    &netns.path,
-                                    &cni_args,
-                                    &payload,
-                                );
-                            }
-                        }
-                    }
-                    remove_netns(&netns);
-                    return Err(err);
-                }
-            }
-        }
-
-        let network = prev_result
-            .as_ref()
-            .map(extract_network_status)
-            .unwrap_or_default();
-
-        Ok(Some(CniAttachment {
+        let mut attachment = CniAttachment {
             sandbox_id: sandbox_id.to_string(),
             pod_name: pod_name.to_string(),
             pod_namespace: pod_namespace.to_string(),
             config,
             netns,
-            network,
-            last_result: prev_result,
-        }))
+            network: Default::default(),
+            last_result: None,
+        };
+
+        // ADD may reserve an address before exiting unsuccessfully or emitting
+        // invalid JSON. DEL must cover the attempted plugin, not later plugins.
+        for idx in 0..attachment.config.plugins.len() {
+            let plugin = &attachment.config.plugins[idx];
+            let result = (|| -> Result<()> {
+                let plugin_type = plugin_type_name(plugin)?;
+                let payload =
+                    build_plugin_stdin(&attachment.config, plugin, attachment.last_result.as_ref())?;
+                let stdout = self.exec_plugin(
+                    "ADD",
+                    &plugin_type,
+                    sandbox_id,
+                    &attachment.netns.path,
+                    &cni_args,
+                    &payload,
+                )?;
+                if !stdout.trim().is_empty() {
+                    attachment.last_result = Some(serde_json::from_str(&stdout).with_context(|| {
+                        format!("parsing CNI ADD JSON result from plugin '{plugin_type}'")
+                    })?);
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                attachment.config.plugins.truncate(idx + 1);
+                if let Err(cleanup) = self.teardown_sandbox(&attachment) {
+                    return Err(err.context(format!("CNI rollback failed: {cleanup}")));
+                }
+                return Err(err);
+            }
+        }
+        if let Some(result) = &attachment.last_result {
+            attachment.network = extract_network_status(result);
+        }
+        Ok(Some(attachment))
     }
 
     /// Run CNI `DEL` in reverse plugin order and remove the sandbox netns.
@@ -375,6 +358,11 @@ impl CniManager {
         stdin_json: &[u8],
     ) -> Result<String> {
         let bin = self.resolve_plugin_bin(plugin_type)?;
+        let netns_path = if command == "DEL" && !netns_path.exists() {
+            Path::new("")
+        } else {
+            netns_path
+        };
         let mut child = Command::new(&bin)
             .env("CNI_COMMAND", command)
             .env("CNI_CONTAINERID", sandbox_id)
@@ -678,6 +666,51 @@ mod tests {
             .setup_sandbox("sb-host", "pod-h", "default", true)
             .unwrap();
         assert!(att.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_add_releases_only_attempted_plugins_in_reverse_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let trace = dir.join("trace");
+        for name in ["first", "second", "unused"] {
+            let bin = dir.join(name);
+            fs::write(
+                &bin,
+                r#"#!/bin/sh
+set -eu
+cat >/dev/null
+cd "$(dirname "$0")"
+echo "${0##*/}:$CNI_COMMAND" >>trace
+if [ "$CNI_COMMAND" = ADD ] && [ "${0##*/}" = second ]; then
+    if [ -e fail ]; then exit 1; fi
+    echo malformed
+fi
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            dir.join("10-test.conflist"),
+            r#"{"name":"test","cniVersion":"1.0.0","plugins":[{"type":"first"},{"type":"second"},{"type":"unused"}]}"#,
+        )
+        .unwrap();
+        let netns = dir.join("netns");
+        let mgr = CniManager::new(dir.into(), vec![dir.into()], netns.clone());
+        for failed in [false, true] {
+            if failed {
+                fs::write(dir.join("fail"), "").unwrap();
+            }
+            fs::write(&trace, "").unwrap();
+            assert!(mgr.setup_sandbox("sb-1", "web", "ns", false).is_err());
+            assert_eq!(
+                fs::read_to_string(&trace).unwrap(),
+                "first:ADD\nsecond:ADD\nsecond:DEL\nfirst:DEL\n"
+            );
+            assert!(!netns.join(sanitize_netns_name("sb-1")).exists());
+        }
     }
 
     #[cfg(unix)]
