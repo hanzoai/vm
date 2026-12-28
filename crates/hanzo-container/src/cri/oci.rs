@@ -14,8 +14,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cri::layers::unpack_oci_layer;
+pub use crate::cri::registry::rewrite_realm_for_mirror;
 use crate::cri::registry::{
     build_http_agent, download_and_verify_blob, fetch_json_bytes, initial_bearer_token,
+    registries_yaml_path,
 };
 use crate::cri::types::CriAuthConfig;
 
@@ -220,6 +222,195 @@ fn is_insecure_registry(host: &str) -> bool {
     false
 }
 
+/// Resolve ordered mirror base URLs for `registry` (without the upstream fallback).
+///
+/// Precedence:
+/// 1. `HANZO_OCI_MIRRORS` env var (comma-separated `host=endpoint` entries).
+/// 2. `mirrors:` section of `HANZO_OCI_REGISTRIES_FILE` / `HANZO_REGISTRIES_YAML` /
+///    `/etc/hanzo/registries.yaml`.
+pub fn resolve_registry_mirrors(registry: &str) -> Vec<String> {
+    let target = registry.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut endpoints = Vec::new();
+    if let Ok(raw) = std::env::var("HANZO_OCI_MIRRORS") {
+        for ep in parse_env_mirrors(&raw, target) {
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        }
+    }
+    if let Ok(content) = fs::read_to_string(registries_yaml_path()) {
+        for ep in parse_registries_yaml_mirrors(&content, target) {
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        }
+    }
+    endpoints
+}
+
+fn resolve_registry_endpoints(parsed: &OciImageRef) -> Vec<String> {
+    let mut endpoints = resolve_registry_mirrors(&parsed.registry);
+    if parsed.api_host != parsed.registry {
+        for ep in resolve_registry_mirrors(&parsed.api_host) {
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        }
+    }
+    let upstream = parsed.base_url();
+    if !endpoints.contains(&upstream) {
+        endpoints.push(upstream);
+    }
+    endpoints
+}
+
+fn parse_env_mirrors(raw: &str, registry: &str) -> Vec<String> {
+    let target = registry.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let Some((host, endpoint)) = entry.split_once('=') else {
+            continue;
+        };
+        if !host.trim().eq_ignore_ascii_case(target) {
+            continue;
+        }
+        if let Some(ep) = normalize_mirror_endpoint(endpoint) {
+            if !out.contains(&ep) {
+                out.push(ep);
+            }
+        }
+    }
+    out
+}
+
+fn parse_registries_yaml_mirrors(content: &str, registry: &str) -> Vec<String> {
+    let target = registry.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut in_mirrors = false;
+    let mut mirrors_indent = 0usize;
+    let mut host_level_indent: Option<usize> = None;
+    let mut in_host = false;
+    let mut host_indent = 0usize;
+    let mut in_endpoint = false;
+    let mut endpoint_indent = 0usize;
+
+    let mut push_ep = |raw: &str| {
+        if let Some(ep) = normalize_mirror_endpoint(raw) {
+            if !out.contains(&ep) {
+                out.push(ep);
+            }
+        }
+    };
+
+    for raw in content.lines() {
+        let line = strip_yaml_comment(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+
+        if !in_mirrors {
+            if trimmed == "mirrors:" {
+                in_mirrors = true;
+                mirrors_indent = indent;
+            }
+            continue;
+        }
+        if indent <= mirrors_indent {
+            break;
+        }
+        let expected_host_indent = *host_level_indent.get_or_insert(indent);
+
+        if !in_host {
+            if indent == expected_host_indent {
+                if let Some(key) = trimmed.strip_suffix(':') {
+                    if unquote_yaml(key).eq_ignore_ascii_case(target) {
+                        in_host = true;
+                        host_indent = indent;
+                    }
+                }
+            }
+            continue;
+        }
+        if indent <= host_indent {
+            break;
+        }
+
+        if in_endpoint {
+            if indent >= endpoint_indent {
+                if let Some(item) = trimmed.strip_prefix('-') {
+                    push_ep(item);
+                    continue;
+                }
+            }
+            in_endpoint = false;
+        }
+
+        if trimmed == "endpoint:" {
+            in_endpoint = true;
+            endpoint_indent = indent;
+        } else if let Some(rest) = trimmed.strip_prefix("endpoint:") {
+            let rest = rest.trim();
+            if rest.starts_with('[') && rest.ends_with(']') {
+                for item in rest[1..rest.len() - 1].split(',') {
+                    push_ep(item);
+                }
+            } else if !rest.is_empty() {
+                push_ep(rest);
+            }
+        }
+    }
+
+    out
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
+            {
+                return &line[..i];
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote_yaml(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn normalize_mirror_endpoint(raw: &str) -> Option<String> {
+    let ep = unquote_yaml(raw).trim().trim_end_matches('/');
+    (!ep.is_empty()).then(|| ep.to_string())
+}
+
 /// Pull an OCI image from a Registry v2 endpoint, verify all SHA-256 digests,
 /// unpack all layers with OCI whiteouts into `<images_dir>/<short_hex>/rootfs`,
 /// and persist parsed `config.json` and `manifest.json`.
@@ -240,20 +431,63 @@ pub fn pull_oci_image_for_arch(
 ) -> Result<PulledOciImage> {
     let parsed = parse_image_ref(raw_ref)?;
     let agent = build_http_agent()?;
+    let upstream = parsed.base_url();
+    let endpoints = resolve_registry_endpoints(&parsed);
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, endpoint) in endpoints.iter().enumerate() {
+        let mirror_base = (endpoint != &upstream).then_some(endpoint.as_str());
+        match pull_oci_image_from_endpoint(
+            &agent,
+            images_dir,
+            &parsed,
+            endpoint,
+            mirror_base,
+            auth,
+            target_arch,
+        ) {
+            Ok(pulled) => return Ok(pulled),
+            Err(err) => {
+                if idx + 1 < endpoints.len() {
+                    tracing::warn!(
+                        registry = %parsed.registry,
+                        endpoint = %endpoint,
+                        next_endpoint = %endpoints[idx + 1],
+                        error = %err,
+                        "OCI pull via mirror endpoint failed, falling back to next endpoint"
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no OCI registry endpoints resolved")))
+}
+
+fn pull_oci_image_from_endpoint(
+    agent: &ureq::Agent,
+    images_dir: &Path,
+    parsed: &OciImageRef,
+    base_url: &str,
+    mirror_base: Option<&str>,
+    auth: Option<&CriAuthConfig>,
+    target_arch: &str,
+) -> Result<PulledOciImage> {
     let mut bearer_token = initial_bearer_token(auth);
 
     let manifest_url = format!(
-        "{}/v2/{}/manifests/{}",
-        parsed.base_url(),
+        "{base_url}/v2/{}/manifests/{}",
         parsed.repository,
         parsed.manifest_reference()
     );
     let (mut manifest_bytes, mut manifest_digest, content_type) = fetch_json_bytes(
-        &agent,
+        agent,
         &manifest_url,
         MANIFEST_ACCEPT_HEADER,
         auth,
         &mut bearer_token,
+        mirror_base,
     )
     .with_context(|| format!("fetching OCI manifest for '{}'", parsed.display_normalized()))?;
 
@@ -274,17 +508,16 @@ pub fn pull_oci_image_for_arch(
                 )
             })?;
         let child_url = format!(
-            "{}/v2/{}/manifests/{}",
-            parsed.base_url(),
-            parsed.repository,
-            selected.digest
+            "{base_url}/v2/{}/manifests/{}",
+            parsed.repository, selected.digest
         );
         let (child_bytes, _, _) = fetch_json_bytes(
-            &agent,
+            agent,
             &child_url,
             MANIFEST_ACCEPT_HEADER,
             auth,
             &mut bearer_token,
+            mirror_base,
         )
         .with_context(|| format!("fetching child manifest {}", selected.digest))?;
         verify_sha256_bytes(&child_bytes, &selected.digest, "child manifest")?;
@@ -302,17 +535,16 @@ pub fn pull_oci_image_for_arch(
     );
 
     let config_url = format!(
-        "{}/v2/{}/blobs/{}",
-        parsed.base_url(),
-        parsed.repository,
-        manifest.config.digest
+        "{base_url}/v2/{}/blobs/{}",
+        parsed.repository, manifest.config.digest
     );
     let (config_bytes, _, _) = fetch_json_bytes(
-        &agent,
+        agent,
         &config_url,
         "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, */*",
         auth,
         &mut bearer_token,
+        mirror_base,
     )
     .with_context(|| format!("fetching OCI config blob {}", manifest.config.digest))?;
     verify_sha256_bytes(&config_bytes, &manifest.config.digest, "image config blob")?;
@@ -343,20 +575,16 @@ pub fn pull_oci_image_for_arch(
     let mut total_bytes = manifest_bytes.len() as u64 + config_bytes.len() as u64;
     let unpack_result: Result<()> = (|| {
         for (idx, layer) in manifest.layers.iter().enumerate() {
-            let blob_url = format!(
-                "{}/v2/{}/blobs/{}",
-                parsed.base_url(),
-                parsed.repository,
-                layer.digest
-            );
+            let blob_url = format!("{base_url}/v2/{}/blobs/{}", parsed.repository, layer.digest);
             let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
             let layer_bytes = download_and_verify_blob(
-                &agent,
+                agent,
                 &blob_url,
                 &layer.digest,
                 &tmp_blob,
                 auth,
                 &mut bearer_token,
+                mirror_base,
             )
             .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
             total_bytes += layer_bytes;
@@ -908,5 +1136,544 @@ mod tests {
             .unwrap_err();
         server.join().unwrap();
         assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                prev.push((k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.0.drain(..).rev() {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_registries_yaml_mirrors_single_and_multiple_endpoints() {
+        let yaml = r#"
+mirrors:
+  "oci.hanzo.ai":
+    endpoint:
+      - "http://git.hanzo.svc.cluster.local:3030/" # local cluster service
+      - "http://10.43.92.88:3030"
+      - "https://oci.hanzo.ai"
+  docker.io:
+    endpoint:
+      - 'http://10.43.0.10:5000'
+  ghcr.io:
+    rewrite:
+      "^v2/(.*)": "proxy/$1"
+    endpoint: ["http://10.43.0.11:5000/", "https://ghcr.io"]
+  "127.0.0.1:5000":
+    endpoint:
+    - http://127.0.0.1:5001
+configs:
+  "oci.hanzo.ai":
+    auth:
+      username: "robot"
+"#;
+        assert_eq!(
+            parse_registries_yaml_mirrors(yaml, "oci.hanzo.ai"),
+            vec![
+                "http://git.hanzo.svc.cluster.local:3030",
+                "http://10.43.92.88:3030",
+                "https://oci.hanzo.ai",
+            ]
+        );
+        assert_eq!(
+            parse_registries_yaml_mirrors(yaml, "docker.io"),
+            vec!["http://10.43.0.10:5000"]
+        );
+        assert_eq!(
+            parse_registries_yaml_mirrors(yaml, "ghcr.io"),
+            vec!["http://10.43.0.11:5000", "https://ghcr.io"]
+        );
+        assert_eq!(
+            parse_registries_yaml_mirrors(yaml, "127.0.0.1:5000"),
+            vec!["http://127.0.0.1:5001"]
+        );
+        assert!(parse_registries_yaml_mirrors(yaml, "quay.io").is_empty());
+    }
+
+    #[test]
+    fn resolves_env_mirrors_with_precedence_over_registries_yaml() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml_path = tmp.path().join("registries.yaml");
+        fs::write(
+            &yaml_path,
+            r#"
+mirrors:
+  "oci.hanzo.ai":
+    endpoint:
+      - "http://10.43.92.88:3030"
+      - "http://10.43.92.99:3030"
+"#,
+        )
+        .unwrap();
+
+        let _env = EnvGuard::set(&[
+            (
+                "HANZO_OCI_MIRRORS",
+                Some(
+                    "oci.hanzo.ai=http://git.hanzo.svc.cluster.local:3030/, ghcr.io=http://10.43.0.1:5000, oci.hanzo.ai=http://10.43.92.88:3030",
+                ),
+            ),
+            ("HANZO_OCI_REGISTRIES_FILE", yaml_path.to_str()),
+        ]);
+
+        assert_eq!(
+            resolve_registry_mirrors("oci.hanzo.ai"),
+            vec![
+                "http://git.hanzo.svc.cluster.local:3030",
+                "http://10.43.92.88:3030",
+                "http://10.43.92.99:3030",
+            ]
+        );
+        assert_eq!(
+            resolve_registry_mirrors("ghcr.io"),
+            vec!["http://10.43.0.1:5000"]
+        );
+
+        let parsed = parse_image_ref("oci.hanzo.ai/hanzoai/vm:2.2.18").unwrap();
+        assert_eq!(
+            resolve_registry_endpoints(&parsed),
+            vec![
+                "http://git.hanzo.svc.cluster.local:3030",
+                "http://10.43.92.88:3030",
+                "http://10.43.92.99:3030",
+                "https://oci.hanzo.ai",
+            ]
+        );
+
+        let _default_env = EnvGuard::set(&[
+            ("HANZO_OCI_REGISTRIES_FILE", None),
+            ("HANZO_REGISTRIES_YAML", None),
+        ]);
+        assert_eq!(
+            registries_yaml_path(),
+            PathBuf::from("/etc/hanzo/registries.yaml")
+        );
+    }
+
+    #[test]
+    fn rewrites_bearer_realm_origin_for_mirror() {
+        assert_eq!(
+            rewrite_realm_for_mirror(
+                "https://factory.hanzo.ai/v2/token",
+                "http://git.hanzo.svc.cluster.local:3030"
+            )
+            .as_deref(),
+            Some("http://git.hanzo.svc.cluster.local:3030/v2/token")
+        );
+        assert_eq!(
+            rewrite_realm_for_mirror(
+                "https://factory.hanzo.ai:8443/v2/token?account=ci",
+                "http://git.hanzo.svc.cluster.local:3030/"
+            )
+            .as_deref(),
+            Some("http://git.hanzo.svc.cluster.local:3030/v2/token?account=ci")
+        );
+        assert_eq!(
+            rewrite_realm_for_mirror("not-a-url", "http://git.hanzo.svc.cluster.local:3030"),
+            None
+        );
+        assert_eq!(
+            rewrite_realm_for_mirror("https://factory.hanzo.ai/v2/token", ""),
+            None
+        );
+    }
+
+    fn build_single_layer_fixture(file_path: &str, content: &[u8]) -> (Vec<u8>, String, Vec<u8>, String, Vec<u8>) {
+        let layer = build_gzip_tar(&[(file_path, content)]);
+        let layer_digest = format!("sha256:{:x}", Sha256::digest(&layer));
+        let config_json = serde_json::to_vec(&serde_json::json!({
+            "architecture": current_oci_arch(),
+            "os": "linux",
+            "config": {}
+        }))
+        .unwrap();
+        let config_digest = format!("sha256:{:x}", Sha256::digest(&config_json));
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_digest,
+                "size": layer.len(),
+            }]
+        }))
+        .unwrap();
+        (layer, layer_digest, config_json, config_digest, manifest)
+    }
+
+    #[test]
+    fn pulls_image_via_http_mirror_with_local_realm_rewrite_without_touching_upstream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (layer, layer_digest, config_json, config_digest, manifest) =
+            build_single_layer_fixture("etc/source.txt", b"from-local-mirror\n");
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        upstream_listener.set_nonblocking(true).unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("robot:tokenpass")
+        );
+        let token_val = "local-mirror-bearer-tok";
+        let mirror_token_hits = Arc::new(AtomicUsize::new(0));
+        let mirror_token_hits_srv = Arc::clone(&mirror_token_hits);
+        let cfg_dig = config_digest.clone();
+        let lyr_dig = layer_digest.clone();
+
+        let mirror_server = std::thread::spawn(move || {
+            for stream in mirror_listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut s = stream;
+                if path.starts_with("/v2/token") {
+                    assert_eq!(auth_hdr, expected_basic);
+                    assert!(path.contains("service=container_registry"), "path={path}");
+                    assert!(path.contains("scope=repository"), "path={path}");
+                    mirror_token_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = format!(r#"{{"token":"{token_val}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    continue;
+                }
+                if auth_hdr != format!("Bearer {token_val}") {
+                    // Advertise external WAN realm; client must rewrite origin to mirror_addr.
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"https://factory.hanzo.ai/v2/token\",service=\"container_registry\",scope=\"repository:hanzoai/demo:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes());
+                    continue;
+                }
+                let (ct, body): (&str, &[u8]) = if path == "/v2/hanzoai/demo/manifests/v1" {
+                    ("application/vnd.oci.image.manifest.v1+json", &manifest)
+                } else if path == format!("/v2/hanzoai/demo/blobs/{cfg_dig}") {
+                    ("application/vnd.oci.image.config.v1+json", &config_json)
+                } else if path == format!("/v2/hanzoai/demo/blobs/{lyr_dig}") {
+                    ("application/vnd.oci.image.layer.v1.tar+gzip", &layer)
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+                if path == format!("/v2/hanzoai/demo/blobs/{lyr_dig}") {
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let nonexistent_yaml = tmp.path().join("no-registries.yaml");
+        let env_map = format!("{upstream_addr}=http://{mirror_addr}");
+        let _env = EnvGuard::set(&[
+            ("HANZO_OCI_MIRRORS", Some(&env_map)),
+            ("HANZO_OCI_REGISTRIES_FILE", nonexistent_yaml.to_str()),
+        ]);
+
+        let auth = CriAuthConfig {
+            username: "robot".into(),
+            password: "tokenpass".into(),
+            ..Default::default()
+        };
+        let pulled = pull_oci_image(
+            tmp.path(),
+            &format!("{upstream_addr}/hanzoai/demo:v1"),
+            Some(&auth),
+        )
+        .unwrap();
+        mirror_server.join().unwrap();
+
+        if upstream_listener.accept().is_ok() {
+            upstream_hits.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(mirror_token_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pulled.image_id, config_digest);
+        assert_eq!(pulled.normalized_ref, format!("{upstream_addr}/hanzoai/demo:v1"));
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/source.txt")).unwrap(),
+            "from-local-mirror\n"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_upstream_when_mirror_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (layer, layer_digest, config_json, config_digest, manifest) =
+            build_single_layer_fixture("etc/source.txt", b"from-upstream-fallback\n");
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mirror_hits_srv = Arc::clone(&mirror_hits);
+        let mirror_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = mirror_listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                mirror_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let cfg_dig = config_digest.clone();
+        let lyr_dig = layer_digest.clone();
+        let upstream_server = std::thread::spawn(move || {
+            for stream in upstream_listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut s = stream;
+                let (ct, body): (&str, &[u8]) = if path == "/v2/hanzoai/fallback/manifests/v1" {
+                    ("application/vnd.oci.image.manifest.v1+json", &manifest)
+                } else if path == format!("/v2/hanzoai/fallback/blobs/{cfg_dig}") {
+                    ("application/vnd.oci.image.config.v1+json", &config_json)
+                } else if path == format!("/v2/hanzoai/fallback/blobs/{lyr_dig}") {
+                    ("application/vnd.oci.image.layer.v1.tar+gzip", &layer)
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+                if path == format!("/v2/hanzoai/fallback/blobs/{lyr_dig}") {
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml_path = tmp.path().join("registries.yaml");
+        fs::write(
+            &yaml_path,
+            format!(
+                "mirrors:\n  \"{upstream_addr}\":\n    endpoint:\n      - \"http://{mirror_addr}\"\n"
+            ),
+        )
+        .unwrap();
+        let _env = EnvGuard::set(&[
+            ("HANZO_OCI_MIRRORS", None),
+            ("HANZO_OCI_REGISTRIES_FILE", yaml_path.to_str()),
+        ]);
+
+        let pulled = pull_oci_image(
+            tmp.path(),
+            &format!("{upstream_addr}/hanzoai/fallback:v1"),
+            None,
+        )
+        .unwrap();
+        mirror_server.join().unwrap();
+        upstream_server.join().unwrap();
+
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pulled.image_id, config_digest);
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/source.txt")).unwrap(),
+            "from-upstream-fallback\n"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_advertised_realm_when_mirror_token_endpoint_returns_404() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (layer, layer_digest, config_json, config_digest, manifest) =
+            build_single_layer_fixture("etc/source.txt", b"from-mirror-with-upstream-auth\n");
+
+        let token_val = "advertised-realm-tok";
+        let auth_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let auth_hits_srv = Arc::clone(&auth_hits);
+        let auth_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = auth_listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                assert!(req_line.contains("/v2/token"), "req_line={req_line}");
+                auth_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = format!(r#"{{"token":"{token_val}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+        let mirror_404_hits = Arc::new(AtomicUsize::new(0));
+        let mirror_404_hits_srv = Arc::clone(&mirror_404_hits);
+        let cfg_dig = config_digest.clone();
+        let lyr_dig = layer_digest.clone();
+        let mirror_server = std::thread::spawn(move || {
+            for stream in mirror_listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut s = stream;
+                if path.starts_with("/v2/token") {
+                    mirror_404_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                if auth_hdr != format!("Bearer {token_val}") {
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{auth_addr}/v2/token\",service=\"registry\",scope=\"repository:hanzoai/authfb:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    continue;
+                }
+                let (ct, body): (&str, &[u8]) = if path == "/v2/hanzoai/authfb/manifests/v1" {
+                    ("application/vnd.oci.image.manifest.v1+json", &manifest)
+                } else if path == format!("/v2/hanzoai/authfb/blobs/{cfg_dig}") {
+                    ("application/vnd.oci.image.config.v1+json", &config_json)
+                } else if path == format!("/v2/hanzoai/authfb/blobs/{lyr_dig}") {
+                    ("application/vnd.oci.image.layer.v1.tar+gzip", &layer)
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+                if path == format!("/v2/hanzoai/authfb/blobs/{lyr_dig}") {
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let nonexistent_yaml = tmp.path().join("no-registries.yaml");
+        let env_map = format!("{upstream_addr}=http://{mirror_addr}");
+        let _env = EnvGuard::set(&[
+            ("HANZO_OCI_MIRRORS", Some(&env_map)),
+            ("HANZO_OCI_REGISTRIES_FILE", nonexistent_yaml.to_str()),
+        ]);
+
+        let pulled = pull_oci_image(
+            tmp.path(),
+            &format!("{upstream_addr}/hanzoai/authfb:v1"),
+            None,
+        )
+        .unwrap();
+        mirror_server.join().unwrap();
+        auth_server.join().unwrap();
+
+        assert_eq!(mirror_404_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pulled.image_id, config_digest);
+        assert_eq!(
+            fs::read_to_string(pulled.rootfs_dir.join("etc/source.txt")).unwrap(),
+            "from-mirror-with-upstream-auth\n"
+        );
     }
 }

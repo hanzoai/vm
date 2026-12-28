@@ -212,6 +212,7 @@ fn get_with_auth_retry(
     accept: &str,
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
+    mirror_base: Option<&str>,
     retries: &mut Retries,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     let send = |retries: &mut Retries, token: Option<&str>, basic: Option<&str>| {
@@ -253,7 +254,7 @@ fn get_with_auth_retry(
 
     match challenge.scheme.as_str() {
         "bearer" => {
-            let token = exchange_bearer_token(agent, &challenge, auth, retries)?;
+            let token = exchange_bearer_token(agent, &challenge, auth, mirror_base, retries)?;
             *bearer_token = Some(token.clone());
             send(retries, Some(&token), None)
         }
@@ -273,8 +274,17 @@ pub(crate) fn fetch_json_bytes(
     accept: &str,
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
+    mirror_base: Option<&str>,
 ) -> Result<(Vec<u8>, String, String)> {
-    let resp = get_with_auth_retry(agent, url, accept, auth, bearer_token, &mut Retries::new())?;
+    let resp = get_with_auth_retry(
+        agent,
+        url,
+        accept,
+        auth,
+        bearer_token,
+        mirror_base,
+        &mut Retries::new(),
+    )?;
     let status = resp.status().as_u16();
     let header_digest = resp
         .headers()
@@ -314,10 +324,12 @@ pub(crate) fn download_and_verify_blob(
     dest_file: &Path,
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
+    mirror_base: Option<&str>,
 ) -> Result<u64> {
     let mut retries = Retries::new();
     'download: loop {
-        let resp = get_with_auth_retry(agent, url, "", auth, bearer_token, &mut retries)?;
+        let resp =
+            get_with_auth_retry(agent, url, "", auth, bearer_token, mirror_base, &mut retries)?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let snippet = resp
@@ -446,38 +458,53 @@ struct TokenResponse {
     access_token: Option<String>,
 }
 
-fn exchange_bearer_token(
+/// Rewrite a `WWW-Authenticate` Bearer `realm` origin to `mirror_base`, preserving
+/// path and query parameters so token exchange stays local to the mirror endpoint.
+pub fn rewrite_realm_for_mirror(realm: &str, mirror_base: &str) -> Option<String> {
+    let base = mirror_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let realm = realm.trim();
+    let (_, rest) = realm.split_once("://")?;
+    let (host, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{base}{suffix}"))
+}
+
+fn build_bearer_token_request(
     agent: &ureq::Agent,
+    token_url: &str,
     challenge: &AuthChallenge,
     auth: Option<&CriAuthConfig>,
-    retries: &mut Retries,
+    remaining: Duration,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    let mut req = agent
+        .get(token_url)
+        .config()
+        .timeout_global(Some(remaining))
+        .build();
+    if let Some(service) = challenge.params.get("service") {
+        req = req.query("service", service);
+    }
+    if let Some(scope) = challenge.params.get("scope") {
+        req = req.query("scope", scope);
+    }
+    if let Some(basic) = basic_auth_header(auth) {
+        req = req.header("Authorization", &basic);
+    }
+    req
+}
+
+fn parse_bearer_token_response(
+    token_url: &str,
+    resp: ureq::http::Response<ureq::Body>,
 ) -> Result<String> {
-    let realm = challenge
-        .params
-        .get("realm")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Bearer challenge missing realm parameter"))?;
-
-    let resp = retries
-        .get(|remaining| {
-            let mut req = agent
-                .get(realm)
-                .config()
-                .timeout_global(Some(remaining))
-                .build();
-            if let Some(service) = challenge.params.get("service") {
-                req = req.query("service", service);
-            }
-            if let Some(scope) = challenge.params.get("scope") {
-                req = req.query("scope", scope);
-            }
-            if let Some(basic) = basic_auth_header(auth) {
-                req = req.header("Authorization", &basic);
-            }
-
-            req.call()
-        })
-        .with_context(|| format!("requesting Bearer token from {realm}"))?;
     let status = resp.status().as_u16();
     let body = resp
         .into_body()
@@ -487,7 +514,7 @@ fn exchange_bearer_token(
         .context("reading Bearer token response")?;
     ensure!(
         (200..300).contains(&status),
-        "Bearer token exchange at {realm} failed with HTTP {status}: {}",
+        "Bearer token exchange at {token_url} failed with HTTP {status}: {}",
         String::from_utf8_lossy(&body[..body.len().min(256)])
     );
     let parsed: TokenResponse =
@@ -496,18 +523,73 @@ fn exchange_bearer_token(
         .token
         .filter(|t| !t.is_empty())
         .or_else(|| parsed.access_token.filter(|t| !t.is_empty()))
-        .ok_or_else(|| anyhow::anyhow!("Bearer token response from {realm} contained no token"))
+        .ok_or_else(|| anyhow::anyhow!("Bearer token response from {token_url} contained no token"))
 }
 
-/// Load registry auth credentials for `host` from `HANZO_REGISTRIES_YAML` or
-/// `/etc/rancher/k3s/registries.yaml` (`configs.<host>.auth`).
+fn exchange_bearer_token(
+    agent: &ureq::Agent,
+    challenge: &AuthChallenge,
+    auth: Option<&CriAuthConfig>,
+    mirror_base: Option<&str>,
+    retries: &mut Retries,
+) -> Result<String> {
+    let realm = challenge
+        .params
+        .get("realm")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Bearer challenge missing realm parameter"))?;
+
+    if let Some(local_realm) = mirror_base
+        .and_then(|base| rewrite_realm_for_mirror(realm, base))
+        .filter(|rewritten| rewritten != realm)
+    {
+        let remaining = retries.remaining();
+        if !remaining.is_zero() {
+            let local_attempt = build_bearer_token_request(
+                agent,
+                &local_realm,
+                challenge,
+                auth,
+                remaining,
+            )
+            .call()
+            .with_context(|| format!("requesting Bearer token from mirror {local_realm}"))
+            .and_then(|resp| parse_bearer_token_response(&local_realm, resp));
+            match local_attempt {
+                Ok(token) => return Ok(token),
+                Err(err) => {
+                    tracing::debug!(
+                        local_realm = %local_realm,
+                        advertised_realm = %realm,
+                        error = %err,
+                        "mirror Bearer token exchange failed, falling back to advertised realm"
+                    );
+                }
+            }
+        }
+    }
+
+    let resp = retries
+        .get(|remaining| build_bearer_token_request(agent, realm, challenge, auth, remaining).call())
+        .with_context(|| format!("requesting Bearer token from {realm}"))?;
+    parse_bearer_token_response(realm, resp)
+}
+
+pub(crate) fn registries_yaml_path() -> PathBuf {
+    for var in ["HANZO_OCI_REGISTRIES_FILE", "HANZO_REGISTRIES_YAML"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                return PathBuf::from(val);
+            }
+        }
+    }
+    PathBuf::from("/etc/hanzo/registries.yaml")
+}
+
+/// Load registry auth credentials for `host` from `HANZO_OCI_REGISTRIES_FILE`,
+/// `HANZO_REGISTRIES_YAML`, or `/etc/hanzo/registries.yaml` (`configs.<host>.auth`).
 pub(crate) fn load_registries_yaml_auth(host: &str) -> Option<CriAuthConfig> {
-    let path = std::env::var("HANZO_REGISTRIES_YAML")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/rancher/k3s/registries.yaml"));
-    let content = fs::read_to_string(path).ok()?;
+    let content = fs::read_to_string(registries_yaml_path()).ok()?;
     parse_registries_yaml_auth(&content, host)
 }
 
