@@ -2532,8 +2532,11 @@ mod tests {
         use std::sync::Barrier;
         use std::time::{Duration, Instant};
 
+        type ReleaseGate = Arc<(Mutex<bool>, Condvar)>;
+        type BootGate = (Arc<Barrier>, ReleaseGate);
+
         struct SlowBootVm {
-            gate: Option<(Arc<Barrier>, Arc<(Mutex<bool>, Condvar)>)>,
+            gate: Option<BootGate>,
             inner: Arc<dyn MicroVmInstance>,
         }
 
