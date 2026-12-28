@@ -8,9 +8,11 @@
 //! `nsenter` + `unshare --mount --pid --uts --ipc --fork --propagation private` +
 //! `unshare --root=<rootfs> --wd=<cwd>`.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -581,6 +583,11 @@ impl MicroVmInstance for LinuxSandboxInstance {
             std::env::current_exe().ok(),
             std::env::var_os("HANZO_CONTAINER_BIN").map(PathBuf::from),
         );
+        let resolved_cwd = if process.cwd.is_empty() {
+            "/".to_string()
+        } else {
+            resolve_path_in_rootfs(rootfs, &process.cwd)?.1
+        };
         cmd.args([
             "--mount",
             "--pid",
@@ -593,11 +600,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
         .arg(&sh_bin)
         .args(["-eu", "-c", CONTAINER_BOOTSTRAP_SH, "--"])
         .arg(rootfs)
-        .arg(if process.cwd.is_empty() {
-            "/"
-        } else {
-            process.cwd.as_str()
-        })
+        .arg(&resolved_cwd)
         .arg(self.hostname.as_deref().unwrap_or(""))
         .arg(uid_arg)
         .arg(gid_arg)
@@ -606,7 +609,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
         .arg(process.mounts.len().to_string());
 
         for m in &process.mounts {
-            append_mount_args(&mut cmd, m);
+            append_mount_args(&mut cmd, rootfs, m)?;
         }
         cmd.args(&process.args);
 
@@ -779,10 +782,99 @@ fn format_user_spec(user: &crate::oci::OciUser) -> (String, String, String) {
     (user.uid.to_string(), user.gid.to_string(), groups)
 }
 
-fn append_mount_args(cmd: &mut Command, m: &SharedMount) {
+const MAX_SYMLINK_DEPTH: usize = 16;
+
+#[derive(Debug, Clone)]
+enum PendingComponent {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_path_components_front(queue: &mut VecDeque<PendingComponent>, path: &Path) {
+    let mut items = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => items.push(PendingComponent::Root),
+            Component::CurDir => {}
+            Component::ParentDir => items.push(PendingComponent::Parent),
+            Component::Normal(seg) => items.push(PendingComponent::Normal(seg.to_os_string())),
+        }
+    }
+    for item in items.into_iter().rev() {
+        queue.push_front(item);
+    }
+}
+
+/// Safely resolve `guest_path` strictly inside `rootfs`, evaluating both absolute
+/// (e.g. `var/run -> /run`) and relative symlinks relative to `rootfs` while clamping
+/// `..` traversal so resolution can never escape above `rootfs`.
+///
+/// Returns `(host_path, container_abs_path)` where `host_path` is strictly under `rootfs`
+/// and `container_abs_path` is the symlink-free in-container path starting with `/`.
+fn resolve_path_in_rootfs(rootfs: &Path, guest_path: &str) -> Result<(PathBuf, String)> {
+    let mut resolved: Vec<OsString> = Vec::new();
+    let mut pending: VecDeque<PendingComponent> = VecDeque::new();
+    push_path_components_front(&mut pending, Path::new(guest_path));
+
+    let mut symlinks_followed = 0usize;
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            PendingComponent::Root => resolved.clear(),
+            PendingComponent::Parent => {
+                resolved.pop();
+            }
+            PendingComponent::Normal(seg) => {
+                let mut candidate = rootfs.to_path_buf();
+                for part in &resolved {
+                    candidate.push(part);
+                }
+                candidate.push(&seg);
+
+                if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                    if meta.file_type().is_symlink() {
+                        symlinks_followed += 1;
+                        ensure!(
+                            symlinks_followed <= MAX_SYMLINK_DEPTH,
+                            "symlink depth exceeded while resolving '{guest_path}' inside rootfs {}",
+                            rootfs.display()
+                        );
+                        let target = fs::read_link(&candidate).with_context(|| {
+                            format!("reading symlink {}", candidate.display())
+                        })?;
+                        push_path_components_front(&mut pending, &target);
+                        continue;
+                    }
+                }
+                resolved.push(seg);
+            }
+        }
+    }
+
+    let mut host_path = rootfs.to_path_buf();
+    let mut container_path = String::new();
+    for seg in &resolved {
+        host_path.push(seg);
+        container_path.push('/');
+        container_path.push_str(&seg.to_string_lossy());
+    }
+    if container_path.is_empty() {
+        container_path.push('/');
+    }
+    Ok((host_path, container_path))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_in_rootfs(rootfs: &Path, guest_path: &str) -> Result<PathBuf> {
+    Ok(resolve_path_in_rootfs(rootfs, guest_path)?.0)
+}
+
+fn append_mount_args(cmd: &mut Command, rootfs: &Path, m: &SharedMount) -> Result<()> {
+    let (_, resolved_dst) = resolve_path_in_rootfs(rootfs, &m.guest_path)?;
     cmd.arg(&m.host_path)
-        .arg(&m.guest_path)
+        .arg(resolved_dst)
         .arg(if m.read_only { "1" } else { "0" });
+    Ok(())
 }
 
 impl SandboxHypervisor for LinuxProcessHypervisor {
@@ -922,5 +1014,61 @@ mod tests {
             resolve_hc_bin_from(Some(PathBuf::from("/nonexistent/other")), None),
             PathBuf::new()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_symlinks_inside_rootfs_without_host_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("var")).unwrap();
+        fs::create_dir_all(rootfs.join("run")).unwrap();
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        fs::create_dir_all(rootfs.join("a")).unwrap();
+
+        // Debian/Ubuntu absolute symlink `/var/run -> /run`.
+        symlink("/run", rootfs.join("var/run")).unwrap();
+        // Relative symlink `/var/lock -> ../run/lock`.
+        symlink("../run/lock", rootfs.join("var/lock")).unwrap();
+        // Escaping relative symlink `/a/escape -> ../../../../etc/shadow`.
+        symlink("../../../../etc/shadow", rootfs.join("a/escape")).unwrap();
+        // Dangling absolute symlink `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`.
+        symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            rootfs.join("etc/resolv.conf"),
+        )
+        .unwrap();
+        // Symlink loop `/loop -> /loop`.
+        symlink("/loop", rootfs.join("loop")).unwrap();
+
+        let (host_iam, ctr_iam) =
+            resolve_path_in_rootfs(&rootfs, "/var/run/secrets/hanzo/iam").unwrap();
+        assert_eq!(host_iam, rootfs.join("run/secrets/hanzo/iam"));
+        assert_eq!(ctr_iam, "/run/secrets/hanzo/iam");
+        assert!(host_iam.starts_with(&rootfs));
+
+        assert_eq!(
+            resolve_in_rootfs(&rootfs, "/var/run/secrets/kubernetes.io/serviceaccount").unwrap(),
+            rootfs.join("run/secrets/kubernetes.io/serviceaccount")
+        );
+        assert_eq!(
+            resolve_in_rootfs(&rootfs, "/var/lock/sub").unwrap(),
+            rootfs.join("run/lock/sub")
+        );
+        assert_eq!(
+            resolve_in_rootfs(&rootfs, "/a/escape").unwrap(),
+            rootfs.join("etc/shadow")
+        );
+        assert_eq!(
+            resolve_in_rootfs(&rootfs, "/../../etc/passwd").unwrap(),
+            rootfs.join("etc/passwd")
+        );
+        assert_eq!(
+            resolve_in_rootfs(&rootfs, "/etc/resolv.conf").unwrap(),
+            rootfs.join("run/systemd/resolve/stub-resolv.conf")
+        );
+        assert!(resolve_in_rootfs(&rootfs, "/loop/file").is_err());
     }
 }

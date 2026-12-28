@@ -53,8 +53,12 @@ const FORBIDDEN_HOST_PREFIXES: &[&str] = &[
     "/var/lib/containers",
     "/etc/kubernetes",
     "/etc/rancher",
+    "/etc/hanzo",
     "/var/lib/kubelet",
     "/var/lib/rancher",
+    "/var/lib/hanzo/agent",
+    "/var/lib/hanzo/k8s",
+    "/var/lib/hanzo/k3s",
     "/opt/kata",
     "/etc/kata-containers",
     "/etc/libvirt",
@@ -1138,6 +1142,8 @@ fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> b
         "/var/lib/kubelet/pods/",
         "/var/lib/rancher/k3s/agent/kubelet/pods/",
         "/var/lib/hanzo/k3s/agent/kubelet/pods/",
+        "/var/lib/hanzo/k8s/agent/kubelet/pods/",
+        "/var/lib/hanzo/agent/kubelet/pods/",
     ] {
         if let Some(after_pods) = normalized.strip_prefix(root_prefix) {
             if let Some(rest) = after_pods.strip_prefix(uid).and_then(|s| s.strip_prefix('/')) {
@@ -1165,6 +1171,7 @@ fn is_k3s_pvc_storage_mount(normalized: &str) -> bool {
     for root_prefix in [
         "/var/lib/rancher/k3s/storage/",
         "/var/lib/hanzo/k3s/storage/",
+        "/var/lib/hanzo/k8s/storage/",
     ] {
         if let Some(rest) = normalized.strip_prefix(root_prefix) {
             let first = rest.split('/').next().unwrap_or("");
@@ -1210,6 +1217,8 @@ fn is_sandbox_scoped_cri_mount(normalized: &str, sandbox_id: Option<&str>) -> bo
         "/run/containerd/io.containerd.grpc.v1.cri/sandboxes/",
         "/var/lib/rancher/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
         "/var/lib/hanzo/k3s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+        "/var/lib/hanzo/k8s/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
+        "/var/lib/hanzo/agent/containerd/io.containerd.grpc.v1.cri/sandboxes/",
         "/tmp/hanzo-container/cri/sandboxes/",
         "/var/lib/hanzo/cri-store/cri/sandboxes/",
         "/var/lib/rancher/k3s/storage/.hanzo-vm/cri/sandboxes/",
@@ -1633,6 +1642,24 @@ mod tests {
             uid
         )
         .is_ok());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/hanzo/agent/kubelet/pods/47b7d1ef-840c-4736-b593-a679f6d45b8c/volumes/kubernetes.io~projected/kube-api-access",
+            &[],
+            uid
+        )
+        .is_ok());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/hanzo/k8s/agent/kubelet/pods/47b7d1ef-840c-4736-b593-a679f6d45b8c/volumes/kubernetes.io~projected/kube-api-access",
+            &[],
+            uid
+        )
+        .is_ok());
+        assert!(validate_host_mount_source_for_pod(
+            "/var/lib/hanzo/agent/kubelet/pods/other-pod-uid/volumes/secret",
+            &[],
+            uid
+        )
+        .is_err());
         // Cross-pod, kubelet root, PKI, and sockets MUST remain rejected.
         assert!(validate_host_mount_source_for_pod(
             "/var/lib/kubelet/pods/other-pod-uid/volumes/secret",
