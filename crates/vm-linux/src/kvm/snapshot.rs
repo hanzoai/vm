@@ -61,6 +61,8 @@ pub struct SnapshotConfig {
     #[serde(default)]
     pub has_vsock: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<super::balloon::BalloonConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_tap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_mac: Option<[u8; 6]>,
@@ -377,6 +379,7 @@ mod tests {
             }],
             fs: vec![],
             has_vsock: true,
+            balloon: None,
             network_tap: None,
             network_mac: None,
         };
@@ -391,5 +394,41 @@ mod tests {
         );
         assert!(val["fs"].as_array().unwrap().is_empty());
         assert!(val.get("vsock").is_none());
+        assert!(val.get("balloon").is_none());
+    }
+
+    #[test]
+    fn snapshot_config_persists_balloon_and_defaults_legacy_json() {
+        let balloon = super::super::balloon::BalloonConfig {
+            size_bytes: 8 * 1024 * 1024,
+            deflate_on_oom: true,
+            free_page_reporting: false,
+        };
+        let cfg = SnapshotConfig {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            arch: std::env::consts::ARCH.to_string(),
+            cpus: 1,
+            memory_bytes: 256 << 20,
+            nested_virt: false,
+            payload: SnapshotPayload {
+                cmdline: "console=ttyS0".into(),
+                kernel: "/boot/vmlinux".into(),
+                initrd: None,
+            },
+            disks: vec![],
+            fs: vec![],
+            has_vsock: false,
+            balloon: Some(balloon),
+            network_tap: None,
+            network_mac: None,
+        };
+        let json = serde_json::to_vec(&cfg).unwrap();
+        let roundtrip: SnapshotConfig = serde_json::from_slice(&json).unwrap();
+        assert_eq!(roundtrip.balloon, Some(balloon));
+
+        let mut legacy: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("balloon");
+        let parsed_legacy: SnapshotConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed_legacy.balloon, None);
     }
 }

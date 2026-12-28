@@ -335,6 +335,7 @@ const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_MAX_IOV: usize = 64;
+const BLK_SCRATCH_MAX: usize = 65536;
 const URING_BATCH_MAX: usize = 64;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
@@ -667,7 +668,7 @@ impl BlockBackend {
             } else {
                 None
             },
-            buf: vec![0u8; 65536],
+            buf: Vec::new(),
             uring,
             iov_arena: Vec::with_capacity(256),
             pending_uring: Vec::with_capacity(URING_BATCH_MAX),
@@ -897,6 +898,10 @@ impl BlockBackend {
                 status = VIRTIO_BLK_S_IOERR;
             } else {
                 let _ = mem.write_slice(buf, GuestAddress(addr));
+            }
+            if scratch.capacity() > BLK_SCRATCH_MAX {
+                scratch.truncate(BLK_SCRATCH_MAX);
+                scratch.shrink_to(BLK_SCRATCH_MAX);
             }
             self.buf = scratch;
             *disk_offset += len as u64;
@@ -3907,6 +3912,46 @@ mod tests {
                 .unwrap();
             assert_eq!(&got, exp, "sector batch {i} mismatch");
         }
+
+        drop(blk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_scratch_buf_is_lazy_and_capped() {
+        let dir =
+            std::env::temp_dir().join(format!("hanzo-blk-scratch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk_path = dir.join("disk.raw");
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&disk_path)
+            .unwrap();
+        f.set_len(256 * 1024).unwrap();
+        drop(f);
+
+        let mut blk =
+            BlockBackend::new_with_mode(disk_path.to_str().unwrap(), false, true).unwrap();
+        assert_eq!(blk.buf.capacity(), 0);
+
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 512 * 1024)]).unwrap();
+        let mut off = 0u64;
+        assert_eq!(
+            blk.process_data_buffered(&mem, &[(0x1000, 128 * 1024)], &mut off, true),
+            VIRTIO_BLK_S_OK
+        );
+        assert!(blk.buf.capacity() <= BLK_SCRATCH_MAX);
+
+        let mut off = 0u64;
+        assert_eq!(
+            blk.process_data_buffered(&mem, &[(0x1000, 4096)], &mut off, false),
+            VIRTIO_BLK_S_OK
+        );
+        assert!(blk.buf.capacity() <= BLK_SCRATCH_MAX);
 
         drop(blk);
         let _ = std::fs::remove_dir_all(&dir);

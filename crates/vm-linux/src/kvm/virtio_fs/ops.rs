@@ -524,35 +524,45 @@ impl Dir {
             if written + size > room {
                 break;
             }
-            if plus {
-                // Nodeid 0 means "listed, look it up yourself": for `.` and `..`, and for a
-                // file that has just gone.
-                let found = match name.to_bytes() {
-                    b"." | b".." => None,
-                    _ => at(&dir, name).and_then(|f| f.metadata()).ok(),
-                };
-                let out = found.map_or_else(FuseEntryOut::default, |meta| {
-                    entry(
-                        inodes.intern(nodeid, name, &meta),
-                        &meta,
-                        self.owner,
-                        self.direct_io,
-                    )
-                });
-                give(writer, &out)?;
+            let mut interned = None;
+            let emit = (|| -> Result<()> {
+                if plus {
+                    // Nodeid 0 means "listed, look it up yourself": for `.` and `..`, and for a
+                    // file that has just gone.
+                    let found = match name.to_bytes() {
+                        b"." | b".." => None,
+                        _ => at(&dir, name).and_then(|f| f.metadata()).ok(),
+                    };
+                    let out = found.map_or_else(FuseEntryOut::default, |meta| {
+                        let id = inodes.intern(nodeid, name, &meta);
+                        interned = Some(id);
+                        entry(id, &meta, self.owner, self.direct_io)
+                    });
+                    give(writer, &out)?;
+                }
+                give(
+                    writer,
+                    &FuseDirent {
+                        ino,
+                        off,
+                        namelen: namelen as u32,
+                        kind: rec[18] as u32,
+                    },
+                )?;
+                give_bytes(writer, name.to_bytes())?;
+                give_bytes(writer, &[0; 8][..namelen.next_multiple_of(8) - namelen])?;
+                Ok(())
+            })();
+            if let Err(e) = emit {
+                if let Some(id) = interned {
+                    inodes.forget(id, 1);
+                }
+                return Err(e);
             }
-            give(
-                writer,
-                &FuseDirent {
-                    ino,
-                    off,
-                    namelen: namelen as u32,
-                    kind: rec[18] as u32,
-                },
-            )?;
-            give_bytes(writer, name.to_bytes())?;
-            give_bytes(writer, &[0; 8][..namelen.next_multiple_of(8) - namelen])?;
             written += size;
+        }
+        if plus {
+            inodes.reclaim_if_over_cap();
         }
         Ok(written as u32)
     }

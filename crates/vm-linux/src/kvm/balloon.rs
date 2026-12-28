@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use kvm_ioctls::VmFd;
+use serde::{Deserialize, Serialize};
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
 use super::devices::{
@@ -28,7 +29,7 @@ const INFLATE_QUEUE: u16 = 0;
 const DEFLATE_QUEUE: u16 = 1;
 const REPORTING_QUEUE: u16 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BalloonConfig {
     pub size_bytes: u64,
     pub deflate_on_oom: bool,

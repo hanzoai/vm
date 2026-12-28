@@ -389,3 +389,50 @@ fn bounded_held_fds_reclaim_lru_deleted_inodes_under_pressure() {
     }
     assert_eq!((g.held_fds(), g.known()), (0, 1));
 }
+
+#[test]
+fn readdirplus_triggers_idle_inode_reclaim_over_cap() {
+    let g = ReclaimGuest::with_limits(VirtioFsLimits {
+        max_open_fds: 8,
+        max_held_fds: 8,
+        max_inodes: 4,
+    });
+    for i in 0..8 {
+        std::fs::write(g.dir.join(format!("f{i}")), "x").unwrap();
+    }
+    let out = g.call(FUSE_OPENDIR, ROOT, &[]).unwrap();
+    let dir_fh = parse::<FuseOpenOut>(&out).fh;
+    let req = FuseReadIn {
+        fh: dir_fh,
+        offset: 0,
+        size: 64 * 1024,
+        ..Default::default()
+    };
+    let reply = g.call(FUSE_READDIRPLUS, ROOT, &bytes(&req)).unwrap();
+    assert!(!reply.is_empty());
+    let mut pos = 0;
+    let mut seen = Vec::new();
+    let head_len = std::mem::size_of::<FuseEntryOut>() + std::mem::size_of::<FuseDirent>();
+    while pos + head_len <= reply.len() {
+        let ent: FuseEntryOut = parse(&reply[pos..]);
+        let dirent: FuseDirent = parse(&reply[pos + std::mem::size_of::<FuseEntryOut>()..]);
+        if ent.nodeid != 0 {
+            seen.push(ent.nodeid);
+        }
+        pos += head_len + (dirent.namelen as usize).next_multiple_of(8);
+    }
+    assert_eq!(seen.len(), 8);
+    for id in seen {
+        g.notify(FUSE_FORGET, id, &bytes(&FuseForgetIn { nlookup: 1 }));
+    }
+    g.call(
+        FUSE_RELEASEDIR,
+        0,
+        &bytes(&FuseReleaseIn {
+            fh: dir_fh,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!((g.held_fds(), g.known()), (0, 1));
+}

@@ -92,7 +92,7 @@ pub struct VmCreateConfig {
 
 impl KvmVm {
     pub fn create(config: VmCreateConfig) -> Result<Self, VzError> {
-        let mut vm = Self::setup_shell(config)?;
+        let mut vm = Self::setup_shell(config, true)?;
         let virtio_count = vm.virtio_devices.len() as u32;
         arch::boot(
             &vm.kvm,
@@ -104,6 +104,79 @@ impl KvmVm {
             &mut vm.platform,
         )?;
         Ok(vm)
+    }
+
+    fn create_config_from_snapshot(snap_cfg: snapshot::SnapshotConfig) -> VmCreateConfig {
+        VmCreateConfig {
+            cpu_count: snap_cfg.cpus,
+            memory_bytes: snap_cfg.memory_bytes,
+            kernel_path: snap_cfg.payload.kernel,
+            initrd_path: snap_cfg.payload.initrd,
+            command_line: snap_cfg.payload.cmdline,
+            serial_write_fd: None,
+            serial_read_fd: None,
+            disks: snap_cfg
+                .disks
+                .into_iter()
+                .map(|d| VmDiskConfig {
+                    path: d.path,
+                    read_only: d.read_only,
+                    ephemeral: d.ephemeral,
+                })
+                .collect(),
+            network_fd: None,
+            network_tap: snap_cfg.network_tap,
+            network_mac: snap_cfg.network_mac,
+            has_vsock: snap_cfg.has_vsock,
+            mounts: snap_cfg
+                .fs
+                .into_iter()
+                .map(|m| (m.tag, m.host_path, m.read_only, m.direct_io))
+                .collect(),
+            nested_virt: snap_cfg.nested_virt,
+            balloon: snap_cfg.balloon,
+            pin_cpus: false,
+        }
+    }
+
+    fn snapshot_config(&self) -> snapshot::SnapshotConfig {
+        snapshot::SnapshotConfig {
+            format_version: snapshot::SNAPSHOT_FORMAT_VERSION,
+            arch: std::env::consts::ARCH.to_string(),
+            cpus: self.config.cpu_count,
+            memory_bytes: self.config.memory_bytes,
+            nested_virt: self.config.nested_virt,
+            payload: snapshot::SnapshotPayload {
+                cmdline: self.config.command_line.clone(),
+                kernel: self.config.kernel_path.clone(),
+                initrd: self.config.initrd_path.clone(),
+            },
+            disks: self
+                .config
+                .disks
+                .iter()
+                .map(|d| snapshot::SnapshotDisk {
+                    path: d.path.clone(),
+                    read_only: d.read_only,
+                    ephemeral: d.ephemeral,
+                })
+                .collect(),
+            fs: self
+                .config
+                .mounts
+                .iter()
+                .map(|(tag, host_path, read_only, direct_io)| snapshot::SnapshotMount {
+                    tag: tag.clone(),
+                    host_path: host_path.clone(),
+                    read_only: *read_only,
+                    direct_io: *direct_io,
+                })
+                .collect(),
+            has_vsock: self.config.has_vsock,
+            balloon: self.config.balloon,
+            network_tap: self.config.network_tap.clone(),
+            network_mac: self.config.network_mac,
+        }
     }
 
     /// Restore a VM from a native snapshot directory created by [`Self::snapshot`].
@@ -131,38 +204,11 @@ impl KvmVm {
         let snap_state: snapshot::SnapshotState = serde_json::from_slice(&state_bytes)
             .map_err(|e| VzError::new(format!("parse snapshot state.json: {e}")))?;
 
-        let create_config = VmCreateConfig {
-            cpu_count: snap_cfg.cpus,
-            memory_bytes: snap_cfg.memory_bytes,
-            kernel_path: snap_cfg.payload.kernel,
-            initrd_path: snap_cfg.payload.initrd,
-            command_line: snap_cfg.payload.cmdline,
-            serial_write_fd: None,
-            serial_read_fd: None,
-            disks: snap_cfg
-                .disks
-                .into_iter()
-                .map(|d| VmDiskConfig {
-                    path: d.path,
-                    read_only: d.read_only,
-                    ephemeral: d.ephemeral,
-                })
-                .collect(),
-            network_fd: None,
-            network_tap: snap_cfg.network_tap,
-            network_mac: snap_cfg.network_mac,
-            has_vsock: snap_cfg.has_vsock,
-            mounts: snap_cfg
-                .fs
-                .into_iter()
-                .map(|m| (m.tag, m.host_path, m.read_only, m.direct_io))
-                .collect(),
-            nested_virt: snap_cfg.nested_virt,
-            balloon: None,
-            pin_cpus: false,
-        };
+        let create_config = Self::create_config_from_snapshot(snap_cfg);
 
-        let mut vm = Self::setup_shell(create_config)?;
+        // Skip MADV_HUGEPAGE on snapshot restore so sparse holes restored by
+        // read_guest_memory stay 4 KiB-granular instead of expanding to 2 MiB THPs.
+        let mut vm = Self::setup_shell(create_config, false)?;
         snapshot::read_guest_memory(&vm.mem, &dir.join("memory-ranges"))?;
 
         arch::restore(
@@ -193,7 +239,7 @@ impl KvmVm {
         Ok(vm)
     }
 
-    fn setup_shell(config: VmCreateConfig) -> Result<Self, VzError> {
+    fn setup_shell(config: VmCreateConfig, hint_hugepages: bool) -> Result<Self, VzError> {
         let kvm = Arc::new(
             Kvm::new().map_err(|e| VzError::new(format!("failed to open /dev/kvm: {}", e)))?,
         );
@@ -209,14 +255,16 @@ impl KvmVm {
             let host_addr = mem
                 .get_host_address(start)
                 .map_err(|e| VzError::new(format!("failed to get host address: {}", e)))?;
-            // Hint 2 MiB transparent huge pages (hosts use THP=madvise). Cuts thousands
-            // of 4 KiB NPT/stage-2 faults during early kernel boot and ELF loading.
-            unsafe {
-                let _ = libc::madvise(
-                    host_addr as *mut libc::c_void,
-                    region.len() as usize,
-                    libc::MADV_HUGEPAGE,
-                );
+            if hint_hugepages {
+                // Hint 2 MiB transparent huge pages (hosts use THP=madvise). Cuts thousands
+                // of 4 KiB NPT/stage-2 faults during early kernel boot and ELF loading.
+                unsafe {
+                    let _ = libc::madvise(
+                        host_addr as *mut libc::c_void,
+                        region.len() as usize,
+                        libc::MADV_HUGEPAGE,
+                    );
+                }
             }
             let mem_region = kvm_bindings::kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -469,42 +517,7 @@ impl KvmVm {
 
         snapshot::write_guest_memory(&self.mem, &dir.join("memory-ranges"))?;
 
-        let snap_cfg = snapshot::SnapshotConfig {
-            format_version: snapshot::SNAPSHOT_FORMAT_VERSION,
-            arch: std::env::consts::ARCH.to_string(),
-            cpus: self.config.cpu_count,
-            memory_bytes: self.config.memory_bytes,
-            nested_virt: self.config.nested_virt,
-            payload: snapshot::SnapshotPayload {
-                cmdline: self.config.command_line.clone(),
-                kernel: self.config.kernel_path.clone(),
-                initrd: self.config.initrd_path.clone(),
-            },
-            disks: self
-                .config
-                .disks
-                .iter()
-                .map(|d| snapshot::SnapshotDisk {
-                    path: d.path.clone(),
-                    read_only: d.read_only,
-                    ephemeral: d.ephemeral,
-                })
-                .collect(),
-            fs: self
-                .config
-                .mounts
-                .iter()
-                .map(|(tag, host_path, read_only, direct_io)| snapshot::SnapshotMount {
-                    tag: tag.clone(),
-                    host_path: host_path.clone(),
-                    read_only: *read_only,
-                    direct_io: *direct_io,
-                })
-                .collect(),
-            has_vsock: self.config.has_vsock,
-            network_tap: self.config.network_tap.clone(),
-            network_mac: self.config.network_mac,
-        };
+        let snap_cfg = self.snapshot_config();
         let snap_state = snapshot::SnapshotState {
             arch: arch_snap,
             virtio: virtio_snaps,
@@ -763,5 +776,76 @@ mod tests {
         .join()
         .unwrap();
         assert!(pinned, "thread affinity should narrow to target CPU");
+    }
+
+    #[test]
+    fn snapshot_preserves_balloon_device_slot_and_config() {
+        if Kvm::new().is_err() {
+            eprintln!("skipped: no /dev/kvm");
+            return;
+        }
+        let balloon = balloon::BalloonConfig {
+            size_bytes: 8 * 1024 * 1024,
+            deflate_on_oom: true,
+            free_page_reporting: true,
+        };
+        let cfg = VmCreateConfig {
+            cpu_count: 1,
+            memory_bytes: 16 * 1024 * 1024,
+            kernel_path: String::new(),
+            initrd_path: None,
+            command_line: "console=ttyS0".into(),
+            serial_write_fd: None,
+            serial_read_fd: None,
+            disks: Vec::new(),
+            network_fd: None,
+            network_tap: None,
+            network_mac: None,
+            has_vsock: false,
+            mounts: Vec::new(),
+            nested_virt: false,
+            balloon: Some(balloon),
+            pin_cpus: false,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("hanzo-vm-balloon-snap-{}", std::process::id()));
+        snapshot::ensure_private_dir(&dir).unwrap();
+
+        let src = KvmVm::setup_shell(cfg, true).unwrap();
+        assert_eq!(src.virtio_devices.len(), 1);
+        let snap_cfg = src.snapshot_config();
+        let virtio_snaps: Vec<_> = src
+            .virtio_devices
+            .iter()
+            .enumerate()
+            .map(|(i, dev)| dev.snapshot_state(&dir, i).unwrap())
+            .collect();
+        snapshot::write_private_json(&dir.join("config.json"), &snap_cfg).unwrap();
+        snapshot::write_guest_memory(&src.mem, &dir.join("memory-ranges")).unwrap();
+        drop(src);
+
+        let raw_cfg = std::fs::read(dir.join("config.json")).unwrap();
+        let parsed_cfg: snapshot::SnapshotConfig = serde_json::from_slice(&raw_cfg).unwrap();
+        let restore_cfg = KvmVm::create_config_from_snapshot(parsed_cfg);
+        assert_eq!(restore_cfg.balloon, Some(balloon));
+
+        let dst = KvmVm::setup_shell(restore_cfg, false).unwrap();
+        assert_eq!(dst.virtio_devices.len(), virtio_snaps.len());
+        snapshot::read_guest_memory(&dst.mem, &dir.join("memory-ranges")).unwrap();
+        for (i, (dev, snap)) in dst.virtio_devices.iter().zip(virtio_snaps.iter()).enumerate() {
+            dev.restore_state(snap, &dir, i).unwrap();
+        }
+
+        let mut dev_id = [0u8; 4];
+        dst.virtio_devices[0].read(VIRTIO_MMIO_DEVICE_ID, &mut dev_id);
+        assert_eq!(u32::from_le_bytes(dev_id), 5); // VIRTIO_ID_BALLOON
+
+        let mut target_pages = [0u8; 4];
+        dst.virtio_devices[0].read(VIRTIO_MMIO_CONFIG, &mut target_pages);
+        assert_eq!(u32::from_le_bytes(target_pages), 2048); // 8 MiB / 4 KiB
+
+        drop(dst);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
