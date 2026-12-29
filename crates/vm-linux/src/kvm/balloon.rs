@@ -193,7 +193,16 @@ impl BalloonBackend {
             if len > 0 {
                 let reclaimed = Self::reclaim_guest_range(mem, addr, len as u64);
                 if reclaimed > 0 {
-                    self.reported_bytes.fetch_add(reclaimed, Ordering::Relaxed);
+                    let prev = self.reported_bytes.fetch_add(reclaimed, Ordering::Relaxed);
+                    // Trim retained host glibc heap arenas every 64 MiB of guest reclaim.
+                    #[cfg(target_env = "gnu")]
+                    if (prev >> 26) != (prev.wrapping_add(reclaimed) >> 26) {
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                    }
+                    #[cfg(not(target_env = "gnu"))]
+                    let _ = prev;
                 }
             }
 

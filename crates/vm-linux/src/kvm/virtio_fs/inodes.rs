@@ -416,6 +416,32 @@ impl InodeTable {
             for (dir, _) in inode.names {
                 self.orphaned(dir);
             }
+            self.maybe_shrink_tables();
+        }
+    }
+
+    /// Shrink oversized hash tables back toward active working size and return
+    /// freed glibc heap pages to the host OS after large FUSE_FORGET bursts.
+    fn maybe_shrink_tables(&mut self) {
+        const MIN_SHRINK_CAP: usize = 4096;
+        let id_cap = self.by_id.capacity();
+        let key_cap = self.by_key.capacity();
+        let id_target = self.by_id.len().saturating_mul(4).max(MIN_SHRINK_CAP);
+        let key_target = self.by_key.len().saturating_mul(4).max(MIN_SHRINK_CAP);
+        let mut shrank = false;
+        if id_cap > id_target {
+            self.by_id.shrink_to(self.by_id.len().saturating_mul(2).max(1024));
+            shrank = true;
+        }
+        if key_cap > key_target {
+            self.by_key.shrink_to(self.by_key.len().saturating_mul(2).max(1024));
+            shrank = true;
+        }
+        if shrank {
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::malloc_trim(0);
+            }
         }
     }
 
@@ -436,6 +462,7 @@ impl InodeTable {
             self.reap(id);
         }
         self.reclaim_at = self.max_inodes.max(self.by_id.len().saturating_mul(2));
+        self.maybe_shrink_tables();
     }
 
     /// The file at `name` in `dir`, if the guest knows it.
