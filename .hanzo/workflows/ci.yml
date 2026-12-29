@@ -24,11 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - run: cargo clippy --locked --workspace --exclude vm-darwin --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --exclude vm-darwin
+      - uses: ./.hanzo/actions/linux-rust
 
   linux-amd64:
     runs-on: linux-amd64
@@ -36,12 +32,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-          targets: x86_64-pc-windows-gnu
-      - run: cargo clippy --locked --workspace --exclude vm-darwin --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --exclude vm-darwin
       # The hanzo CLI links vm-measure on all five targets it ships, including Windows.
-      - run: cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
-      - run: cargo check --locked -p vm-windows --target x86_64-pc-windows-gnu
+      - uses: ./.hanzo/actions/linux-rust
+        with: { windows: 'true' }

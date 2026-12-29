@@ -46,15 +46,8 @@ jobs:
           [ "v$cli_v" = "$TAG" ] || { echo "::error::Tag $TAG != crates/vm-cli/Cargo.toml v$cli_v"; exit 1; }
           sdk_v=$(jq -r '.version' packages/sdk/package.json)
           [ "v$sdk_v" = "$TAG" ] || { echo "::error::Tag $TAG != packages/sdk/package.json v$sdk_v"; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-      - name: Run locked security, store, and benchmark tests
-        run: |
-          set -euo pipefail
-          cargo test --locked --workspace --exclude vm-darwin
-          cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
-          cargo check --locked -p vm-windows --target x86_64-pc-windows-gnu
+      - uses: ./.hanzo/actions/linux-rust
+        with: { windows: 'true' }
 
   cli-darwin:
     needs: gate
@@ -104,14 +97,12 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Test, build, and package linux-${{ matrix.arch }}
+      - uses: ./.hanzo/actions/linux-rust
+        with: { build-cli: 'true' }
+      - name: Package linux-${{ matrix.arch }}
         run: |
           set -euo pipefail
-          cargo test --locked --workspace --exclude vm-darwin
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
-          export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/src"
-          cargo build --release --locked -p hanzo-vm
           ver=$(./target/release/hanzo-vm --version 2>&1)
           case "$ver" in *hanzo-vm*) ;; *) echo "::error::unexpected --version: $ver"; exit 1 ;; esac
           mkdir -p dist

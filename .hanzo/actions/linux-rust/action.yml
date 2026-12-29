@@ -1,0 +1,32 @@
+name: Linux Rust gate
+description: Run the VM workspace on the pinned Factory compiler and target libraries
+inputs:
+  windows:
+    description: Also check the Windows crates
+    default: 'false'
+  build-cli:
+    description: Produce the Linux release executable after tests
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: hanzoai/ci
+        ref: 70160a6990b52342b3e3675d8b3f3286f386c204
+        path: .factory-ci
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Verify Factory compiler and run all locked Linux checks
+      shell: bash
+      env:
+        CHECK_WINDOWS: ${{ inputs.windows }}
+        BUILD_CLI: ${{ inputs.build-cli }}
+      run: |
+        set -euo pipefail
+        sha256sum -c <<< '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00  .factory-ci/bin/rust-toolchain'
+        unset CI_RUST_TARGET
+        if [[ "$CHECK_WINDOWS" == true ]]; then
+          export CI_RUST_TARGET=x86_64-pc-windows-gnu
+        fi
+        bash .factory-ci/bin/rust-toolchain 1.100.1 -- bash .hanzo/scripts/check-linux-rust.sh
