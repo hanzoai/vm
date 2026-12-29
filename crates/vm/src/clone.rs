@@ -163,14 +163,13 @@ mod tests {
     #[test]
     fn clone_preserves_content_and_holes() {
         let dir = tempfile::tempdir().unwrap();
-        check_sparse_clone(dir.path(), dir.path());
+        check_sparse_clone(&dir.path().join("src.img"), dir.path());
     }
 
-    fn check_sparse_clone(from: &Path, to: &Path) {
-        let src = from.join("src.img");
+    fn check_sparse_clone(src: &Path, to: &Path) {
         let dst = to.join("dst.img");
 
-        let mut f = File::create(&src).unwrap();
+        let mut f = File::create(src).unwrap();
         f.write_all(b"head data").unwrap();
         f.seek(SeekFrom::Start(HOLE)).unwrap();
         f.write_all(b"tail data").unwrap();
@@ -183,7 +182,7 @@ mod tests {
         clone_file(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
 
         // Compare every byte without materializing two 100 MiB images in RAM.
-        let mut source = File::open(&src).unwrap();
+        let mut source = File::open(src).unwrap();
         let mut copied = File::open(&dst).unwrap();
         let mut expected = [0; 32 * 1024];
         let mut actual = [0; 32 * 1024];
@@ -233,19 +232,35 @@ mod tests {
 
     #[test]
     fn clone_across_filesystems_stays_sparse() {
-        // ext4 -> tmpfs: copy_file_range returns EXDEV on kernels >= 5.19,
-        // so this exercises the pread/pwrite fallback.
-        // Some builders reserve /dev/shm for other services. Require a
-        // distinct filesystem even when an alternate scratch mount is set.
-        let scratch =
-            std::env::var_os("HANZO_VM_TEST_SECOND_FS").unwrap_or_else(|| "/dev/shm".into());
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir_in(scratch).unwrap();
+        use std::os::fd::FromRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(scratch) = std::env::var_os("HANZO_VM_TEST_SECOND_FS") {
+            let to = tempfile::tempdir_in(scratch).unwrap();
+            assert_ne!(
+                dir.path().metadata().unwrap().dev(),
+                to.path().metadata().unwrap().dev(),
+                "set HANZO_VM_TEST_SECOND_FS to a different filesystem than TMPDIR"
+            );
+            check_sparse_clone(&dir.path().join("src.img"), to.path());
+            return;
+        }
+
+        // Factory guests may have no /dev/shm. A memfd lives on the kernel's
+        // own shmem filesystem even when TMPDIR itself is a tmpfs mount.
+        // Keep its descriptor open through the clone and every byte comparison.
+        // SAFETY: the name is a static C string, and a successful call hands
+        // ownership of one new descriptor to the File below.
+        let fd = unsafe { libc::memfd_create(c"vm-clone".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+        // SAFETY: fd is valid, unique and owned by this test.
+        let source = unsafe { File::from_raw_fd(fd) };
         assert_ne!(
-            from.path().metadata().unwrap().dev(),
-            to.path().metadata().unwrap().dev(),
-            "set HANZO_VM_TEST_SECOND_FS to a different filesystem than TMPDIR"
+            source.metadata().unwrap().dev(),
+            dir.path().metadata().unwrap().dev(),
+            "the sparse copy must cross a filesystem boundary"
         );
-        check_sparse_clone(from.path(), to.path());
+        let path = format!("/proc/self/fd/{}", source.as_raw_fd());
+        check_sparse_clone(Path::new(&path), dir.path());
     }
 }
