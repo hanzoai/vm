@@ -942,8 +942,18 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
     fn create_vm(
         &self,
         plan: &VmPlan,
+        assets: &VmAssets,
+        restore_snapshot_dir: Option<&Path>,
+    ) -> Result<Arc<dyn MicroVmInstance>> {
+        self.create_vm_for_pod(plan, assets, restore_snapshot_dir, None)
+    }
+
+    fn create_vm_for_pod(
+        &self,
+        plan: &VmPlan,
         _assets: &VmAssets,
         restore_snapshot_dir: Option<&Path>,
+        _pod: Option<(&str, &str)>,
     ) -> Result<Arc<dyn MicroVmInstance>> {
         if let Some(dir) = restore_snapshot_dir {
             bail!(
@@ -955,7 +965,7 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
         let base = self.next_pid.fetch_add(100, Ordering::Relaxed);
         Ok(Arc::new(LinuxSandboxInstance {
             #[cfg(target_os = "linux")]
-            scopes: crate::linux_cgroup::Scopes::configured()?,
+            scopes: crate::linux_cgroup::Scopes::configured(_pod)?,
             state: Mutex::new(SandboxState::Created),
             netns_path,
             hostname: plan.hostname.clone(),

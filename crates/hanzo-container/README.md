@@ -64,6 +64,27 @@ python3 scripts/benchmark-hanzo-container-vs-kvm.py --hanzo-container-bin target
 
 ### Optional Linux workload accounting
 
+For an outer Hanzo VM running K3s with the native Unix ZAP CRI, set
+`HANZO_CONTAINER_POD_CGROUPS=1` on the guest's **hanzo-container serve**
+process before it creates sandboxes. An existing external daemon is reused by
+K3s, so changing the kubelet environment alone may have no effect. This mode
+is mutually exclusive with `HANZO_CONTAINER_CGROUP_ROOT` below.
+
+The Linux namespace backend uses the UID and cgroupfs parent supplied in
+RunPodSandbox. It requires a root-owned kubelet cgroup beneath
+`/sys/fs/cgroup/kubepods` (direct, burstable or besteffort), matching the UID.
+It enables memory accounting for children of that pod if necessary. It never
+sets requests, quotas or limits. The pod's existing inherited limits become
+effective for new workloads, so verify their headroom before enabling this
+on a canary. Missing or mismatched parents fail sandbox creation. No running
+process is migrated. Recreate workloads through normal guarded rollouts.
+
+Compare measured container counters at `/metrics/resource` with
+`memory.current - inactive_file` (floor zero) and `cpu.stat` usage_usec
+in the matching guest leaf. Verify increasing CPU counters and nonempty
+pod samples in the Metrics API across two scrapes before enabling scaling.
+To disable, remove the variable for subsequent daemon launches.
+
 For the Linux namespace backend, set the daemon environment variable
 `HANZO_CONTAINER_CGROUP_ROOT` to a dedicated, canonical directory below
 `/sys/fs/cgroup` with cgroup v2 memory accounting already delegated to children.

@@ -301,6 +301,18 @@ pub trait SandboxHypervisor: Send + Sync {
         assets: &VmAssets,
         restore_snapshot_dir: Option<&Path>,
     ) -> Result<Arc<dyn MicroVmInstance>>;
+
+    /// Only the CRI sandbox entry point supplies the kubelet's (UID, cgroup
+    /// parent). A raw OCI bundle and user annotations cannot opt into it.
+    fn create_vm_for_pod(
+        &self,
+        plan: &VmPlan,
+        assets: &VmAssets,
+        restore_snapshot_dir: Option<&Path>,
+        _pod: Option<(&str, &str)>,
+    ) -> Result<Arc<dyn MicroVmInstance>> {
+        self.create_vm(plan, assets, restore_snapshot_dir)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +943,10 @@ impl RuntimeManager {
 
     /// Create a Pod Sandbox or attach a workload container to an existing sandbox.
     pub fn create(&self, params: CreateParams) -> Result<u32> {
+        self.create_for_pod(params, None)
+    }
+
+    pub(crate) fn create_for_pod(&self, params: CreateParams, pod: Option<(&str, &str)>) -> Result<u32> {
         let plan = VmPlan::from_bundle_dir(&params.id, &params.bundle, &self.config.policy)?;
         let placeholder_pid = self.next_placeholder_pid.fetch_add(1, Ordering::Relaxed);
 
@@ -995,10 +1011,11 @@ impl RuntimeManager {
                     );
                 }
 
-                let vm_instance = self.hypervisor.create_vm(
+                let vm_instance = self.hypervisor.create_vm_for_pod(
                     &plan,
                     &self.config.assets,
                     effective_snap_dir.as_deref(),
+                    pod,
                 )?;
                 let net_teardown = plan.network.as_ref().map(|n| n.teardown_plan());
 

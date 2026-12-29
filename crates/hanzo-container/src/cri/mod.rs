@@ -246,14 +246,19 @@ impl CriService {
 
         if let Err(err) = self
             .runtime
-            .create(CreateParams {
-                id: sandbox_id.clone(),
-                bundle: bundle_dir.clone(),
-                stdio: StdioSpec::default(),
-                restore_snapshot_dir: None,
-                restore_checkpoint_path: None,
-                sealing_key: None,
-            })
+            .create_for_pod(
+                CreateParams {
+                    id: sandbox_id.clone(),
+                    bundle: bundle_dir.clone(),
+                    stdio: StdioSpec::default(),
+                    restore_snapshot_dir: None,
+                    restore_checkpoint_path: None,
+                    sealing_key: None,
+                },
+                config.linux.as_ref().map(|linux| {
+                    (config.metadata.uid.as_str(), linux.cgroup_parent.as_str())
+                }),
+            )
             .and_then(|_| self.runtime.start(&sandbox_id, ""))
         {
             let _ = self.runtime.kill(&sandbox_id, "", 9, true);

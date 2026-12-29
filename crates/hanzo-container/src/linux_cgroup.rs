@@ -1,11 +1,13 @@
 //! Optional cgroup-v2 accounting for Linux namespace workloads. Only create
-//! new leaves under an operator-delegated root. Never adopt existing groups,
-//! change controls, configure limits, or move a PID supplied by a caller.
+//! new leaves under an operator-delegated root or a verified empty kubelet
+//! pod parent. Never adopt workload leaves, set limits, or move supplied PIDs.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
+use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,11 +34,47 @@ impl Drop for Leaf {
 }
 
 impl Scopes {
-    pub(crate) fn configured() -> Result<Self> {
-        let Some(root) = std::env::var_os("HANZO_CONTAINER_CGROUP_ROOT") else {
-            return Ok(Self::default());
-        };
-        Self::new(PathBuf::from(root))
+    pub(crate) fn configured(pod: Option<(&str, &str)>) -> Result<Self> {
+        let root = std::env::var_os("HANZO_CONTAINER_CGROUP_ROOT");
+        let mode = std::env::var("HANZO_CONTAINER_POD_CGROUPS");
+        match mode.as_deref() {
+            Ok("1") => {
+                ensure!(root.is_none(), "conflicting workload cgroup modes");
+                let (uid, parent) = pod.context("CRI pod metadata required for accounting")?;
+                let path = pod_path(uid, parent)?;
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(
+                    path.canonicalize()? == path
+                        && meta.is_dir()
+                        && meta.uid() == 0
+                        && meta.mode() & 0o022 == 0,
+                    "expected a trusted kubelet pod cgroup"
+                );
+                // Kubelet owns the pod and all its limits. Only enable memory
+                // accounting for children when it has not already done so.
+                let ctl = path.join("cgroup.subtree_control");
+                if !has_memory(&fs::read_to_string(&ctl)?) {
+                    ensure!(
+                        has_memory(&fs::read_to_string(path.join("cgroup.controllers"))?)
+                            && fs::read_to_string(path.join("cgroup.procs"))?
+                                .trim()
+                                .is_empty(),
+                        "pod cgroup cannot delegate memory accounting"
+                    );
+                    File::options()
+                        .write(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(ctl)?
+                        .write_all(b"+memory")?;
+                }
+                Self::new(path)
+            }
+            Ok("0") | Err(std::env::VarError::NotPresent) => match root {
+                Some(root) => Self::new(PathBuf::from(root)),
+                None => Ok(Self::default()),
+            },
+            _ => anyhow::bail!("HANZO_CONTAINER_POD_CGROUPS must be 0 or 1"),
+        }
     }
 
     fn new(root: PathBuf) -> Result<Self> {
@@ -47,7 +85,7 @@ impl Scopes {
         );
         let controllers = fs::read_to_string(root.join("cgroup.subtree_control"))?;
         ensure!(
-            controllers.split_whitespace().any(|c| c == "memory"),
+            has_memory(&controllers),
             "delegated cgroup must already enable memory for children"
         );
         Ok(Self {
@@ -95,6 +133,33 @@ impl Scopes {
     }
 }
 
+fn has_memory(controllers: &str) -> bool {
+    controllers.split_whitespace().any(|c| c == "memory")
+}
+
+// cgroupfs is the driver advertised by the K3s ZAP CRI. Reconstruct the
+// path from the UID and an allowlisted QoS prefix, never join a supplied path.
+fn pod_path(uid: &str, parent: &str) -> Result<PathBuf> {
+    ensure!(
+        matches!(uid.len(), 32 | 36)
+            && uid.bytes().enumerate().all(|(i, b)| {
+                if uid.len() == 36 && matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            }),
+        "expected kubelet pod UID"
+    );
+    for qos in ["kubepods", "kubepods/burstable", "kubepods/besteffort"] {
+        let expected = format!("/{qos}/pod{uid}");
+        if parent == expected {
+            return Ok(PathBuf::from(format!("/sys/fs/cgroup{expected}")));
+        }
+    }
+    anyhow::bail!("CRI cgroup parent does not match pod UID or QoS hierarchy")
+}
+
 // SAFETY: after fork, only use async-signal-safe write on an owned, pre-opened
 // CLOEXEC descriptor and capture errno on failure. Writing 0 joins the calling
 // child itself, before nsenter/unshare can fork or the OCI environment is loaded.
@@ -118,6 +183,44 @@ mod tests {
     use std::process::Stdio;
 
     const ID: &str = "ctr-0123456789abcdef01234567";
+
+    #[test]
+    fn kubelet_parent_must_exactly_match_uid_and_qos() {
+        for uid in [
+            "545f9b74-018c-411a-b73b-370693f4f180",
+            "1234567890abcdef1234567890abcdef",
+        ] {
+            for prefix in ["/kubepods", "/kubepods/burstable", "/kubepods/besteffort"] {
+                let parent = format!("{prefix}/pod{uid}");
+                assert_eq!(
+                    pod_path(uid, &parent).unwrap(),
+                    PathBuf::from(format!("/sys/fs/cgroup{parent}"))
+                );
+                for other in [
+                    "",
+                    "/kubepods",
+                    &format!("{parent}/"),
+                    &format!("{parent}/../pod{uid}"),
+                    &format!("/kubepods/other/pod{uid}"),
+                    &format!("/system.slice/pod{uid}"),
+                    &format!("/kubepods/pod{uid}0"),
+                    "/kubepods/podaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ] {
+                    assert!(pod_path(uid, other).is_err(), "{other}");
+                }
+            }
+        }
+        for bad in [
+            "",
+            ".",
+            "../x",
+            "abc",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+            "1234567890abcdef1234567890abcdef1234",
+        ] {
+            assert!(pod_path(bad, &format!("/kubepods/pod{bad}")).is_err());
+        }
+    }
 
     #[test]
     fn no_implicit_scope_or_fallback() {
@@ -158,7 +261,7 @@ mod tests {
     #[test]
     #[ignore = "requires a fresh, isolated cgroup v2 delegation"]
     fn delegated_workload() -> Result<()> {
-        let scopes = Scopes::configured()?;
+        let scopes = Scopes::configured(None)?;
         let dir = scopes
             .root
             .as_ref()
