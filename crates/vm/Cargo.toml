@@ -27,3 +27,6 @@ vm-darwin = { version = "2.2.22", path = "../vm-darwin" }
 vm-linux = { version = "2.2.22", path = "../vm-linux" }
 [target.'cfg(target_os = "windows")'.dependencies]
 vm-windows = { version = "2.2.22", path = "../vm-windows" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -154,17 +154,21 @@ fn sparse_copy(src: &File, dst: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     const HOLE: u64 = 100 * 1024 * 1024;
 
     #[test]
     fn clone_preserves_content_and_holes() {
-        let dir = std::env::temp_dir().join(format!("vm-clone-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.img");
-        let dst = dir.join("dst.img");
+        let dir = tempfile::tempdir().unwrap();
+        check_sparse_clone(dir.path(), dir.path());
+    }
+
+    fn check_sparse_clone(from: &Path, to: &Path) {
+        let src = from.join("src.img");
+        let dst = to.join("dst.img");
 
         let mut f = File::create(&src).unwrap();
         f.write_all(b"head data").unwrap();
@@ -178,7 +182,19 @@ mod tests {
         // way the result must be identical and stay sparse.
         clone_file(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
 
-        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&dst).unwrap());
+        // Compare every byte without materializing two 100 MiB images in RAM.
+        let mut source = File::open(&src).unwrap();
+        let mut copied = File::open(&dst).unwrap();
+        let mut expected = [0; 32 * 1024];
+        let mut actual = [0; 32 * 1024];
+        loop {
+            let n = source.read(&mut expected).unwrap();
+            if n == 0 {
+                break;
+            }
+            copied.read_exact(&mut actual[..n]).unwrap();
+            assert!(expected[..n] == actual[..n], "clone content differs");
+        }
         let meta = std::fs::metadata(&dst).unwrap();
         assert_eq!(meta.len(), HOLE + 4096);
         let allocated = meta.blocks() * 512;
@@ -188,16 +204,13 @@ mod tests {
             allocated,
             meta.len()
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_clone_never_replaces_or_follows_what_is_already_there() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("vm-clone-new-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let src = dir.join("src.img");
         std::fs::write(&src, b"disk").unwrap();
         let (src, dst) = (src.to_str().unwrap(), dir.join("dst.img"));
@@ -216,42 +229,23 @@ mod tests {
         assert!(clone_file(src, link.to_str().unwrap()).is_err());
         assert!(reflink_file(src, link.to_str().unwrap()).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn clone_across_filesystems_stays_sparse() {
         // ext4 -> tmpfs: copy_file_range returns EXDEV on kernels >= 5.19,
         // so this exercises the pread/pwrite fallback.
-        if !std::path::Path::new("/dev/shm").is_dir() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("vm-clone-x-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.img");
-        let dst = format!("/dev/shm/vm-clone-x-{}.img", std::process::id());
-
-        let mut f = File::create(&src).unwrap();
-        f.write_all(b"head data").unwrap();
-        f.seek(SeekFrom::Start(HOLE)).unwrap();
-        f.write_all(b"tail data").unwrap();
-        f.set_len(HOLE + 4096).unwrap();
-        drop(f);
-
-        clone_file(src.to_str().unwrap(), &dst).unwrap();
-
-        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&dst).unwrap());
-        let meta = std::fs::metadata(&dst).unwrap();
-        assert_eq!(meta.len(), HOLE + 4096);
-        let allocated = meta.blocks() * 512;
-        assert!(
-            allocated < 1024 * 1024,
-            "destination materialized holes: {} bytes allocated",
-            allocated
+        // Some builders reserve /dev/shm for other services. Require a
+        // distinct filesystem even when an alternate scratch mount is set.
+        let scratch =
+            std::env::var_os("HANZO_VM_TEST_SECOND_FS").unwrap_or_else(|| "/dev/shm".into());
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir_in(scratch).unwrap();
+        assert_ne!(
+            from.path().metadata().unwrap().dev(),
+            to.path().metadata().unwrap().dev(),
+            "set HANZO_VM_TEST_SECOND_FS to a different filesystem than TMPDIR"
         );
-
-        std::fs::remove_file(&dst).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        check_sparse_clone(from.path(), to.path());
     }
 }
