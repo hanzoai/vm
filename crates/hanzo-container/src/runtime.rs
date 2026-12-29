@@ -248,6 +248,11 @@ fn now_unix_secs() -> u64 {
 
 /// Handle to a running process inside a microVM (control plane for signals & PTY resize).
 pub trait GuestProcessHandle: Send + Sync {
+    /// Start ticks of a real local Linux process only. Synthetic and remote
+    /// process IDs must never index the runtime host procfs.
+    fn local_start_ticks(&self) -> Option<u64> {
+        None
+    }
     fn pid(&self) -> u32;
     fn send_signal(&self, signal: u32) -> Result<()>;
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()>;
@@ -1734,6 +1739,41 @@ impl RuntimeManager {
                     .unwrap();
             }
         }
+    }
+
+    // Snapshot process handles without holding the runtime lock during procfs I/O.
+    fn local_roots(&self, id: &str, pid: u32) -> Option<Vec<(u32, u64)>> {
+        let inner = self.inner.lock().unwrap();
+        let ctr = inner.containers.get(id)?;
+        if ctr.role != ContainerRole::Workload || ctr.main_process.status != TaskStatus::Running {
+            return None;
+        }
+        let main = ctr.main_process.handle.as_ref()?;
+        if main.pid() != pid || main.try_exit_status().is_some() {
+            return None;
+        }
+        let mut roots = vec![(pid, main.local_start_ticks()?)];
+        for task in ctr.execs.values() {
+            if task.status != TaskStatus::Running {
+                continue;
+            }
+            let handle = task.handle.as_ref()?;
+            if handle.try_exit_status().is_none() {
+                roots.push((handle.pid(), handle.local_start_ticks()?));
+            }
+        }
+        roots.sort_unstable();
+        Some(roots)
+    }
+
+    pub(crate) fn process_memory(
+        &self,
+        id: &str,
+        pid: u32,
+    ) -> Option<(crate::process_memory::Footprint, u64)> {
+        let roots = self.local_roots(id, pid)?;
+        let sample = crate::process_memory::sample(Path::new("/proc"), &roots)?;
+        (roots == self.local_roots(id, pid)?).then(|| (sample, now_unix_ns()))
     }
 
     /// Collect sandbox & container runtime metrics.

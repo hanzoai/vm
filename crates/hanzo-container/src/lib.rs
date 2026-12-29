@@ -17,6 +17,7 @@ pub mod cri;
 pub mod linux_process;
 pub mod netns;
 pub mod oci;
+mod process_memory;
 pub mod protocol;
 pub mod runtime;
 

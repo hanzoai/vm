@@ -468,11 +468,16 @@ impl GuestProcessHandle for SandboxPauseHandle {
 }
 
 struct LinuxProcessHandle {
+    started: Option<u64>,
     pid: u32,
     exit_state: SharedExitState,
 }
 
 impl GuestProcessHandle for LinuxProcessHandle {
+    fn local_start_ticks(&self) -> Option<u64> {
+        self.started
+    }
+
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -676,6 +681,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
             )
         })?;
         let pid = child.id();
+        let started = crate::process_memory::birth(pid);
         let child_stdout = child.stdout.take();
         let child_stderr = child.stderr.take();
 
@@ -761,7 +767,11 @@ impl MicroVmInstance for LinuxSandboxInstance {
                 }
             })?;
 
-        Ok(Arc::new(LinuxProcessHandle { pid, exit_state }))
+        Ok(Arc::new(LinuxProcessHandle {
+            pid,
+            started,
+            exit_state,
+        }))
     }
 }
 

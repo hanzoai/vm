@@ -793,8 +793,15 @@ impl CriService {
         if verbose {
             info.insert("runtime".into(), RUNTIME_TYPE.into());
             info.insert("sandbox_id".into(), c.pod_sandbox_id.clone());
+            drop(st);
             if let Some(ts) = live {
                 info.insert("pid".into(), ts.pid.to_string());
+                if let Some((usage, time)) = self.runtime.process_memory(container_id, ts.pid) {
+                    info.insert("processRssBytes".into(), usage.rss.to_string());
+                    info.insert("processPssBytes".into(), usage.pss.to_string());
+                    info.insert("processCount".into(), usage.processes.to_string());
+                    info.insert("processSampleUnixNs".into(), time.to_string());
+                }
             }
         }
         Ok(TaskRpcResult::CriContainerStatus(
