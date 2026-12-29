@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Result};
@@ -33,11 +33,19 @@ fn now_unix_ns() -> i64 {
         .as_nanos() as i64
 }
 
+#[derive(Default)]
+struct FsScan {
+    generation: u64,
+    // None while a single scanner is running. Keep its result for all waiters.
+    sample: Mutex<Option<(Instant, Result<CriImageFsInfoResult, String>)>>,
+    done: Condvar,
+}
+
 /// Thread-safe local image metadata and unpacked rootfs store for `hanzo-vm` CRI.
 pub struct ImageStore {
     images_dir: PathBuf,
     // Serialize samples independently of the image index and per-pull locks.
-    fs_sample: Mutex<Option<(u64, Instant, CriImageFsInfoResult)>>,
+    fs_sample: Mutex<Option<Arc<FsScan>>>,
     fs_generation: AtomicU64,
     images: Mutex<BTreeMap<String, CriImage>>,
     /// One pull per image reference: a second pull of the same image waits for
@@ -369,22 +377,73 @@ impl ImageStore {
     }
 
     pub fn fs_info(&self) -> Result<CriImageFsInfoResult> {
+        self.fs_info_with(Duration::from_secs(2), Self::measure_fs)
+    }
+
+    // A recursive walk on virtiofs can take longer than the entire kubelet
+    // summary deadline. Bound each wait without cancelling or duplicating a
+    // slow walk. A later poll can use its original measured sample.
+    fn fs_info_with(
+        &self,
+        budget: Duration,
+        measure: impl FnOnce(&Path) -> Result<CriImageFsInfoResult> + Send + 'static,
+    ) -> Result<CriImageFsInfoResult> {
         const MAX_AGE: Duration = Duration::from_secs(60);
         let mut cache = self.fs_sample.lock().unwrap();
         let generation = self.fs_generation.load(Ordering::Acquire);
-        if let Some((version, measured, result)) = cache.as_ref() {
-            if *version == generation && measured.elapsed() < MAX_AGE {
-                return Ok(result.clone());
-            }
+        let reusable = cache.as_ref().filter(|scan| {
+            let sample = scan.sample.lock().unwrap();
+            sample.as_ref().is_none_or(|(at, result)| {
+                scan.generation == generation && at.elapsed() < MAX_AGE && result.is_ok()
+            })
+        });
+        let scan = if let Some(scan) = reusable {
+            Arc::clone(scan)
+        } else {
+            let scan = Arc::new(FsScan {
+                generation,
+                ..Default::default()
+            });
+            let worker = Arc::clone(&scan);
+            let path = self.images_dir.clone();
+            std::thread::Builder::new()
+                .name("cri-image-fs".into())
+                .spawn(move || {
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure(&path)))
+                            .map_err(|_| "image filesystem measurement panicked".to_owned())
+                            .and_then(|r| r.map_err(|e| e.to_string()));
+                    *worker.sample.lock().unwrap() = Some((Instant::now(), result));
+                    worker.done.notify_all();
+                })?;
+            *cache = Some(Arc::clone(&scan));
+            scan
+        };
+        drop(cache);
+        let (sample, _) = scan
+            .done
+            .wait_timeout_while(scan.sample.lock().unwrap(), budget, |v| v.is_none())
+            .unwrap();
+        ensure!(
+            scan.generation == self.fs_generation.load(Ordering::Acquire),
+            "image store changed during filesystem measurement"
+        );
+        match sample.as_ref() {
+            Some((_, Ok(result))) => Ok(result.clone()),
+            Some((_, Err(err))) => anyhow::bail!("{err}"),
+            None => anyhow::bail!("image filesystem measurement still in progress"),
         }
-        std::fs::create_dir_all(&self.images_dir)?;
-        crate::cri::layers::set_dir_0755(&self.images_dir);
-        let (used_bytes, inodes_used) = dir_usage(&self.images_dir)?;
+    }
+
+    fn measure_fs(path: &Path) -> Result<CriImageFsInfoResult> {
+        std::fs::create_dir_all(path)?;
+        crate::cri::layers::set_dir_0755(path);
+        let (used_bytes, inodes_used) = dir_usage(path)?;
         let usage = CriFilesystemUsage {
             timestamp: now_unix_ns(),
             fs_id: CriFilesystemIdentifier {
                 // The kubelet must resolve the real image filesystem, even on virtiofs.
-                mountpoint: self.images_dir.display().to_string(),
+                mountpoint: path.display().to_string(),
             },
             used_bytes,
             inodes_used,
@@ -393,8 +452,6 @@ impl ImageStore {
             image_filesystems: vec![usage],
             container_filesystems: Vec::new(),
         };
-        // A concurrent pull/remove changes the generation and invalidates this sample.
-        *cache = Some((generation, Instant::now(), result.clone()));
         Ok(result)
     }
 }
@@ -584,6 +641,59 @@ mod tests {
     }
 
     #[test]
+    fn fs_slow_scan_bounds_waiters_and_finishes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ImageStore::open(dir.path().to_owned()));
+        let (release, gate) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let first = store.fs_info_with(Duration::from_millis(20), move |path| {
+            gate.recv_timeout(Duration::from_secs(5))?;
+            ImageStore::measure_fs(path)
+        });
+        assert!(first.unwrap_err().to_string().contains("in progress"));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let err = store
+                        .fs_info_with(Duration::from_millis(20), |_| {
+                            anyhow::bail!("unexpected duplicate scan")
+                        })
+                        .unwrap_err();
+                    assert!(err.to_string().contains("in progress"));
+                });
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::fs::write(dir.path().join("payload"), [1; 4096]).unwrap();
+        release.send(()).unwrap();
+        let sample = store
+            .fs_info_with(Duration::from_secs(2), |_| {
+                anyhow::bail!("slow sample was discarded")
+            })
+            .unwrap();
+        assert_eq!(sample.image_filesystems[0].inodes_used, 1);
+        assert_eq!(store.fs_info().unwrap(), sample);
+    }
+
+    #[test]
+    fn fs_scan_errors_and_generation_changes_are_not_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ImageStore::open(dir.path().to_owned()));
+        let budget = Duration::from_secs(2);
+        let failed = store.fs_info_with(budget, |_| anyhow::bail!("measurement error"));
+        assert_eq!(failed.unwrap_err().to_string(), "measurement error");
+        let source = Arc::clone(&store);
+        let invalidated = store.fs_info_with(budget, move |path| {
+            let measurement = ImageStore::measure_fs(path)?;
+            source.fs_generation.fetch_add(1, Ordering::Release);
+            Ok(measurement)
+        });
+        assert!(invalidated.unwrap_err().to_string().contains("changed"));
+        std::fs::write(dir.path().join("new"), [1; 4096]).unwrap();
+        assert_eq!(store.fs_info().unwrap().image_filesystems[0].inodes_used, 1);
+    }
+
+    #[test]
     fn fs_sample_keeps_store_path_timestamp_and_tracks_mutations() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("images");
@@ -595,7 +705,8 @@ mod tests {
         );
         std::fs::write(root.join("external"), [1; 4096]).unwrap();
         assert_eq!(store.fs_info().unwrap(), initial);
-        store.fs_sample.lock().unwrap().as_mut().unwrap().1 -= Duration::from_secs(61);
+        let scan = store.fs_sample.lock().unwrap().clone().unwrap();
+        scan.sample.lock().unwrap().as_mut().unwrap().0 -= Duration::from_secs(61);
         let expired = store.fs_info().unwrap();
         assert_eq!(expired.image_filesystems[0].inodes_used, 1);
         let image = CriImageSpec {
