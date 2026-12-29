@@ -107,7 +107,7 @@ fn give_entry(
     direct_io: bool,
 ) -> Result<u32> {
     let meta = at(dir, name)?.metadata()?;
-    let id = inodes.intern(parent, name, &meta);
+    let id = inodes.intern(parent, name, &meta)?;
     inodes.reclaim_if_over_cap();
     give(writer, &entry(id, &meta, owner, direct_io)).inspect_err(|_| inodes.forget(id, 1))
 }
@@ -533,11 +533,13 @@ impl Dir {
                         b"." | b".." => None,
                         _ => at(&dir, name).and_then(|f| f.metadata()).ok(),
                     };
-                    let out = found.map_or_else(FuseEntryOut::default, |meta| {
-                        let id = inodes.intern(nodeid, name, &meta);
+                    let out = if let Some(meta) = found {
+                        let id = inodes.intern(nodeid, name, &meta)?;
                         interned = Some(id);
                         entry(id, &meta, self.owner, self.direct_io)
-                    });
+                    } else {
+                        FuseEntryOut::default()
+                    };
                     give(writer, &out)?;
                 }
                 give(
@@ -618,7 +620,7 @@ impl Dir {
             made => made?,
         };
         let meta = file.metadata()?;
-        let id = inodes.intern(parent, &name, &meta);
+        let id = inodes.intern(parent, &name, &meta)?;
         inodes.reclaim_if_over_cap();
         let fh = fhs.insert(id, req.flags as i32 & !GUEST_ONLY, false, file);
         Ok(

@@ -356,6 +356,33 @@ fn a_reused_inode_number_is_a_new_file() {
 }
 
 #[test]
+fn a_live_link_preserves_identity_but_a_stale_node_stays_retired() {
+    let g = Guest::new();
+    let path = |name: &str| g.dir.join(name);
+    std::fs::write(path("a"), "shared").unwrap();
+    let id = g.lookup(ROOT, "a").unwrap();
+    std::fs::hard_link(path("a"), path("b")).unwrap();
+    assert_eq!(g.lookup(ROOT, "b").unwrap(), id);
+    std::fs::remove_file(path("b")).unwrap();
+    std::fs::hard_link(path("a"), path("c")).unwrap();
+    // The latest observed name vanished, but a still witnesses the link.
+    assert_eq!(g.lookup(ROOT, "c").unwrap(), id);
+
+    // Preserve the exact tuple under a name the guest has never seen.
+    std::fs::hard_link(path("a"), path("hidden")).unwrap();
+    std::fs::remove_file(path("a")).unwrap();
+    std::fs::remove_file(path("c")).unwrap();
+    assert_eq!(g.read(id), Err(libc::ESTALE));
+    std::fs::hard_link(path("hidden"), path("a")).unwrap();
+    let fresh = g.lookup(ROOT, "a").unwrap();
+    assert_ne!(fresh, id);
+    assert_eq!(g.read(id), Err(libc::ESTALE));
+    g.forget(id, 3);
+    assert_eq!(g.lookup(ROOT, "a").unwrap(), fresh);
+    assert_eq!(g.read(fresh).unwrap(), "shared");
+}
+
+#[test]
 fn links_of_both_kinds_work() {
     let g = Guest::new();
     let dir = g.mkdir(ROOT, "vol-1").unwrap();

@@ -90,8 +90,8 @@ fn beneath(root: &File, path: &CStr) -> Result<File> {
     } as libc::c_int)
 }
 
-/// What makes a file itself. The birth time tells a file from a later one that was
-/// given the same inode number; it is 0 where the filesystem does not record it.
+/// A candidate identity. Birth time can be coarse, or zero on filesystems
+/// that do not record it. A new alias must also have a live witness.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     dev: u64,
@@ -255,6 +255,15 @@ impl InodeTable {
                 },
             }
         }
+        // Once all paths are gone this nodeid must never come back to life,
+        // even if the host later reuses the key at one of those paths.
+        let inode = self.by_id.get_mut(&id).unwrap();
+        if !inode.names.is_empty() {
+            self.by_key.remove(&inode.key);
+            for (dir, _) in std::mem::take(&mut inode.names) {
+                self.orphaned(dir);
+            }
+        }
         Err(os(libc::ESTALE))
     }
 
@@ -274,10 +283,37 @@ impl InodeTable {
         CString::new(parts.join(&b'/')).ok()
     }
 
+    /// A live descriptor pins its inode. For a new name without a pin, check
+    /// that a prior link still resolves before joining the two identities.
+    /// An I/O failure (e.g. EMFILE) is not evidence of replacement.
+    fn validate_alias(&mut self, key: Key, dir: u64, name: &CStr) -> Result<()> {
+        let Some(&id) = self.by_key.get(&key) else {
+            return Ok(());
+        };
+        let inode = &self.by_id[&id];
+        if id == ROOT
+            || inode.held.is_some()
+            || inode
+                .names
+                .iter()
+                .any(|(d, n)| *d == dir && n.as_c_str() == name)
+        {
+            return Ok(());
+        }
+        match self.node(id) {
+            Ok(_) => Ok(()),
+            // Only node's explicit retirement permits reuse. An underlying
+            // filesystem can also report ESTALE without proving a lost name.
+            Err(_) if !self.by_key.contains_key(&key) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The nodeid of the file with this `meta`, found as `name` in `dir`, with one more
     /// reference held by the guest.
-    pub(super) fn intern(&mut self, dir: u64, name: &CStr, meta: &Metadata) -> u64 {
+    pub(super) fn intern(&mut self, dir: u64, name: &CStr, meta: &Metadata) -> Result<u64> {
         let key = Key::of(meta);
+        self.validate_alias(key, dir, name)?;
         let id = *self.by_key.entry(key).or_insert_with(|| {
             let id = self.next_id;
             self.next_id += 1;
@@ -298,7 +334,7 @@ impl InodeTable {
             inode.refs = inode.refs.saturating_add(1);
         }
         self.name(id, dir, name);
-        id
+        Ok(id)
     }
 
     pub(super) fn forget(&mut self, id: u64, n: u64) {
@@ -370,7 +406,10 @@ impl InodeTable {
             if inode.held.is_some() {
                 self.held_lru.remove(&(inode.held_last_used, id));
             }
-            self.by_key.remove(&inode.key);
+            // A stale guest reference can outlive several uses of its key.
+            if self.by_key.get(&inode.key) == Some(&id) {
+                self.by_key.remove(&inode.key);
+            }
             if self.by_id.len() <= self.max_inodes / 2 {
                 self.reclaim_at = self.max_inodes;
             }
@@ -400,10 +439,15 @@ impl InodeTable {
     }
 
     /// The file at `name` in `dir`, if the guest knows it.
-    fn known(&self, dir: &File, name: &CStr) -> Option<(u64, File)> {
-        let file = at(dir, name).ok()?;
-        let id = *self.by_key.get(&Key::of(&file.metadata().ok()?))?;
-        Some((id, file))
+    fn known(&mut self, parent: u64, dir: &File, name: &CStr) -> Result<Option<(u64, File)>> {
+        let file = match at(dir, name) {
+            Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let key = Key::of(&file.metadata()?);
+        self.validate_alias(key, parent, name)?;
+        Ok(self.by_key.get(&key).map(|&id| (id, file)))
     }
 
     /// `id` lost the name `name` in `dir` on the host. A file without any name left stays
@@ -426,6 +470,7 @@ impl InodeTable {
         if self.held_lru.len() >= self.max_held_fds {
             if let Some((_, victim)) = self.held_lru.pop_first() {
                 if let Some(old) = self.by_id.get_mut(&victim) {
+                    self.by_key.remove(&old.key);
                     old.held = None;
                     self.evicted_held_fds += 1;
                 }
@@ -438,7 +483,7 @@ impl InodeTable {
     pub(super) fn unlink(&mut self, dir: u64, name: &CStr, flags: i32) -> Result<()> {
         self.writable()?;
         let parent = self.node(dir)?;
-        let known = self.known(&parent, name);
+        let known = self.known(dir, &parent, name)?;
         check(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) })?;
         if let Some(file) = known {
             self.lost(file, dir, name);
@@ -455,8 +500,8 @@ impl InodeTable {
     ) -> Result<()> {
         self.writable()?;
         let (from_dir, to_dir) = (self.node(from.0)?, self.node(to.0)?);
-        let moved = self.known(&from_dir, from.1);
-        let target = self.known(&to_dir, to.1);
+        let moved = self.known(from.0, &from_dir, from.1)?;
+        let target = self.known(to.0, &to_dir, to.1)?;
         check(unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -492,7 +537,14 @@ impl InodeTable {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        assert_eq!(self.by_id.len(), self.by_key.len());
+        // Stale references stay in by_id through FORGET, never in by_key.
+        for (&id, inode) in &self.by_id {
+            let live = id == ROOT || inode.held.is_some() || !inode.names.is_empty();
+            assert_eq!(self.by_key.get(&inode.key) == Some(&id), live);
+        }
+        for (key, id) in &self.by_key {
+            assert!(self.by_id[id].key == *key);
+        }
         self.by_id.len()
     }
 
@@ -511,12 +563,12 @@ fn live_inodes_do_not_trigger_a_scan_on_every_lookup() {
     let mut table = InodeTable::with_limits(Path::new("."), false, 4, 2).unwrap();
     let file = std::fs::metadata("Cargo.toml").unwrap();
     let dir = std::fs::metadata("src").unwrap();
-    let a = table.intern(ROOT, c"Cargo.toml", &file);
-    let b = table.intern(ROOT, c"src", &dir);
+    let a = table.intern(ROOT, c"Cargo.toml", &file).unwrap();
+    let b = table.intern(ROOT, c"src", &dir).unwrap();
     table.reclaim_if_over_cap();
     assert_eq!(table.reclaim_at, 6);
     for _ in 0..128 {
-        assert_eq!(table.intern(ROOT, c"Cargo.toml", &file), a);
+        assert_eq!(table.intern(ROOT, c"Cargo.toml", &file).unwrap(), a);
         table.reclaim_if_over_cap();
         table.forget(a, 1);
     }
@@ -527,4 +579,52 @@ fn live_inodes_do_not_trigger_a_scan_on_every_lookup() {
     table.forget(b, 1);
     assert_eq!(table.len(), 1);
     assert_eq!(table.reclaim_at, 2);
+}
+
+// Model a host that recycled the entire (dev, ino, birth time) tuple. Supply
+// the successor's metadata for the lost name so this does not depend on the
+// allocator or the filesystem's timestamp resolution.
+#[test]
+fn recycled_key_cannot_attach_a_new_name_to_a_missing_file() {
+    let mut table = InodeTable::with_limits(Path::new("."), false, 1, 4).unwrap();
+    let file = std::fs::metadata("Cargo.toml").unwrap();
+    let old = table.intern(ROOT, c"absent-old-name", &file).unwrap();
+    let new = table.intern(ROOT, c"Cargo.toml", &file).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(
+        table.node(old).unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    table.forget(old, 1);
+    assert_eq!(table.intern(ROOT, c"Cargo.toml", &file).unwrap(), new);
+    table.forget(new, 2);
+    assert_eq!(table.len(), 1);
+}
+
+#[test]
+fn evicted_pin_no_longer_claims_a_recycled_key() {
+    let mut table = InodeTable::with_limits(Path::new("."), false, 1, 4).unwrap();
+    let file = at(&table.root, c"Cargo.toml").unwrap();
+    let meta = file.metadata().unwrap();
+    let old = table.intern(ROOT, c"former", &meta).unwrap();
+    table.lost((old, file), ROOT, c"former");
+    assert!(table.node(old).is_ok());
+    let second = at(&table.root, c"src").unwrap();
+    let next = table
+        .intern(ROOT, c"other", &second.metadata().unwrap())
+        .unwrap();
+    table.lost((next, second), ROOT, c"other");
+    assert_eq!(table.held_fds(), 1);
+    assert!(!table.by_key.contains_key(&Key::of(&meta)));
+    let new = table.intern(ROOT, c"Cargo.toml", &meta).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(
+        table.node(old).unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    table.forget(old, 1);
+    assert_eq!(table.intern(ROOT, c"Cargo.toml", &meta).unwrap(), new);
+    table.forget(new, 2);
+    table.forget(next, 1);
+    assert_eq!((table.len(), table.held_fds()), (1, 0));
 }
