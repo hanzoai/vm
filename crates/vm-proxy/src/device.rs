@@ -195,19 +195,11 @@ impl Device for VZDevice {
     type TxToken<'a> = VZTxToken;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        // First drain pre-read frames, then try reading directly from the
-        // socketpair for frames that arrived during poll. Drop ICMP in both
-        // paths to match the filter in drain_recv().
-        loop {
-            let buffer = self
-                .pending_rx
-                .pop_front()
-                .or_else(|| self.recv_one_frame())?;
-            if Self::is_icmp(&buffer) {
-                continue;
-            }
-            return Some((VZRxToken { buffer }, VZTxToken { fd: self.fd }));
-        }
+        // Only deliver the batch filtered by drain_recv and inspected by
+        // NetworkStack. A SYN arriving during poll needs a listener first.
+        // Leaving it on the socket also keeps the next poll readable.
+        let buffer = self.pending_rx.pop_front()?;
+        Some((VZRxToken { buffer }, VZTxToken { fd: self.fd }))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -246,6 +238,37 @@ mod tests {
         // Protocol field at IPv4 offset 9 = frame offset 23
         frame[23] = ip_proto;
         frame
+    }
+
+    #[test]
+    fn late_frames_wait_for_the_next_inspection_batch() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+
+        let (guest, host) = UnixDatagram::pair().unwrap();
+        let mut device = VZDevice::new(host.as_raw_fd());
+        let first = make_frame(17);
+        let late = make_frame(6);
+        guest.send(&first).unwrap();
+        device.drain_recv();
+        assert!(device.pending_frames().eq([first.as_slice()]));
+
+        // Simulate a guest opening a connection between the stack's
+        // listener pass and smoltcp polling this batch.
+        guest.send(&make_frame(1)).unwrap();
+        guest.send(&late).unwrap();
+        let now = Instant::from_millis(1);
+        assert_eq!(device.receive(now).unwrap().0.buffer, first);
+        assert!(
+            device.receive(now).is_none(),
+            "uninspected frame reached smoltcp"
+        );
+        assert!(!device.has_pending());
+
+        device.drain_recv();
+        assert!(device.pending_frames().eq([late.as_slice()]));
+        assert_eq!(device.receive(now).unwrap().0.buffer, late);
+        assert!(device.receive(now).is_none());
     }
 
     #[test]
