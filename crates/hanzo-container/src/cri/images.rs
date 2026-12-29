@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,9 @@ fn now_unix_ns() -> i64 {
 /// Thread-safe local image metadata and unpacked rootfs store for `hanzo-vm` CRI.
 pub struct ImageStore {
     images_dir: PathBuf,
+    // Serialize samples independently of the image index and per-pull locks.
+    fs_sample: Mutex<Option<(u64, Instant, CriImageFsInfoResult)>>,
+    fs_generation: AtomicU64,
     images: Mutex<BTreeMap<String, CriImage>>,
     /// One pull per image reference: a second pull of the same image waits for
     /// the first and reuses its rootfs instead of downloading it again.
@@ -47,6 +50,8 @@ impl ImageStore {
         let loaded = load_image_index(&images_dir.join("index.json"));
         Self {
             images_dir,
+            fs_sample: Mutex::new(None),
+            fs_generation: AtomicU64::new(0),
             images: Mutex::new(loaded),
             inflight: Mutex::new(BTreeMap::new()),
         }
@@ -237,6 +242,7 @@ impl ImageStore {
         }
         entry.size = pulled.size_bytes;
         save_image_index(&self.images_dir.join("index.json"), &map)?;
+        self.fs_generation.fetch_add(1, Ordering::Release);
 
         Ok(CriPullImageResult {
             image_ref: pulled.image_id,
@@ -311,6 +317,7 @@ impl ImageStore {
         let mut map = self.images.lock().unwrap();
         map.entry(image_id.clone()).or_insert(record);
         save_image_index(&self.images_dir.join("index.json"), &map)?;
+        self.fs_generation.fetch_add(1, Ordering::Release);
 
         Ok(CriPullImageResult {
             image_ref: image_id,
@@ -351,57 +358,45 @@ impl ImageStore {
                         }
                     })
             } else {
-                None
+                return Ok(());
             }
         };
         if let Some(dir) = dir_to_delete {
             let _ = std::fs::remove_dir_all(dir);
         }
+        self.fs_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     pub fn fs_info(&self) -> Result<CriImageFsInfoResult> {
+        const MAX_AGE: Duration = Duration::from_secs(60);
+        let mut cache = self.fs_sample.lock().unwrap();
+        let generation = self.fs_generation.load(Ordering::Acquire);
+        if let Some((version, measured, result)) = cache.as_ref() {
+            if *version == generation && measured.elapsed() < MAX_AGE {
+                return Ok(result.clone());
+            }
+        }
         std::fs::create_dir_all(&self.images_dir)?;
         crate::cri::layers::set_dir_0755(&self.images_dir);
-        let (used_bytes, inodes_used) = dir_usage(&self.images_dir);
+        let (used_bytes, inodes_used) = dir_usage(&self.images_dir)?;
         let usage = CriFilesystemUsage {
             timestamp: now_unix_ns(),
             fs_id: CriFilesystemIdentifier {
-                mountpoint: cadvisor_mountpoint(&self.images_dir),
+                // The kubelet must resolve the real image filesystem, even on virtiofs.
+                mountpoint: self.images_dir.display().to_string(),
             },
             used_bytes,
             inodes_used,
         };
-        Ok(CriImageFsInfoResult {
+        let result = CriImageFsInfoResult {
             image_filesystems: vec![usage],
             container_filesystems: Vec::new(),
-        })
+        };
+        // A concurrent pull/remove changes the generation and invalidates this sample.
+        *cache = Some((generation, Instant::now(), result.clone()));
+        Ok(result)
     }
-}
-
-pub(crate) const fn linux_dev_major(dev: u64) -> u64 {
-    ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff_u64)
-}
-
-#[cfg(target_os = "linux")]
-fn cadvisor_mountpoint(images_dir: &Path) -> String {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = std::fs::metadata(images_dir) {
-        if linux_dev_major(meta.dev()) == 0 {
-            if let Ok(root_meta) = std::fs::metadata("/") {
-                if linux_dev_major(root_meta.dev()) != 0 {
-                    return "/".to_string();
-                }
-            }
-        }
-    }
-    images_dir.display().to_string()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cadvisor_mountpoint(images_dir: &Path) -> String {
-    let _ = linux_dev_major(0);
-    images_dir.display().to_string()
 }
 
 pub fn normalize_image_ref(raw: &str) -> String {
@@ -469,25 +464,45 @@ fn save_image_index(path: &Path, images: &BTreeMap<String, CriImage>) -> Result<
     Ok(())
 }
 
-fn dir_usage(dir: &Path) -> (u64, u64) {
+fn dir_usage(dir: &Path) -> std::io::Result<(u64, u64)> {
     let mut bytes = 0u64;
     let mut inodes = 0u64;
     let mut stack = vec![dir.to_path_buf()];
+    #[cfg(unix)]
+    let mut links = std::collections::HashSet::new();
     while let Some(cur) = stack.pop() {
-        if let Ok(entries) = std::fs::read_dir(&cur) {
-            for entry in entries.flatten() {
-                inodes += 1;
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_dir() {
-                        stack.push(entry.path());
-                    } else {
-                        bytes += meta.len();
-                    }
+        // An image removal can rename and unlink entries mid-scan. Propagate
+        // other failures instead of reporting an unreadable store as empty.
+        let entries = match std::fs::read_dir(&cur) {
+            Err(e) if cur != dir && e.kind() == std::io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            // DirEntry::metadata does not follow symlinks into another tree.
+            let meta = match entry.metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                meta => meta?,
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !meta.is_dir() && meta.nlink() > 1 && !links.insert((meta.dev(), meta.ino())) {
+                    continue;
                 }
+                bytes += meta.blocks() * 512;
+            }
+            #[cfg(not(unix))]
+            if !meta.is_dir() {
+                bytes += meta.len();
+            }
+            inodes += 1;
+            if meta.is_dir() {
+                stack.push(entry.path());
             }
         }
     }
-    (bytes, inodes)
+    Ok((bytes, inodes))
 }
 
 #[cfg(test)]
@@ -569,9 +584,50 @@ mod tests {
     }
 
     #[test]
-    fn linux_dev_major_distinguishes_virtual_from_block_superblocks() {
-        assert_eq!(linux_dev_major(36), 0); // virtiofs / tmpfs anonymous superblock (major 0, minor 36)
-        assert_eq!(linux_dev_major(254 << 8), 254); // virtio-blk /dev/vda
-        assert_eq!(linux_dev_major((259 << 8) | 1), 259); // nvme /dev/nvme0n1p1
+    fn fs_sample_keeps_store_path_timestamp_and_tracks_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("images");
+        let store = ImageStore::open(root.clone());
+        let initial = store.fs_info().unwrap();
+        assert_eq!(
+            initial.image_filesystems[0].fs_id.mountpoint,
+            root.display().to_string()
+        );
+        std::fs::write(root.join("external"), [1; 4096]).unwrap();
+        assert_eq!(store.fs_info().unwrap(), initial);
+        store.fs_sample.lock().unwrap().as_mut().unwrap().1 -= Duration::from_secs(61);
+        let expired = store.fs_info().unwrap();
+        assert_eq!(expired.image_filesystems[0].inodes_used, 1);
+        let image = CriImageSpec {
+            image: "oci-local://tiny:1".into(),
+            ..Default::default()
+        };
+        let pulled = store.pull(image, None, None).unwrap();
+        let full = store.fs_info().unwrap();
+        assert!(full.image_filesystems[0].inodes_used > 1);
+        store
+            .remove(CriImageSpec {
+                image: pulled.image_ref,
+                ..Default::default()
+            })
+            .unwrap();
+        let removed = store.fs_info().unwrap();
+        assert!(removed.image_filesystems[0].inodes_used < full.image_filesystems[0].inodes_used);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_counts_allocated_blocks_and_unique_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sparse");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        std::fs::hard_link(&file, dir.path().join("alias")).unwrap();
+        let measured = std::fs::metadata(&file).unwrap().blocks() * 512;
+        assert_eq!(dir_usage(dir.path()).unwrap(), (measured, 1));
+        assert!(dir_usage(&file).is_err());
     }
 }
