@@ -970,12 +970,16 @@ fn zap_cri_cni_add_del_plugin_chain_and_pod_ip_e2e() {
 
 #[test]
 fn zap_cri_opcodes_roundtrip_and_cli_accepts_zap_unix_scheme() {
-    for raw in 32u8..=50u8 {
+    for raw in 32u8..=51u8 {
         let op = ZapOpcode::try_from(raw).expect("CRI opcode must decode");
         assert_eq!(op.as_u8(), raw);
     }
     assert!(ZapOpcode::try_from(31u8).is_err());
-    assert!(ZapOpcode::try_from(51u8).is_err());
+    assert_eq!(
+        ZapOpcode::try_from(51u8).unwrap(),
+        ZapOpcode::CriReopenContainerLog
+    );
+    assert!(ZapOpcode::try_from(52u8).is_err());
 
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("cli-cri.sock");
