@@ -270,9 +270,15 @@ impl S3ChunkStore {
 
     /// Atomically create an object only if it does not exist (`If-None-Match: *`).
     /// Returns `Ok(true)` if created, `Ok(false)` on 412 PreconditionFailed, or `Err` on transport/auth failure.
+    ///
+    /// A failed attempt may still have stored the object, so a 412 on a retry can be
+    /// our own write. The stored bytes decide: callers that need a single winner must
+    /// send bytes no other writer sends.
     pub fn put_object_if_absent(&self, rel_key: &str, data: &[u8]) -> Result<bool> {
         let payload = hex(&Sha256::digest(data));
-        retry_s3(|| {
+        let mut attempts = 0usize;
+        let created = retry_s3(|| {
+            attempts += 1;
             let hdrs = self
                 .sign_with_headers(
                     "PUT",
@@ -304,7 +310,11 @@ impl S3ChunkStore {
                     ))
                 }
             }
-        })
+        })?;
+        if created || attempts == 1 {
+            return Ok(created);
+        }
+        Ok(self.get_object(rel_key)?.as_deref() == Some(data))
     }
 
     /// Fetch an arbitrary object under `{prefix}/{rel_key}`. Returns `Ok(None)` on 404.
