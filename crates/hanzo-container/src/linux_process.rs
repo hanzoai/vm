@@ -3,7 +3,7 @@
 //! Used automatically on Linux hosts where `/dev/kvm` is unavailable (for example, when K3s
 //! `--hanzo-vm` runs inside an outer hardware-isolated `hanzo-vm` KVM microVM node).
 //!
-//! Zero `unsafe` code: isolates every workload container and `ExecSync` process inside its
+//! Isolates every workload container and `ExecSync` process inside its
 //! unpacked OCI bundle `rootfs` and its Pod Sandbox CNI network namespace using Linux
 //! `nsenter` + `unshare --mount --pid --uts --ipc --fork --propagation private` +
 //! `unshare --root=<rootfs> --wd=<cwd>`.
@@ -413,6 +413,8 @@ impl LinuxProcessHypervisor {
 }
 
 struct LinuxSandboxInstance {
+    #[cfg(target_os = "linux")]
+    scopes: crate::linux_cgroup::Scopes,
     state: Mutex<SandboxState>,
     netns_path: Option<PathBuf>,
     hostname: Option<String>,
@@ -570,6 +572,16 @@ impl MicroVmInstance for LinuxSandboxInstance {
         process: &ProcessPlan,
         stdio: &StdioSpec,
     ) -> Result<Arc<dyn GuestProcessHandle>> {
+        self.spawn_task("", false, process, stdio)
+    }
+
+    fn spawn_task(
+        &self,
+        _id: &str,
+        _exec: bool,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
         let st = *self.state.lock().unwrap();
         ensure!(
             st == SandboxState::Running,
@@ -673,6 +685,8 @@ impl MicroVmInstance for LinuxSandboxInstance {
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+        #[cfg(target_os = "linux")]
+        let scope = self.scopes.attach(_id, _exec, &mut cmd)?;
         let mut child = cmd.spawn().with_context(|| {
             format!(
                 "spawning Linux namespace container {:?} in rootfs {}",
@@ -759,6 +773,8 @@ impl MicroVmInstance for LinuxSandboxInstance {
                     }),
                     Err(_) => 1,
                 };
+                #[cfg(target_os = "linux")]
+                drop(scope);
                 let (lock, cvar) = &*exit_state_bg;
                 let mut st = lock.lock().unwrap();
                 if st.is_none() {
@@ -938,6 +954,8 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
         let netns_path = plan.network.as_ref().and_then(|n| n.netns_path.clone());
         let base = self.next_pid.fetch_add(100, Ordering::Relaxed);
         Ok(Arc::new(LinuxSandboxInstance {
+            #[cfg(target_os = "linux")]
+            scopes: crate::linux_cgroup::Scopes::configured()?,
             state: Mutex::new(SandboxState::Created),
             netns_path,
             hostname: plan.hostname.clone(),

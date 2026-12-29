@@ -1,0 +1,214 @@
+//! Optional cgroup-v2 accounting for Linux namespace workloads. Only create
+//! new leaves under an operator-delegated root. Never adopt existing groups,
+//! change controls, configure limits, or move a PID supplied by a caller.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex, Weak};
+
+use anyhow::{ensure, Context, Result};
+
+#[derive(Default)]
+pub(crate) struct Scopes {
+    root: Option<PathBuf>,
+    active: Mutex<HashMap<String, Weak<Leaf>>>,
+}
+
+pub(crate) struct Leaf(PathBuf);
+
+impl Drop for Leaf {
+    fn drop(&mut self) {
+        // rmdir refuses a populated group. Leave it for the operator rather
+        // than killing or migrating any unexpected remaining processes.
+        if let Err(e) = fs::remove_dir(&self.0) {
+            tracing::warn!(path = %self.0.display(), error = %e, "failed to remove workload cgroup");
+        }
+    }
+}
+
+impl Scopes {
+    pub(crate) fn configured() -> Result<Self> {
+        let Some(root) = std::env::var_os("HANZO_CONTAINER_CGROUP_ROOT") else {
+            return Ok(Self::default());
+        };
+        Self::new(PathBuf::from(root))
+    }
+
+    fn new(root: PathBuf) -> Result<Self> {
+        let mount = std::path::Path::new("/sys/fs/cgroup");
+        ensure!(
+            root != mount && root.starts_with(mount) && root.canonicalize()? == root,
+            "expected a delegated cgroup-v2 directory below /sys/fs/cgroup"
+        );
+        let controllers = fs::read_to_string(root.join("cgroup.subtree_control"))?;
+        ensure!(
+            controllers.split_whitespace().any(|c| c == "memory"),
+            "delegated cgroup must already enable memory for children"
+        );
+        Ok(Self {
+            root: Some(root),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn attach(
+        &self,
+        id: &str,
+        exec: bool,
+        cmd: &mut Command,
+    ) -> Result<Option<Arc<Leaf>>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        ensure!(
+            id.strip_prefix("ctr-")
+                .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            "scoped accounting requires a CRI workload ID"
+        );
+        let mut active = self.active.lock().unwrap();
+        let leaf = if exec {
+            active
+                .get(id)
+                .and_then(Weak::upgrade)
+                .context("no live workload cgroup for exec")?
+        } else {
+            active.retain(|_, scope| scope.strong_count() > 0);
+            let path = root.join(id);
+            fs::create_dir(&path).context("creating exclusive workload cgroup")?;
+            let leaf = Arc::new(Leaf(path));
+            for name in ["memory.current", "memory.stat", "cpu.stat"] {
+                File::open(leaf.0.join(name)).context("opening workload accounting counters")?;
+            }
+            active.insert(id.to_owned(), Arc::downgrade(&leaf));
+            leaf
+        };
+        let procs = File::options()
+            .write(true)
+            .open(leaf.0.join("cgroup.procs"))?;
+        join_before_exec(cmd, procs);
+        Ok(Some(leaf))
+    }
+}
+
+// SAFETY: after fork, only use async-signal-safe write on an owned, pre-opened
+// CLOEXEC descriptor and capture errno on failure. Writing 0 joins the calling
+// child itself, before nsenter/unshare can fork or the OCI environment is loaded.
+// Command::spawn propagates the error to the parent without executing the job.
+#[allow(unsafe_code)]
+fn join_before_exec(cmd: &mut Command, procs: File) {
+    unsafe {
+        cmd.pre_exec(
+            move || match libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) {
+                1 => Ok(()),
+                -1 => Err(io::Error::last_os_error()),
+                _ => Err(io::Error::from_raw_os_error(libc::EIO)),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    const ID: &str = "ctr-0123456789abcdef01234567";
+
+    #[test]
+    fn no_implicit_scope_or_fallback() {
+        let mut cmd = Command::new("true");
+        assert!(Scopes::default()
+            .attach("", false, &mut cmd)
+            .unwrap()
+            .is_none());
+        assert!(Scopes::new("/sys/fs/cgroup".into()).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Scopes::new(dir.path().into()).is_err());
+        let scopes = Scopes {
+            root: Some(dir.path().into()),
+            ..Scopes::default()
+        };
+        assert!(scopes.attach("../sibling", false, &mut cmd).is_err());
+        assert!(scopes.attach(ID, true, &mut cmd).is_err());
+        assert!(scopes.attach(ID, false, &mut cmd).is_err());
+        assert!(!dir.path().join(ID).exists());
+        // Read-only descriptor simulates a failed kernel migration. Even a
+        // successful target must never be launched when pre_exec fails.
+        join_before_exec(&mut cmd, File::open("/dev/null").unwrap());
+        assert_eq!(cmd.spawn().unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    #[ignore = "payload for delegated_workload"]
+    fn hold_memory() {
+        if std::env::var_os("HANZO_TEST_PAYLOAD").is_none() {
+            return;
+        }
+        let pages = vec![17u8; 9 << 20];
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        std::hint::black_box(pages);
+    }
+
+    #[test]
+    #[ignore = "requires a fresh, isolated cgroup v2 delegation"]
+    fn delegated_workload() -> Result<()> {
+        let scopes = Scopes::configured()?;
+        let dir = scopes
+            .root
+            .as_ref()
+            .expect("set HANZO_CONTAINER_CGROUP_ROOT")
+            .join(ID);
+        let mut main = Command::new("sh");
+        main.args(["-c", r#""$@" && :"#, "--"])
+            .arg(std::env::current_exe()?)
+            .env("HANZO_TEST_PAYLOAD", "1")
+            .args(["--ignored", "--exact", "linux_cgroup::tests::hold_memory"])
+            .stdin(Stdio::piped());
+        let scope = scopes.attach(ID, false, &mut main)?;
+        let mut child = main.spawn()?;
+        assert!(scopes.attach(ID, false, &mut Command::new("true")).is_err());
+        let mut exec = Command::new("cat");
+        exec.arg("/proc/self/cgroup");
+        let sibling = scopes.attach(ID, true, &mut exec)?;
+        assert!(String::from_utf8(exec.output()?.stdout)?
+            .trim()
+            .ends_with(ID));
+        for _ in 0..200 {
+            let stat = fs::read_to_string(dir.join("memory.stat"))?;
+            let anon = stat
+                .lines()
+                .find_map(|l| l.strip_prefix("anon "))
+                .context("missing anon")?
+                .parse::<u64>()?;
+            if anon >= 9 << 20 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let usage = fs::read_to_string(dir.join("memory.current"))?
+            .trim()
+            .parse::<u64>()?;
+        assert!(usage >= 9 << 20);
+        println!("live delegated memory.current={usage}");
+        if let Some(probe) = std::env::var_os("HANZO_TEST_K3S_PROBE") {
+            assert!(Command::new(probe)
+                .args(["-test.v", "-test.run", "^TestDelegatedWorkloadUsage$"])
+                .env("HANZO_TEST_WORKLOAD_ID", ID)
+                .env("HANZO_TEST_WORKLOAD_PID", child.id().to_string())
+                .status()?
+                .success());
+        }
+        assert!(child.wait()?.success());
+        drop(scope);
+        assert!(dir.exists());
+        drop(sibling);
+        assert!(!dir.exists());
+        Ok(())
+    }
+}

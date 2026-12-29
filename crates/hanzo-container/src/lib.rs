@@ -14,6 +14,8 @@
 
 pub mod capabilities;
 pub mod cri;
+#[cfg(target_os = "linux")]
+mod linux_cgroup;
 pub mod linux_process;
 pub mod netns;
 pub mod oci;

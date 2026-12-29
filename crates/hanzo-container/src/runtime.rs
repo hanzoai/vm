@@ -276,6 +276,16 @@ pub trait MicroVmInstance: Send + Sync {
     fn guest_cid(&self) -> Option<u32> {
         None
     }
+    /// Forward task identity to backends that can account for local processes.
+    fn spawn_task(
+        &self,
+        _id: &str,
+        _exec: bool,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
+        self.spawn_process(process, stdio)
+    }
     fn spawn_process(
         &self,
         process: &ProcessPlan,
@@ -1217,7 +1227,7 @@ impl RuntimeManager {
             vm.start()?;
             vm.wait_ready()?;
         }
-        let handle = vm.spawn_process(&plan, &stdio)?;
+        let handle = vm.spawn_task(id, !exec_id.is_empty(), &plan, &stdio)?;
         let pid = handle.pid();
 
         let mut inner = self.inner.lock().unwrap();

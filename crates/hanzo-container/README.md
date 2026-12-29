@@ -61,3 +61,34 @@ hanzo-container benchmark --iterations 25
 # Head-to-head bake-off vs hanzo-kvm (HIP-1146 §R9 gate)
 python3 scripts/benchmark-hanzo-container-vs-kvm.py --hanzo-container-bin target/release/hanzo-container
 ```
+
+### Optional Linux workload accounting
+
+For the Linux namespace backend, set the daemon environment variable
+`HANZO_CONTAINER_CGROUP_ROOT` to a dedicated, canonical directory below
+`/sys/fs/cgroup` with cgroup v2 memory accounting already delegated to children.
+Use a trusted subtree inaccessible to workloads. The daemon must be able to
+create child directories and migrate its own children into them. Keep the
+daemon and its workloads under the intended resource limits. This option
+requires CRI workload IDs and does not enforce limits or configure controllers.
+Leave it unset to preserve existing placement.
+
+Main processes enter a new exclusive `ctr-<24 hex digits>` leaf before exec.
+ExecSync joins the same leaf. Invalid delegation, ID collisions and migration
+errors fail startup. A final reap attempts to remove the empty leaf. Populated
+leaves or leftovers after a crash require operator inspection. The runtime
+never adopts, recursively deletes, or kills processes in a stale group.
+
+K3s on the same guest needs the same PID and cgroup views and local ZAP Unix
+transport. It can read memory.current, memory.stat and cpu.stat directly.
+Working set subtracts inactive file cache, saturating at zero. Remote transports
+and sandbox pause handles cannot provide these local counters.
+
+To exercise the ignored test, run the following in a fresh isolated test
+delegation as described above. The optional probe is built in the K3s tree
+with `go test -c -o /path/to/probe ./pkg/agent/hanzovm` and passed by absolute
+path in `HANZO_TEST_K3S_PROBE`.
+
+```sh
+cargo test -p hanzo-container --lib delegated_workload -- --ignored --nocapture
+```
