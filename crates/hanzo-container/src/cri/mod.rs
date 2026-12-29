@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::capabilities::current_capabilities;
@@ -177,6 +177,7 @@ impl CriService {
             let st = self.state.lock().unwrap();
             info.insert("runtime".into(), RUNTIME_TYPE.into());
             info.insert("protocol".into(), ZAP_WIRE_PROTOCOL.into());
+            info.insert("reopen_container_log".into(), "v1".into());
             info.insert("transport".into(), ZAP_UNIX_TRANSPORT.into());
             info.insert("vmm_backend".into(), caps.vmm_backend.to_string());
             info.insert("arch".into(), caps.arch);
@@ -641,6 +642,23 @@ impl CriService {
             c.state = CriContainerState::ContainerRunning;
             c.started_at = now_unix_ns();
         }
+        Ok(TaskRpcResult::Empty)
+    }
+
+    pub fn reopen_container_log(&self, container_id: &str) -> Result<TaskRpcResult> {
+        {
+            let st = self.state.lock().unwrap();
+            let c = st
+                .containers
+                .get(container_id)
+                .context("CRI container not found")?;
+            ensure!(
+                c.state == CriContainerState::ContainerRunning,
+                "container not running"
+            );
+            ensure!(!c.log_path.is_empty(), "no CRI log configured");
+        }
+        self.runtime.reopen_container_log(container_id)?;
         Ok(TaskRpcResult::Empty)
     }
 

@@ -119,7 +119,7 @@ fn shared_pq_tls_server_config() -> Arc<rustls::ServerConfig> {
 }
 
 #[test]
-fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
+fn zap_cri_full_20_method_lifecycle_over_unix_socket() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("cri-zap.sock");
     let listener = bind_unix_socket(&sock_path).unwrap();
@@ -154,6 +154,7 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
     assert_eq!(resp.code, RpcCode::Ok);
     match resp.result {
         Some(TaskRpcResult::CriStatus(s)) => {
+            assert_eq!(s.info.get("reopen_container_log").unwrap(), "v1");
             assert!(s
                 .conditions
                 .iter()
@@ -349,6 +350,14 @@ fn zap_cri_full_19_method_lifecycle_over_unix_socket() {
         })
         .unwrap();
     assert_eq!(start_resp.code, RpcCode::Ok);
+    // A simulated backend must not acknowledge a writer swap. Verify a
+    // real framed rejection without breaking subsequent RPCs on this socket.
+    let reopen = client
+        .call(&TaskRpcRequest::CriReopenContainerLog {
+            container_id: container_id.clone(),
+        })
+        .unwrap();
+    assert_ne!(reopen.code, RpcCode::Ok);
 
     let ctr_status = client
         .call(&TaskRpcRequest::CriContainerStatus {

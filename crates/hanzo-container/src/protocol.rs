@@ -1,7 +1,7 @@
 //! Native ZAP1 binary runtime protocol (`zap-v1`) over `zap+unix://`, `zap+tcp://`, and `zap+vsock://`.
 //!
 //! Implements the complete 19-method `hanzo-container` Task service contract and
-//! 19-method Kubelet CRI contract (`CriVersion..CriImageFsInfo`, opcodes `32..=50`)
+//! 20-method Kubelet CRI contract (`CriVersion..CriReopenContainerLog`, opcodes `32..=51`)
 //! over pure deterministic ZAP1 binary framing matching `hanzo/node/daemon/src/ha/zap.rs`
 //! (zero JSON on wire).
 //!
@@ -10,7 +10,7 @@
 //! ```text
 //! Bytes  0..4  : magic       = *b"ZAP1"
 //! Byte   4     : version     = 1u8
-//! Byte   5     : opcode      = u8 (1..=19 Task, 32..=50 CRI mapped to ZapOpcode)
+//! Byte   5     : opcode      = u8 (1..=19 Task, 32..=51 CRI mapped to ZapOpcode)
 //! Bytes  6..8  : flags       = u16 LE (REQUEST=0x0001 | RESPONSE=0x0002 | ERROR=0x0004 | VSOCK=0x0008 | TCP=0x0010)
 //! Bytes  8..12 : payload_len = u32 LE (1..=MAX_ZAP_FRAME_BYTES)
 //! Bytes 12..16 : request_id  = u32 LE (correlation ID echoed in response)
@@ -161,6 +161,7 @@ pub enum ZapOpcode {
     CriPullImage = 48,
     CriRemoveImage = 49,
     CriImageFsInfo = 50,
+    CriReopenContainerLog = 51,
 }
 
 impl ZapOpcode {
@@ -212,6 +213,7 @@ impl TryFrom<u8> for ZapOpcode {
             48 => Ok(Self::CriPullImage),
             49 => Ok(Self::CriRemoveImage),
             50 => Ok(Self::CriImageFsInfo),
+            51 => Ok(Self::CriReopenContainerLog),
             other => bail!("unknown ZAP Task RPC opcode {other}"),
         }
     }
@@ -556,6 +558,9 @@ pub enum TaskRpcRequest {
         image: CriImageSpec,
     },
     CriImageFsInfo,
+    CriReopenContainerLog {
+        container_id: String,
+    },
 }
 
 impl TaskRpcRequest {
@@ -600,6 +605,7 @@ impl TaskRpcRequest {
             Self::CriPullImage { .. } => ZapOpcode::CriPullImage,
             Self::CriRemoveImage { .. } => ZapOpcode::CriRemoveImage,
             Self::CriImageFsInfo => ZapOpcode::CriImageFsInfo,
+            Self::CriReopenContainerLog { .. } => ZapOpcode::CriReopenContainerLog,
         }
     }
 }
@@ -857,6 +863,9 @@ impl TaskService {
             } => self.cri.pull_image(image, auth, sandbox_config),
             TaskRpcRequest::CriRemoveImage { image } => self.cri.remove_image(image),
             TaskRpcRequest::CriImageFsInfo => self.cri.image_fs_info(),
+            TaskRpcRequest::CriReopenContainerLog { container_id } => {
+                self.cri.reopen_container_log(&container_id)
+            }
         }
     }
 }
@@ -1449,6 +1458,7 @@ impl BinCodec for TaskRpcRequest {
                 write_opt(w, sandbox_config, encode_cri_pod_sandbox_config);
             }
             Self::CriStartContainer { container_id } => w.str(container_id),
+            Self::CriReopenContainerLog { container_id } => w.str(container_id),
             Self::CriStopContainer {
                 container_id,
                 timeout,
@@ -1611,6 +1621,9 @@ impl BinCodec for TaskRpcRequest {
                 image: decode_cri_image_spec(r)?,
             },
             ZapOpcode::CriImageFsInfo => Self::CriImageFsInfo,
+            ZapOpcode::CriReopenContainerLog => Self::CriReopenContainerLog {
+                container_id: r.str()?,
+            },
         })
     }
 }

@@ -248,6 +248,9 @@ fn now_unix_secs() -> u64 {
 
 /// Handle to a running process inside a microVM (control plane for signals & PTY resize).
 pub trait GuestProcessHandle: Send + Sync {
+    fn reopen_container_log(&self) -> Result<()> {
+        bail!("backend does not support reopening CRI logs")
+    }
     /// Start ticks of a real local Linux process only. Synthetic and remote
     /// process IDs must never index the runtime host procfs.
     fn local_start_ticks(&self) -> Option<u64> {
@@ -1467,6 +1470,19 @@ impl RuntimeManager {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn reopen_container_log(&self, id: &str) -> Result<()> {
+        // Clone only the main handle. Never block the inventory on filesystem I/O.
+        let handle = self
+            .inner
+            .lock()
+            .unwrap()
+            .containers
+            .get(id)
+            .and_then(|ctr| ctr.main_process.handle.clone())
+            .ok_or_else(|| anyhow::anyhow!("no running process for CRI log"))?;
+        handle.reopen_container_log()
     }
 
     /// Forward a POSIX signal to a container process or exec process (or all processes in container).

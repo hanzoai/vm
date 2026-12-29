@@ -26,6 +26,86 @@ use crate::runtime::{
 };
 
 type SharedExitState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
+// Both stream pumps serialize whole records and rotation on the same lock.
+// Keep the directory pinned so a later path substitution cannot redirect a
+// reopen. The RPC supplies only a container ID, never a path.
+#[cfg(target_os = "linux")]
+struct LogRotation {
+    parent: File,
+    path: PathBuf,
+    writer: std::sync::Weak<Mutex<File>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LogRotation {
+    fn open(path: &Path) -> Result<(Self, Arc<Mutex<File>>)> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = path.parent().context("missing CRI log directory")?;
+        fs::create_dir_all(dir)?;
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        let mut rotation = Self {
+            parent,
+            path: path.to_owned(),
+            writer: std::sync::Weak::new(),
+        };
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o640)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(rotation.pinned_path()?)?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file() && meta.nlink() == 1, "invalid CRI log file");
+        let writer = Arc::new(Mutex::new(file));
+        rotation.writer = Arc::downgrade(&writer);
+        Ok((rotation, writer))
+    }
+
+    fn pinned_path(&self) -> Result<PathBuf> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let parent = self.parent.metadata()?;
+        let current = fs::symlink_metadata(self.path.parent().context("no log parent")?)?;
+        ensure!(
+            (parent.dev(), parent.ino()) == (current.dev(), current.ino()),
+            "CRI log directory changed"
+        );
+        let root = PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()));
+        Ok(root.join(self.path.file_name().context("missing CRI log name")?))
+    }
+
+    fn reopen(&self) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let writer = self.writer.upgrade().context("CRI log closed")?;
+        let mut active = writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CRI log unavailable"))?;
+        let path = self.pinned_path()?;
+        match fs::symlink_metadata(&path) {
+            Ok(found) => {
+                // An already-completed reopen is idempotent. Never adopt a
+                // replacement file, symlink, FIFO or device.
+                let old = active.metadata()?;
+                ensure!(
+                    (found.dev(), found.ino()) == (old.dev(), old.ino()),
+                    "unexpected file at CRI log path"
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                *active = OpenOptions::new()
+                    .create_new(true)
+                    .append(true)
+                    .mode(0o640)
+                    .open(path)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+}
 
 const HOST_SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -470,12 +550,20 @@ impl GuestProcessHandle for SandboxPauseHandle {
 }
 
 struct LinuxProcessHandle {
+    #[cfg(target_os = "linux")]
+    rotation: Option<LogRotation>,
     started: Option<u64>,
     pid: u32,
     exit_state: SharedExitState,
 }
 
 impl GuestProcessHandle for LinuxProcessHandle {
+    #[cfg(target_os = "linux")]
+    fn reopen_container_log(&self) -> Result<()> {
+        ensure!(self.try_exit_status().is_none(), "container exited");
+        self.rotation.as_ref().context("no CRI writer")?.reopen()
+    }
+
     fn local_start_ticks(&self) -> Option<u64> {
         self.started
     }
@@ -686,6 +774,20 @@ impl MicroVmInstance for LinuxSandboxInstance {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         #[cfg(target_os = "linux")]
+        let (rotation, cri_log_file) = if stdio.cri_log_format && !stdio.stdout.is_empty() {
+            let (rotation, writer) = LogRotation::open(Path::new(&stdio.stdout))?;
+            (Some(rotation), Some(writer))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cri_log_file = if stdio.cri_log_format && !stdio.stdout.is_empty() {
+            open_output_file(&stdio.stdout, true).map(|f| Arc::new(Mutex::new(f)))
+        } else {
+            None
+        };
+
+        #[cfg(target_os = "linux")]
         let scope = self.scopes.attach(_id, _exec, &mut cmd)?;
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -701,12 +803,6 @@ impl MicroVmInstance for LinuxSandboxInstance {
 
         let exit_state: SharedExitState = Arc::new((Mutex::new(None), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
-
-        let cri_log_file = if stdio.cri_log_format && !stdio.stdout.is_empty() {
-            open_output_file(&stdio.stdout, true).map(|f| Arc::new(Mutex::new(f)))
-        } else {
-            None
-        };
 
         let stdout_handle = if let Some(out) = child_stdout {
             if let Some(ref log_file) = cri_log_file {
@@ -784,6 +880,8 @@ impl MicroVmInstance for LinuxSandboxInstance {
             })?;
 
         Ok(Arc::new(LinuxProcessHandle {
+            #[cfg(target_os = "linux")]
+            rotation,
             pid,
             started,
             exit_state,
@@ -977,6 +1075,66 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cri_reopen_swaps_both_streams_without_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app/0.log");
+        let (rotation, writer) = LogRotation::open(&path).unwrap();
+        let process = LinuxProcessHandle {
+            started: None,
+            pid: 0,
+            exit_state: Arc::new((Mutex::new(None), Condvar::new())),
+            rotation: Some(rotation),
+        };
+        for i in 0..3 {
+            let old = path.with_extension(format!("log.{i}"));
+            pipe_to_cri_log(&b"before\n"[..], "stdout", writer.clone());
+            fs::rename(&path, &old).unwrap();
+            process.reopen_container_log().unwrap();
+            assert!(path.is_file());
+            pipe_to_cri_log(&b"after\n"[..], "stderr", writer.clone());
+            process.reopen_container_log().unwrap();
+            pipe_to_cri_log(&b"again\n"[..], "stdout", writer.clone());
+            let contents = fs::read_to_string(&path).unwrap();
+            assert_eq!(contents.lines().count(), 2);
+            assert!(contents.contains(" stderr F after\n"));
+            assert!(contents.ends_with(" stdout F again\n"));
+            assert!(fs::read_to_string(old).unwrap().ends_with(" stdout F before\n"));
+        }
+        fs::remove_file(&path).unwrap();
+        process.reopen_container_log().unwrap();
+        assert!(path.is_file());
+        *process.exit_state.0.lock().unwrap() = Some((0, 1));
+        assert!(process.reopen_container_log().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cri_reopen_refuses_replacements_and_keeps_writer_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app/0.log");
+        let old = tmp.path().join("app/0.log.old");
+        let other = tmp.path().join("other");
+        fs::write(&other, b"untouched").unwrap();
+        let (rotation, writer) = LogRotation::open(&path).unwrap();
+        fs::rename(&path, &old).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(rotation.reopen().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(rotation.reopen().is_err());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"untouched");
+        fs::rename(&old, &path).unwrap(); // kubelet rolls back on RPC failure
+        pipe_to_cri_log(&b"retained\n"[..], "stdout", writer.clone());
+        assert!(fs::read_to_string(&path).unwrap().ends_with(" stdout F retained\n"));
+        fs::rename(tmp.path().join("app"), tmp.path().join("moved")).unwrap();
+        fs::create_dir(tmp.path().join("app")).unwrap();
+        assert!(rotation.reopen().is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn formats_user_spec_for_root_and_non_root() {
