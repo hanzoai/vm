@@ -90,8 +90,40 @@ pub struct VmCreateConfig {
     pub pin_cpus: bool,
 }
 
+/// Default Linux `page_reporting.page_reporting_order` when virtio-balloon free-page
+/// reporting is active. Order 2 = 16 KiB (vs Linux's default pageblock order 9 = 2 MiB),
+/// reclaiming >99% of fragmented free guest pages via `MADV_DONTNEED` without firing on
+/// every 4 KiB slab/page-table release.
+const BALLOON_PAGE_REPORTING_ORDER: u32 = 2;
+
+/// Decide whether KVM guest RAM should request 2 MiB transparent huge pages.
+///
+/// When virtio-balloon free-page reporting is enabled, guest RAM must stay 4 KiB-granular
+/// (`MADV_NOHUGEPAGE`) so sparse allocations do not fault in 2 MiB host pages and
+/// `khugepaged` never re-collapses reclaimed holes back into 2 MiB THPs.
+fn should_hint_hugepages(hint_hugepages: bool, balloon: Option<&balloon::BalloonConfig>) -> bool {
+    hint_hugepages && !balloon.is_some_and(|b| b.free_page_reporting)
+}
+
+/// Append fine-grained `page_reporting.page_reporting_order` when balloon free-page
+/// reporting is enabled and the caller has not already specified one.
+fn augment_balloon_cmdline(cmdline: &str, balloon: Option<&balloon::BalloonConfig>) -> String {
+    if !balloon.is_some_and(|b| b.free_page_reporting)
+        || cmdline.contains("page_reporting.page_reporting_order=")
+    {
+        return cmdline.to_string();
+    }
+    if cmdline.is_empty() {
+        format!("page_reporting.page_reporting_order={BALLOON_PAGE_REPORTING_ORDER}")
+    } else {
+        format!("{cmdline} page_reporting.page_reporting_order={BALLOON_PAGE_REPORTING_ORDER}")
+    }
+}
+
 impl KvmVm {
-    pub fn create(config: VmCreateConfig) -> Result<Self, VzError> {
+    pub fn create(mut config: VmCreateConfig) -> Result<Self, VzError> {
+        config.command_line =
+            augment_balloon_cmdline(&config.command_line, config.balloon.as_ref());
         let mut vm = Self::setup_shell(config, true)?;
         let virtio_count = vm.virtio_devices.len() as u32;
         arch::boot(
@@ -255,16 +287,17 @@ impl KvmVm {
             let host_addr = mem
                 .get_host_address(start)
                 .map_err(|e| VzError::new(format!("failed to get host address: {}", e)))?;
-            if hint_hugepages {
-                // Hint 2 MiB transparent huge pages (hosts use THP=madvise). Cuts thousands
-                // of 4 KiB NPT/stage-2 faults during early kernel boot and ELF loading.
-                unsafe {
-                    let _ = libc::madvise(
-                        host_addr as *mut libc::c_void,
-                        region.len() as usize,
-                        libc::MADV_HUGEPAGE,
-                    );
-                }
+            let use_hugepages = should_hint_hugepages(hint_hugepages, config.balloon.as_ref());
+            // When free-page reporting is active or restoring a sparse snapshot, enforce
+            // 4 KiB granularity (MADV_NOHUGEPAGE) so host RSS tracks active guest pages
+            // closely and khugepaged never re-collapses reclaimed holes into 2 MiB THPs.
+            let advice = if use_hugepages {
+                libc::MADV_HUGEPAGE
+            } else {
+                libc::MADV_NOHUGEPAGE
+            };
+            unsafe {
+                let _ = libc::madvise(host_addr as *mut libc::c_void, region.len() as usize, advice);
             }
             let mem_region = kvm_bindings::kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -847,5 +880,40 @@ mod tests {
 
         drop(dst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_page_reporting_disables_hugepages_and_sets_reporting_order() {
+        let reporting = balloon::BalloonConfig::default();
+        assert!(!should_hint_hugepages(true, Some(&reporting)));
+        assert!(!should_hint_hugepages(false, Some(&reporting)));
+
+        let no_reporting = balloon::BalloonConfig {
+            free_page_reporting: false,
+            ..balloon::BalloonConfig::default()
+        };
+        assert!(should_hint_hugepages(true, Some(&no_reporting)));
+        assert!(should_hint_hugepages(true, None));
+        assert!(!should_hint_hugepages(false, None));
+
+        assert_eq!(
+            augment_balloon_cmdline("root=/dev/vda quiet", Some(&reporting)),
+            "root=/dev/vda quiet page_reporting.page_reporting_order=2"
+        );
+        assert_eq!(
+            augment_balloon_cmdline(
+                "root=/dev/vda page_reporting.page_reporting_order=0",
+                Some(&reporting)
+            ),
+            "root=/dev/vda page_reporting.page_reporting_order=0"
+        );
+        assert_eq!(
+            augment_balloon_cmdline("root=/dev/vda quiet", Some(&no_reporting)),
+            "root=/dev/vda quiet"
+        );
+        assert_eq!(
+            augment_balloon_cmdline("root=/dev/vda quiet", None),
+            "root=/dev/vda quiet"
+        );
     }
 }
