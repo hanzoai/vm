@@ -733,7 +733,10 @@ impl CriService {
             workload
         };
         if let Err(err) = self.runtime.start(container_id, "") {
-            self.state.lock().unwrap().release(&workload, container_id);
+            let mut st = self.state.lock().unwrap();
+            if self.runtime.never_started(container_id) {
+                st.release(&workload, container_id);
+            }
             return Err(err);
         }
         let mut st = self.state.lock().unwrap();

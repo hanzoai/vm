@@ -821,6 +821,67 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 }
 
+// Reserve every worker before starting the process. The launch lock hands
+// over all three handles together. On any error workers see empty slots,
+// so a failed start cannot leave a writer outside the runtime inventory.
+#[derive(Default)]
+struct Launch {
+    #[cfg(target_os = "linux")]
+    child: Option<timed_exec::OwnedChild>,
+    #[cfg(not(target_os = "linux"))]
+    child: Option<std::process::Child>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+impl Launch {
+    fn spawn(
+        cmd: &mut Command,
+        _deadline: Option<std::time::Instant>,
+        reserve: impl FnOnce(Arc<Mutex<Self>>) -> io::Result<()>,
+    ) -> io::Result<(u32, Option<u64>)> {
+        let launch = Arc::new(Mutex::new(Self::default()));
+        let mut slots = launch.lock().unwrap();
+        reserve(Arc::clone(&launch))?;
+
+        #[cfg(target_os = "linux")]
+        let mut child = timed_exec::OwnedChild::spawn(cmd, _deadline)?;
+        #[cfg(not(target_os = "linux"))]
+        let mut child = cmd.spawn()?;
+        #[cfg(target_os = "linux")]
+        let process = &mut child.process;
+        #[cfg(not(target_os = "linux"))]
+        let process = &mut child;
+        let pid = process.id();
+        slots.stdout = process.stdout.take();
+        slots.stderr = process.stderr.take();
+        slots.child = Some(child);
+        Ok((pid, crate::process_memory::birth(pid)))
+    }
+
+    fn pump<R: Read + 'static>(
+        launch: Arc<Mutex<Self>>,
+        take: fn(&mut Self) -> Option<R>,
+        stream: &'static str,
+        path: &str,
+        log: Option<Arc<Mutex<File>>>,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        let path = path.to_owned();
+        std::thread::Builder::new()
+            .name(format!("hc-{stream}"))
+            .spawn(move || {
+                let Some(reader) = take(&mut launch.lock().unwrap()) else {
+                    return;
+                };
+                if let Some(file) = log {
+                    pipe_to_cri_log(reader, stream, file);
+                } else {
+                    pipe_raw(reader, open_output_file(&path, false));
+                }
+            })
+    }
+}
+
 impl LinuxSandboxInstance {
     fn spawn_inner(
         &self,
@@ -980,105 +1041,61 @@ impl LinuxSandboxInstance {
 
         #[cfg(target_os = "linux")]
         let scope = self.scopes.attach(_id, _exec, &mut cmd)?;
-        #[cfg(target_os = "linux")]
-        let spawned = timed_exec::OwnedChild::spawn(&mut cmd, deadline);
-        #[cfg(not(target_os = "linux"))]
-        let spawned = {
-            let _ = deadline;
-            cmd.spawn()
-        };
-        let mut child = spawned.with_context(|| {
+        let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
+        let exit_state_bg = Arc::clone(&exit_state);
+        let (pid, started) = Launch::spawn(&mut cmd, deadline, |launch| {
+            let stdout = Launch::pump(
+                Arc::clone(&launch),
+                |s| s.stdout.take(),
+                "stdout",
+                &stdio.stdout,
+                cri_log_file.clone(),
+            )?;
+            let stderr = Launch::pump(
+                Arc::clone(&launch),
+                |s| s.stderr.take(),
+                "stderr",
+                &stdio.stderr,
+                cri_log_file,
+            )?;
+            std::thread::Builder::new()
+                .name("hc-reap".into())
+                .spawn(move || {
+                    let Some(mut child) = launch.lock().unwrap().child.take() else {
+                        return;
+                    };
+                    // Enforce the deadline before joining either drainer.
+                    #[cfg(target_os = "linux")]
+                    child.enforce_deadline();
+                    let _ = stdout.join();
+                    let _ = stderr.join();
+                    let exit = match child.wait() {
+                        Ok(status) => {
+                            let code = status.code().map(|c| c as u32);
+                            #[cfg(unix)]
+                            let code = {
+                                use std::os::unix::process::ExitStatusExt;
+                                code.or_else(|| status.signal().map(|s| 128 + s as u32))
+                            };
+                            GuestExit::Exited(code.unwrap_or(1), now_unix_ns())
+                        }
+                        Err(_) => GuestExit::Lost,
+                    };
+                    #[cfg(target_os = "linux")]
+                    drop(scope);
+                    let (lock, cvar) = &*exit_state_bg;
+                    *lock.lock().unwrap() = exit;
+                    cvar.notify_all();
+                })?;
+            Ok(())
+        })
+        .with_context(|| {
             format!(
                 "spawning Linux namespace container {:?} in rootfs {}",
                 process.args,
                 rootfs.display()
             )
         })?;
-        #[cfg(target_os = "linux")]
-        let process_child = &mut child.process;
-        #[cfg(not(target_os = "linux"))]
-        let process_child = &mut child;
-        let pid = process_child.id();
-        let started = crate::process_memory::birth(pid);
-        let child_stdout = process_child.stdout.take();
-        let child_stderr = process_child.stderr.take();
-
-        let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
-        let exit_state_bg = Arc::clone(&exit_state);
-
-        let stdout_handle = if let Some(out) = child_stdout {
-            if let Some(ref log_file) = cri_log_file {
-                let lf = Arc::clone(log_file);
-                Some(
-                    std::thread::Builder::new()
-                        .name(format!("hc-out-{pid}"))
-                        .spawn(move || pipe_to_cri_log(out, "stdout", lf))?,
-                )
-            } else {
-                let out_file = open_output_file(&stdio.stdout, false);
-                Some(
-                    std::thread::Builder::new()
-                        .name(format!("hc-out-{pid}"))
-                        .spawn(move || pipe_raw(out, out_file))?,
-                )
-            }
-        } else {
-            None
-        };
-
-        let stderr_handle = if let Some(err) = child_stderr {
-            if let Some(ref log_file) = cri_log_file {
-                let lf = Arc::clone(log_file);
-                Some(
-                    std::thread::Builder::new()
-                        .name(format!("hc-err-{pid}"))
-                        .spawn(move || pipe_to_cri_log(err, "stderr", lf))?,
-                )
-            } else {
-                let err_file = open_output_file(&stdio.stderr, false);
-                Some(
-                    std::thread::Builder::new()
-                        .name(format!("hc-err-{pid}"))
-                        .spawn(move || pipe_raw(err, err_file))?,
-                )
-            }
-        } else {
-            None
-        };
-
-        std::thread::Builder::new()
-            .name(format!("hc-reap-{pid}"))
-            .spawn(move || {
-                // A timed-out command can hold both pipes open. The process
-                // owner enforces its deadline before joining the drainers.
-                #[cfg(target_os = "linux")]
-                child.enforce_deadline();
-                // Drain stdio completely before signaling exit so callers (ExecSync / logs)
-                // always observe full output immediately after wait() returns.
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                let exit = match child.wait() {
-                    Ok(status) => {
-                        let code = status.code().map(|c| c as u32);
-                        #[cfg(unix)]
-                        let code = {
-                            use std::os::unix::process::ExitStatusExt;
-                            code.or_else(|| status.signal().map(|s| 128 + s as u32))
-                        };
-                        GuestExit::Exited(code.unwrap_or(1), now_unix_ns())
-                    }
-                    Err(_) => GuestExit::Lost,
-                };
-                #[cfg(target_os = "linux")]
-                drop(scope);
-                let (lock, cvar) = &*exit_state_bg;
-                *lock.lock().unwrap() = exit;
-                cvar.notify_all();
-            })?;
 
         Ok(Arc::new(LinuxProcessHandle {
             #[cfg(target_os = "linux")]
@@ -1282,6 +1299,98 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_failure_precedes_process_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        for ready in 0..=2 {
+            // Attempting the executable before reserving every thread would
+            // return NotFound instead of the injected reservation failure.
+            let mut cmd = Command::new(tmp.path().join("missing"));
+            let mut workers = Vec::new();
+            let result = Launch::spawn(&mut cmd, None, |launch| {
+                if ready >= 1 {
+                    workers.push(Launch::pump(
+                        Arc::clone(&launch),
+                        |s| s.stdout.take(),
+                        "stdout",
+                        "",
+                        None,
+                    )?);
+                }
+                if ready == 2 {
+                    workers.push(Launch::pump(
+                        launch,
+                        |s| s.stderr.take(),
+                        "stderr",
+                        "",
+                        None,
+                    )?);
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_hands_off_child_and_streams_together_or_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let err = tmp.path().join("err");
+        for success in [false, true] {
+            let mut cmd = if success {
+                Command::new("sh")
+            } else {
+                Command::new(tmp.path().join("missing"))
+            };
+            cmd.args(["-c", "printf out; printf err >&2; exit 17"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut workers = Vec::new();
+            let mut reaper = None;
+            let result = Launch::spawn(&mut cmd, None, |launch| {
+                workers.push(Launch::pump(
+                    Arc::clone(&launch),
+                    |s| s.stdout.take(),
+                    "stdout",
+                    out.to_str().unwrap(),
+                    None,
+                )?);
+                workers.push(Launch::pump(
+                    Arc::clone(&launch),
+                    |s| s.stderr.take(),
+                    "stderr",
+                    err.to_str().unwrap(),
+                    None,
+                )?);
+                reaper = Some(std::thread::spawn(move || {
+                    let child = launch.lock().unwrap().child.take();
+                    child.map(|mut child| child.wait().unwrap().code().unwrap())
+                }));
+                Ok(())
+            });
+            let exit = reaper.unwrap().join().unwrap();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            if success {
+                result.unwrap();
+                assert_eq!(exit, Some(17));
+                assert_eq!(fs::read(&out).unwrap(), b"out");
+                assert_eq!(fs::read(&err).unwrap(), b"err");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+                assert_eq!(exit, None);
+                assert!(!out.exists() && !err.exists());
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

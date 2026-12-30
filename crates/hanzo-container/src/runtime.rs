@@ -418,7 +418,7 @@ struct NativeGuestProcess {
     #[cfg(target_os = "linux")]
     rotation: Option<crate::linux_process::LogRotation>,
     pid: u32,
-    writer: Mutex<Option<TcpStream>>,
+    writer: Mutex<Option<Arc<TcpStream>>>,
     exit_state: SharedExitState,
 }
 
@@ -437,32 +437,32 @@ impl GuestProcessHandle for NativeGuestProcess {
     }
 
     fn send_signal(&self, signal: u32) -> Result<()> {
-        let mut guard = self.writer.lock().unwrap();
+        let guard = self.writer.lock().unwrap();
         match *self.exit_state.0.lock().unwrap() {
             GuestExit::Exited(..) => return Ok(()),
             GuestExit::Lost => bail!("guest process exit unconfirmed"),
             GuestExit::Running => {}
         }
-        let stream = guard.as_mut().context("guest control channel closed")?;
+        let mut stream = guard.as_deref().context("guest control channel closed")?;
         // A delivered signal is not an acknowledgment of process exit.
-        frame::write_frame(stream, frame::KILL, &signal.to_be_bytes())
+        frame::write_frame(&mut stream, frame::KILL, &signal.to_be_bytes())
             .context("sending signal over vsock")
     }
 
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()> {
-        let mut guard = self.writer.lock().unwrap();
-        if let Some(ref mut stream) = *guard {
+        let guard = self.writer.lock().unwrap();
+        if let Some(mut stream) = guard.as_deref() {
             let payload = frame::resize_payload(rows, cols);
-            frame::write_frame(stream, frame::RESIZE, &payload)
+            frame::write_frame(&mut stream, frame::RESIZE, &payload)
                 .context("sending PTY resize over vsock")?;
         }
         Ok(())
     }
 
     fn close_stdin(&self) -> Result<()> {
-        let mut guard = self.writer.lock().unwrap();
-        if let Some(ref mut stream) = *guard {
-            let _ = frame::write_frame(stream, frame::STDIN, &[]);
+        let guard = self.writer.lock().unwrap();
+        if let Some(mut stream) = guard.as_deref() {
+            let _ = frame::write_frame(&mut stream, frame::STDIN, &[]);
         }
         Ok(())
     }
@@ -527,6 +527,17 @@ impl MicroVmInstance for NativeVmInstance {
     ) -> Result<Arc<dyn GuestProcessHandle>> {
         ensure!(!crate::checks::requested(process), "this adapter cannot enforce private checks mounts");
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let req = build_guest_exec_request(process, stdio);
+        NativeGuestProcess::spawn(pid, stdio, || self.sandbox.open_exec_request(&req))
+    }
+}
+
+impl NativeGuestProcess {
+    fn spawn(
+        pid: u32,
+        stdio: &StdioSpec,
+        open: impl FnOnce() -> Result<TcpStream>,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
         // Kubelet may read the log as soon as StartContainer returns, even
         // for a silent process. Fail before sending the guest any work.
         #[cfg(target_os = "linux")]
@@ -539,12 +550,11 @@ impl MicroVmInstance for NativeVmInstance {
         };
         #[cfg(not(target_os = "linux"))]
         let cri_log: Option<Arc<Mutex<std::fs::File>>> = None;
-        let req = build_guest_exec_request(process, stdio);
-        let stream = self.sandbox.open_exec_request(&req)?;
-        let _ = stream.set_nodelay(true);
-
-        let writer = stream.try_clone().context("cloning vsock writer stream")?;
-        let mut reader = BufReader::with_capacity(16 * 1024, stream);
+        // Opening the stream submits EXEC_REQ. Reserve its reader first and
+        // share the socket so no fallible fd clone follows guest launch.
+        let handoff = Arc::new(Mutex::new(None::<Arc<TcpStream>>));
+        let receiver = Arc::clone(&handoff);
+        let mut slot = handoff.lock().unwrap();
         let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
         let stdout_path = stdio.stdout.clone();
@@ -553,6 +563,10 @@ impl MicroVmInstance for NativeVmInstance {
         std::thread::Builder::new()
             .name(format!("hc-exec-{pid}"))
             .spawn(move || {
+                let Some(stream) = receiver.lock().unwrap().take() else {
+                    return;
+                };
+                let mut reader = BufReader::with_capacity(16 * 1024, stream.as_ref());
                 let mut stdout_file = if cri_log.is_none() && !stdout_path.is_empty() {
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -614,6 +628,9 @@ impl MicroVmInstance for NativeVmInstance {
                 cvar.notify_all();
             })?;
 
+        let writer = Arc::new(open()?);
+        let _ = writer.set_nodelay(true);
+        *slot = Some(Arc::clone(&writer));
         Ok(Arc::new(NativeGuestProcess {
             #[cfg(target_os = "linux")]
             rotation,
@@ -2318,6 +2335,16 @@ impl RuntimeManager {
         Ok(manifest)
     }
 
+    /// A failed start can release its name only if the runtime still has
+    /// the original unstarted task, with no launch in progress.
+    pub(crate) fn never_started(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.starting.contains(&(id.to_owned(), String::new()))
+            && inner.containers.get(id).is_some_and(|c| {
+                c.main_process.status == TaskStatus::Created && c.main_process.handle.is_none()
+            })
+    }
+
     // A placeholder with no live handle is removable but has not exited.
     pub(crate) fn ensure_exited(&self, id: &str) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
@@ -2828,6 +2855,17 @@ mod tests {
             };
             c.container_id
         };
+        // A failed start reply does not prove no process exists. Model a
+        // task already running before CRI recorded the successful start.
+        let active = create("c", "active");
+        let retry = create("c", "retry");
+        assert!(rt.never_started(&active));
+        rt.start(&active, "").unwrap();
+        assert!(svc.start_container(&active).is_err());
+        assert!(svc.start_container(&retry).is_err());
+        svc.stop_container(&active, 0).unwrap();
+        svc.start_container(&retry).unwrap();
+
         let old = create("a", "first");
         let next = create("a", "second");
         let other = create("b", "third");
@@ -2858,6 +2896,9 @@ mod tests {
         assert!(svc.stop_container(&old, 0).is_err());
         assert_eq!(status().state, CriContainerState::ContainerUnknown);
         assert_eq!(status().finished_at, 0);
+        assert!(svc.remove_container(&old).is_err());
+        assert!(rt.shutdown(false).is_err());
+        assert!(!rt.clean_shutdown());
         assert!(svc.start_container(&next).is_err());
 
         *exit.0.lock().unwrap() = GuestExit::Exited(137, 42);
@@ -2918,6 +2959,41 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("pod"), tmp.path().join("link")).unwrap();
         assert!(LogRotation::open(&tmp.path().join("link/escape/1.log")).is_err());
         assert!(!tmp.path().join("pod/escape").exists());
+        let stdio = StdioSpec {
+            stdout: tmp.path().join("link/0.log").display().to_string(),
+            cri_log_format: true,
+            ..Default::default()
+        };
+        assert!(NativeGuestProcess::spawn(1, &stdio, || {
+            panic!("guest launched despite unsafe log path")
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn native_launch_and_disconnect_require_exit_evidence() {
+        let stdio = StdioSpec::default();
+        assert!(NativeGuestProcess::spawn(1, &stdio, || bail!("no guest")).is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for confirmed in [false, true] {
+            let process = NativeGuestProcess::spawn(2, &stdio, || {
+                Ok(TcpStream::connect(listener.local_addr()?)?)
+            })
+            .unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            process.send_signal(15).unwrap();
+            let (kind, payload) = frame::read_frame(&mut peer).unwrap().unwrap();
+            assert_eq!(kind, frame::KILL);
+            assert_eq!(payload, 15u32.to_be_bytes());
+            if confirmed {
+                frame::write_frame(&mut peer, frame::EXIT, &frame::exit_payload(143)).unwrap();
+            }
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let exit = process.wait_exit_for(Duration::from_secs(2));
+            assert_eq!(exit.map(|(code, _)| code), confirmed.then_some(143));
+            assert_eq!(process.exit_lost(), !confirmed);
+        }
     }
 
     #[test]
@@ -2929,7 +3005,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             rotation: None,
             pid: 100,
-            writer: Mutex::new(Some(writer)),
+            writer: Mutex::new(Some(Arc::new(writer))),
             exit_state: Arc::new((Mutex::new(GuestExit::Running), Condvar::new())),
         };
         process.send_signal(9).unwrap();
