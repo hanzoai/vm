@@ -2773,7 +2773,6 @@ mod guest {
                         &empty_env,
                         &empty_env,
                         None,
-                        None,
                         &mut frame_buf,
                     )
                     .unwrap();

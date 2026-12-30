@@ -752,7 +752,6 @@ pub fn encode_vsock_exec_frame_into<'a, I>(
     argv: I,
     base_env: &HashMap<String, String>,
     extra_env: &HashMap<String, String>,
-    tty: Option<(u16, u16)>,
     cwd: Option<&str>,
     buf: &mut Vec<u8>,
 ) -> io::Result<()>
@@ -800,18 +799,8 @@ where
         }
     }
 
-    match tty {
-        None => {
-            buf.extend_from_slice(&[0u8, 0u8, 0u8]);
-        }
-        Some((rows, cols)) => {
-            buf.extend_from_slice(&[1u8, 1u8]);
-            buf.push(1u8);
-            buf.extend_from_slice(&rows.to_le_bytes());
-            buf.push(1u8);
-            buf.extend_from_slice(&cols.to_le_bytes());
-        }
-    }
+    // No terminal: `tty`, `rows` and `cols` are absent.
+    buf.extend_from_slice(&[0u8; 3]);
 
     match cwd {
         None => buf.push(0u8),
@@ -1380,7 +1369,6 @@ mod tests {
             argv.iter().copied(),
             &base,
             &extra,
-            None,
             Some("/app"),
             &mut direct_frame,
         )
