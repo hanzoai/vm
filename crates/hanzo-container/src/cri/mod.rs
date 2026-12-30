@@ -978,6 +978,7 @@ impl CriService {
         auth: Option<CriAuthConfig>,
         sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<TaskRpcResult> {
+        let _active = self.runtime.admit()?;
         Ok(TaskRpcResult::CriPullImage(self.images.pull(
             image,
             auth,
@@ -986,6 +987,7 @@ impl CriService {
     }
 
     pub fn remove_image(&self, image: CriImageSpec) -> Result<TaskRpcResult> {
+        let _active = self.runtime.admit()?;
         self.images.remove(image)?;
         Ok(TaskRpcResult::Empty)
     }
@@ -1050,6 +1052,31 @@ fn sync_container_live_state(c: &mut CriContainerRecord, ts: &TaskState) {
 mod tests {
     use super::*;
     use crate::runtime::{RuntimeConfig, RuntimeManager};
+
+    #[test]
+    fn image_mutations_require_a_live_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let svc = CriService::new(Arc::clone(&rt), tmp.path().into());
+        let image = CriImageSpec {
+            image: "oci-local://handoff:1".into(),
+            ..Default::default()
+        };
+        svc.pull_image(image.clone(), None, None).unwrap();
+        let active = rt.admit().unwrap();
+        assert!(rt.shutdown(false).is_err());
+        drop(active);
+        rt.shutdown(false).unwrap();
+        assert!(svc.remove_image(image.clone()).is_err());
+        assert!(svc.pull_image(image.clone(), None, None).is_err());
+        let TaskRpcResult::CriImageStatus(status) = svc.image_status(image, false).unwrap() else {
+            panic!("expected image status");
+        };
+        assert!(status.image.is_some());
+    }
 
     #[cfg(unix)]
     #[test]
