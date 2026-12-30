@@ -91,7 +91,11 @@ fn attr_out(meta: &Metadata, owner: Owner, direct_io: bool) -> FuseAttrOut {
 fn open_out(fh: u64, direct_io: bool) -> FuseOpenOut {
     FuseOpenOut {
         fh,
-        open_flags: if direct_io { FOPEN_DIRECT_IO } else { 0 },
+        open_flags: if direct_io {
+            FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES
+        } else {
+            0
+        },
         padding: 0,
     }
 }
@@ -144,13 +148,27 @@ impl Dir {
         writer: &mut ResponseWriter,
     ) -> Result<u32> {
         let init: FuseInitIn = take(reader)?;
-        // Only advertise what we support.
-        let allowed = FUSE_ASYNC_READ
+        let req_flags2: Option<u32> = if init.flags & FUSE_INIT_EXT != 0 {
+            reader.read_struct()
+        } else {
+            None
+        };
+        // Only advertise what we support. FUSE_INIT_EXT + FUSE_DIRECT_IO_ALLOW_MMAP
+        // let Linux 6.6+ guests use MAP_SHARED mmap() on FOPEN_DIRECT_IO (:nocache)
+        // mounts without falling back to double-cached read/write I/O.
+        let mut allowed = FUSE_ASYNC_READ
             | FUSE_BIG_WRITES
             | FUSE_DONT_MASK
             | FUSE_DO_READDIRPLUS
             | FUSE_READDIRPLUS_AUTO
             | FUSE_ASYNC_DIO;
+        let flags2 = match req_flags2 {
+            Some(f2) => {
+                allowed |= FUSE_INIT_EXT;
+                f2 & FUSE_DIRECT_IO_ALLOW_MMAP_F2
+            }
+            None => 0,
+        };
         give(
             writer,
             &FuseInitOut {
@@ -164,7 +182,8 @@ impl Dir {
                 time_gran: 1,
                 max_pages: (MAX_WRITE / 4096) as u16,
                 padding: 0,
-                unused: [0; 8],
+                flags2,
+                unused: [0; 7],
             },
         )
     }

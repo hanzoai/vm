@@ -1515,7 +1515,7 @@ fn bench_concurrent_fsync_and_getattr_contention() {
 fn syncfs_flushes_mounted_share_and_negotiates_fuse_7_34() {
     let g = Guest::new();
 
-    // FUSE_INIT negotiates minor 34 so Linux kernel actually issues FUSE_SYNCFS.
+    // FUSE_INIT negotiates minor 39 (>= 34 for FUSE_SYNCFS, >= 39 for FUSE_DIRECT_IO_ALLOW_MMAP).
     let init_req = FuseInitIn {
         major: 7,
         minor: 39,
@@ -1524,7 +1524,17 @@ fn syncfs_flushes_mounted_share_and_negotiates_fuse_7_34() {
     };
     let init_out: FuseInitOut = parse(&g.call(FUSE_INIT, 0, &bytes(&init_req)).unwrap());
     assert_eq!(init_out.major, FUSE_KERNEL_VERSION);
-    assert_eq!(init_out.minor, 34);
+    assert_eq!(init_out.minor, 39);
+    // Short 16-byte FuseInitIn (without flags2) must not set FUSE_INIT_EXT or flags2.
+    assert_eq!(init_out.flags & FUSE_INIT_EXT, 0);
+    assert_eq!(init_out.flags2, 0);
+
+    // Extended FuseInitIn with flags2 negotiates FUSE_INIT_EXT + FUSE_DIRECT_IO_ALLOW_MMAP.
+    let mut ext_payload = bytes(&init_req);
+    ext_payload.extend_from_slice(&0xffff_ffffu32.to_ne_bytes());
+    let ext_out: FuseInitOut = parse(&g.call(FUSE_INIT, 0, &ext_payload).unwrap());
+    assert_ne!(ext_out.flags & FUSE_INIT_EXT, 0);
+    assert_eq!(ext_out.flags2, FUSE_DIRECT_IO_ALLOW_MMAP_F2);
 
     // FUSE_SYNCFS on ROOT must call host syncfs(2) and succeed (NOT return ENOSYS).
     let (id, fh) = g.create_open(ROOT, "pg_commit.wal", libc::O_RDWR).unwrap();
@@ -1679,6 +1689,7 @@ fn direct_io_mode_sets_fopen_direct_io_and_zero_cache_ttls() {
     let o_create: FuseOpenOut = parse(&out[std::mem::size_of::<FuseEntryOut>()..]);
     assert_eq!((e_create.entry_valid, e_create.attr_valid), (0, 0));
     assert_ne!(o_create.open_flags & FOPEN_DIRECT_IO, 0);
+    assert_ne!(o_create.open_flags & FOPEN_PARALLEL_DIRECT_WRITES, 0);
     g.release(o_create.fh);
 
     let open_out: FuseOpenOut = parse(
@@ -1693,6 +1704,7 @@ fn direct_io_mode_sets_fopen_direct_io_and_zero_cache_ttls() {
         .unwrap(),
     );
     assert_ne!(open_out.open_flags & FOPEN_DIRECT_IO, 0);
+    assert_ne!(open_out.open_flags & FOPEN_PARALLEL_DIRECT_WRITES, 0);
     g.release(open_out.fh);
 
     let l_out = g.entry(FUSE_LOOKUP, ROOT, &cstr("b")).unwrap();
