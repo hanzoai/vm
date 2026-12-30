@@ -674,7 +674,10 @@ struct LinuxProcessHandle {
 impl GuestProcessHandle for LinuxProcessHandle {
     #[cfg(target_os = "linux")]
     fn reopen_container_log(&self) -> Result<()> {
-        ensure!(self.try_exit_status().is_none(), "container exited");
+        ensure!(
+            matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Running),
+            "process not running"
+        );
         self.rotation.as_ref().context("no CRI writer")?.reopen()
     }
 
@@ -832,15 +835,22 @@ struct Launch {
     child: Option<std::process::Child>,
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
+    // The reaper owns the launch until wait completes. Both pipes can reach
+    // EOF while the child is still running and kubelet may still rotate.
+    log: Option<Arc<Mutex<File>>>,
 }
 
 impl Launch {
     fn spawn(
         cmd: &mut Command,
         _deadline: Option<std::time::Instant>,
+        log: Option<Arc<Mutex<File>>>,
         reserve: impl FnOnce(Arc<Mutex<Self>>) -> io::Result<()>,
     ) -> io::Result<(u32, Option<u64>)> {
-        let launch = Arc::new(Mutex::new(Self::default()));
+        let launch = Arc::new(Mutex::new(Self {
+            log,
+            ..Self::default()
+        }));
         let mut slots = launch.lock().unwrap();
         reserve(Arc::clone(&launch))?;
 
@@ -864,14 +874,17 @@ impl Launch {
         take: fn(&mut Self) -> Option<R>,
         stream: &'static str,
         path: &str,
-        log: Option<Arc<Mutex<File>>>,
     ) -> io::Result<std::thread::JoinHandle<()>> {
         let path = path.to_owned();
         std::thread::Builder::new()
             .name(format!("hc-{stream}"))
             .spawn(move || {
-                let Some(reader) = take(&mut launch.lock().unwrap()) else {
-                    return;
+                let (reader, log) = {
+                    let mut slots = launch.lock().unwrap();
+                    let Some(reader) = take(&mut slots) else {
+                        return;
+                    };
+                    (reader, slots.log.clone())
                 };
                 if let Some(file) = log {
                     pipe_to_cri_log(reader, stream, file);
@@ -1043,20 +1056,18 @@ impl LinuxSandboxInstance {
         let scope = self.scopes.attach(_id, _exec, &mut cmd)?;
         let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
-        let (pid, started) = Launch::spawn(&mut cmd, deadline, |launch| {
+        let (pid, started) = Launch::spawn(&mut cmd, deadline, cri_log_file, |launch| {
             let stdout = Launch::pump(
                 Arc::clone(&launch),
                 |s| s.stdout.take(),
                 "stdout",
                 &stdio.stdout,
-                cri_log_file.clone(),
             )?;
             let stderr = Launch::pump(
                 Arc::clone(&launch),
                 |s| s.stderr.take(),
                 "stderr",
                 &stdio.stderr,
-                cri_log_file,
             )?;
             std::thread::Builder::new()
                 .name("hc-reap".into())
@@ -1085,6 +1096,7 @@ impl LinuxSandboxInstance {
                     drop(scope);
                     let (lock, cvar) = &*exit_state_bg;
                     *lock.lock().unwrap() = exit;
+                    drop(launch);
                     cvar.notify_all();
                 })?;
             Ok(())
@@ -1309,24 +1321,17 @@ mod tests {
             // return NotFound instead of the injected reservation failure.
             let mut cmd = Command::new(tmp.path().join("missing"));
             let mut workers = Vec::new();
-            let result = Launch::spawn(&mut cmd, None, |launch| {
+            let result = Launch::spawn(&mut cmd, None, None, |launch| {
                 if ready >= 1 {
                     workers.push(Launch::pump(
                         Arc::clone(&launch),
                         |s| s.stdout.take(),
                         "stdout",
                         "",
-                        None,
                     )?);
                 }
                 if ready == 2 {
-                    workers.push(Launch::pump(
-                        launch,
-                        |s| s.stderr.take(),
-                        "stderr",
-                        "",
-                        None,
-                    )?);
+                    workers.push(Launch::pump(launch, |s| s.stderr.take(), "stderr", "")?);
                 }
                 Err(io::ErrorKind::WouldBlock.into())
             });
@@ -1354,20 +1359,18 @@ mod tests {
                 .stderr(Stdio::piped());
             let mut workers = Vec::new();
             let mut reaper = None;
-            let result = Launch::spawn(&mut cmd, None, |launch| {
+            let result = Launch::spawn(&mut cmd, None, None, |launch| {
                 workers.push(Launch::pump(
                     Arc::clone(&launch),
                     |s| s.stdout.take(),
                     "stdout",
                     out.to_str().unwrap(),
-                    None,
                 )?);
                 workers.push(Launch::pump(
                     Arc::clone(&launch),
                     |s| s.stderr.take(),
                     "stderr",
                     err.to_str().unwrap(),
-                    None,
                 )?);
                 reaper = Some(std::thread::spawn(move || {
                     let child = launch.lock().unwrap().child.take();
@@ -1420,11 +1423,26 @@ mod tests {
             assert!(contents.ends_with(" stdout F again\n"));
             assert!(fs::read_to_string(old).unwrap().ends_with(" stdout F before\n"));
         }
+        // Both drainers have reached EOF. Only the reaper still holds the launch.
+        let weak = Arc::downgrade(&writer);
+        let launch = Arc::new(Mutex::new(Launch {
+            log: Some(writer),
+            ..Launch::default()
+        }));
+        for stream in ["stdout", "stderr"] {
+            Launch::pump(Arc::clone(&launch), |_| Some(io::empty()), stream, "")
+                .unwrap()
+                .join()
+                .unwrap();
+        }
         fs::remove_file(&path).unwrap();
         process.reopen_container_log().unwrap();
         assert!(path.is_file());
         *process.exit_state.0.lock().unwrap() = GuestExit::Lost;
         assert!(process.exit_lost());
+        assert!(process.reopen_container_log().is_err());
+        drop(launch);
+        assert!(weak.upgrade().is_none());
         assert_eq!(process.wait_exit(), None);
         *process.exit_state.0.lock().unwrap() = GuestExit::Exited(0, 1);
         assert!(process.reopen_container_log().is_err());
