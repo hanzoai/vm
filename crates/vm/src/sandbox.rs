@@ -1043,7 +1043,6 @@ impl Sandbox {
             &self.base_gpu_env,
             env,
             None,
-            None,
             &mut req_frame,
         )
         .context("encoding exec request")?;
@@ -1389,7 +1388,6 @@ impl Sandbox {
             argv,
             &self.base_gpu_env,
             env,
-            None,
             cwd,
             &mut req_frame,
         )?;
