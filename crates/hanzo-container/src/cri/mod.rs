@@ -9,6 +9,7 @@ pub mod cni;
 pub mod images;
 pub mod layers;
 pub mod oci;
+pub mod oci_zap;
 mod registry;
 pub mod types;
 

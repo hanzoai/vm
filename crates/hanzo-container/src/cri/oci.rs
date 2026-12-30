@@ -36,12 +36,104 @@ fn oci_pull_concurrency() -> usize {
         .unwrap_or(DEFAULT_OCI_PULL_CONCURRENCY)
 }
 
-struct OciPullCtx<'a> {
+trait OciTransport: Sync {
+    fn fetch_json_bytes(
+        &self,
+        api_path: &str,
+        accept: &str,
+        bearer_token: &mut Option<String>,
+    ) -> Result<(Vec<u8>, String, String)>;
+
+    fn download_and_verify_blob(
+        &self,
+        api_path: &str,
+        expected_digest: &str,
+        dest_file: &Path,
+        bearer_token: &mut Option<String>,
+    ) -> Result<u64>;
+}
+
+struct HttpOciTransport<'a> {
     agent: &'a ureq::Agent,
     base_url: &'a str,
-    repository: &'a str,
     auth: Option<&'a CriAuthConfig>,
     mirror_base: Option<&'a str>,
+}
+
+impl OciTransport for HttpOciTransport<'_> {
+    fn fetch_json_bytes(
+        &self,
+        api_path: &str,
+        accept: &str,
+        bearer_token: &mut Option<String>,
+    ) -> Result<(Vec<u8>, String, String)> {
+        let url = format!("{}{api_path}", self.base_url);
+        fetch_json_bytes(
+            self.agent,
+            &url,
+            accept,
+            self.auth,
+            bearer_token,
+            self.mirror_base,
+        )
+    }
+
+    fn download_and_verify_blob(
+        &self,
+        api_path: &str,
+        expected_digest: &str,
+        dest_file: &Path,
+        bearer_token: &mut Option<String>,
+    ) -> Result<u64> {
+        let url = format!("{}{api_path}", self.base_url);
+        download_and_verify_blob(
+            self.agent,
+            &url,
+            expected_digest,
+            dest_file,
+            self.auth,
+            bearer_token,
+            self.mirror_base,
+        )
+    }
+}
+
+struct ZapOciTransport<'a> {
+    client: &'a crate::cri::oci_zap::OciZapClient,
+    auth: Option<&'a CriAuthConfig>,
+}
+
+impl OciTransport for ZapOciTransport<'_> {
+    fn fetch_json_bytes(
+        &self,
+        api_path: &str,
+        accept: &str,
+        bearer_token: &mut Option<String>,
+    ) -> Result<(Vec<u8>, String, String)> {
+        self.client
+            .fetch_json_bytes(api_path, accept, self.auth, bearer_token)
+    }
+
+    fn download_and_verify_blob(
+        &self,
+        api_path: &str,
+        expected_digest: &str,
+        dest_file: &Path,
+        bearer_token: &mut Option<String>,
+    ) -> Result<u64> {
+        self.client.download_and_verify_blob(
+            api_path,
+            expected_digest,
+            dest_file,
+            self.auth,
+            bearer_token,
+        )
+    }
+}
+
+struct OciPullCtx<'a, T: OciTransport> {
+    transport: &'a T,
+    repository: &'a str,
 }
 
 /// Accept header covering OCI Image Index, Docker Manifest List, OCI Manifest, and Docker v2 Manifest.
@@ -490,6 +582,53 @@ pub fn pull_oci_image_for_arch(
             &agent, images_dir, &parsed, &parsed.base_url(), None, auth, target_arch,
         );
     }
+
+    match crate::cri::oci_zap::plan_internal_zap_pull(&parsed.registry, &parsed.api_host)? {
+        crate::cri::oci_zap::InternalZapPlan::UseZap(zap_cfg) => {
+            match crate::cri::oci_zap::OciZapClient::connect(&zap_cfg) {
+                Ok(zap_client) => {
+                    let transport = ZapOciTransport {
+                        client: &zap_client,
+                        auth,
+                    };
+                    return pull_oci_image_with_transport(
+                        &transport,
+                        images_dir,
+                        &parsed,
+                        auth,
+                        target_arch,
+                    );
+                }
+                Err(crate::cri::oci_zap::ZapConnectError::Fatal(err)) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Pure-PQ ZAP OCI pull for '{}' failed closed",
+                            parsed.display_normalized()
+                        )
+                    });
+                }
+                Err(crate::cri::oci_zap::ZapConnectError::Unreachable(err)) => {
+                    if zap_cfg.zap_only {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Pure-PQ ZAP OCI registry unreachable for '{}' \
+                                 (HANZO_ZAP_ONLY=1 / .zt fabric forbids HTTPS fallback)",
+                                parsed.display_normalized()
+                            )
+                        });
+                    }
+                    tracing::warn!(
+                        registry = %parsed.registry,
+                        addrs = ?zap_cfg.addrs,
+                        error = %err,
+                        "internal Pure-PQ ZAP OCI endpoint unreachable, falling back to HTTPS"
+                    );
+                }
+            }
+        }
+        crate::cri::oci_zap::InternalZapPlan::UseHttps => {}
+    }
+
     let agent = build_http_agent()?;
     let upstream = parsed.base_url();
     let endpoints = resolve_registry_endpoints(&parsed)?;
@@ -535,22 +674,32 @@ fn pull_oci_image_from_endpoint(
     target_arch: &str,
 ) -> Result<PulledOciImage> {
     ensure_allowed_oci_url(base_url)?;
+    let transport = HttpOciTransport {
+        agent,
+        base_url,
+        auth,
+        mirror_base,
+    };
+    pull_oci_image_with_transport(&transport, images_dir, parsed, auth, target_arch)
+}
+
+fn pull_oci_image_with_transport<T: OciTransport>(
+    transport: &T,
+    images_dir: &Path,
+    parsed: &OciImageRef,
+    auth: Option<&CriAuthConfig>,
+    target_arch: &str,
+) -> Result<PulledOciImage> {
     let mut bearer_token = initial_bearer_token(auth);
 
-    let manifest_url = format!(
-        "{base_url}/v2/{}/manifests/{}",
+    let manifest_path = format!(
+        "/v2/{}/manifests/{}",
         parsed.repository,
         parsed.manifest_reference()
     );
-    let (mut manifest_bytes, _, content_type) = fetch_json_bytes(
-        agent,
-        &manifest_url,
-        MANIFEST_ACCEPT_HEADER,
-        auth,
-        &mut bearer_token,
-        mirror_base,
-    )
-    .with_context(|| format!("fetching OCI manifest for '{}'", parsed.display_normalized()))?;
+    let (mut manifest_bytes, _, content_type) = transport
+        .fetch_json_bytes(&manifest_path, MANIFEST_ACCEPT_HEADER, &mut bearer_token)
+        .with_context(|| format!("fetching OCI manifest for '{}'", parsed.display_normalized()))?;
 
     if let Some(ref expected) = parsed.digest {
         verify_sha256_bytes(&manifest_bytes, expected, "manifest")?;
@@ -569,19 +718,10 @@ fn pull_oci_image_from_endpoint(
                     parsed.display_normalized()
                 )
             })?;
-        let child_url = format!(
-            "{base_url}/v2/{}/manifests/{}",
-            parsed.repository, selected.digest
-        );
-        let (child_bytes, _, _) = fetch_json_bytes(
-            agent,
-            &child_url,
-            MANIFEST_ACCEPT_HEADER,
-            auth,
-            &mut bearer_token,
-            mirror_base,
-        )
-        .with_context(|| format!("fetching child manifest {}", selected.digest))?;
+        let child_path = format!("/v2/{}/manifests/{}", parsed.repository, selected.digest);
+        let (child_bytes, _, _) = transport
+            .fetch_json_bytes(&child_path, MANIFEST_ACCEPT_HEADER, &mut bearer_token)
+            .with_context(|| format!("fetching child manifest {}", selected.digest))?;
         verify_sha256_bytes(&child_bytes, &selected.digest, "child manifest")?;
         let child_digest = selected.digest.clone();
         manifest_bytes = child_bytes;
@@ -599,19 +739,14 @@ fn pull_oci_image_from_endpoint(
         "OCI manifest missing config digest"
     );
 
-    let config_url = format!(
-        "{base_url}/v2/{}/blobs/{}",
-        parsed.repository, manifest.config.digest
-    );
-    let (config_bytes, _, _) = fetch_json_bytes(
-        agent,
-        &config_url,
-        "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, */*",
-        auth,
-        &mut bearer_token,
-        mirror_base,
-    )
-    .with_context(|| format!("fetching OCI config blob {}", manifest.config.digest))?;
+    let config_path = format!("/v2/{}/blobs/{}", parsed.repository, manifest.config.digest);
+    let (config_bytes, _, _) = transport
+        .fetch_json_bytes(
+            &config_path,
+            "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, */*",
+            &mut bearer_token,
+        )
+        .with_context(|| format!("fetching OCI config blob {}", manifest.config.digest))?;
     verify_sha256_bytes(&config_bytes, &manifest.config.digest, "image config blob")?;
     let image_config = parse_oci_config_blob(&config_bytes)?;
 
@@ -639,11 +774,8 @@ fn pull_oci_image_from_endpoint(
 
     let mut total_bytes = manifest_bytes.len() as u64 + config_bytes.len() as u64;
     let pull_ctx = OciPullCtx {
-        agent,
-        base_url,
+        transport,
         repository: &parsed.repository,
-        auth,
-        mirror_base,
     };
     let unpack_result: Result<()> = (|| {
         let layer_bytes = download_and_unpack_layers(
@@ -684,8 +816,8 @@ fn pull_oci_image_from_endpoint(
 
 /// Download OCI layers with bounded concurrency (`HANZO_OCI_PULL_CONCURRENCY`, default 4,
 /// clamped `1..=8`) while unpacking them in strict OCI layer order (`0, 1, 2, ...`).
-fn download_and_unpack_layers(
-    ctx: &OciPullCtx<'_>,
+fn download_and_unpack_layers<T: OciTransport>(
+    ctx: &OciPullCtx<'_, T>,
     layers: &[OciDescriptor],
     staging_dir: &Path,
     staging_rootfs: &Path,
@@ -699,18 +831,12 @@ fn download_and_unpack_layers(
     if concurrency <= 1 {
         let mut total_bytes = 0u64;
         for (idx, layer) in layers.iter().enumerate() {
-            let blob_url = format!("{}/v2/{}/blobs/{}", ctx.base_url, ctx.repository, layer.digest);
+            let blob_path = format!("/v2/{}/blobs/{}", ctx.repository, layer.digest);
             let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
-            let layer_bytes = download_and_verify_blob(
-                ctx.agent,
-                &blob_url,
-                &layer.digest,
-                &tmp_blob,
-                ctx.auth,
-                bearer_token,
-                ctx.mirror_base,
-            )
-            .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
+            let layer_bytes = ctx
+                .transport
+                .download_and_verify_blob(&blob_path, &layer.digest, &tmp_blob, bearer_token)
+                .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
             total_bytes += layer_bytes;
 
             unpack_oci_layer(&tmp_blob, &layer.media_type, staging_rootfs)
@@ -738,19 +864,17 @@ fn download_and_unpack_layers(
                         break;
                     }
                     let layer = &layers[idx];
-                    let blob_url =
-                        format!("{}/v2/{}/blobs/{}", ctx.base_url, ctx.repository, layer.digest);
+                    let blob_path = format!("/v2/{}/blobs/{}", ctx.repository, layer.digest);
                     let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
-                    match download_and_verify_blob(
-                        ctx.agent,
-                        &blob_url,
-                        &layer.digest,
-                        &tmp_blob,
-                        ctx.auth,
-                        &mut worker_token,
-                        ctx.mirror_base,
-                    )
-                    .with_context(|| format!("downloading layer {idx} ({})", layer.digest))
+                    match ctx
+                        .transport
+                        .download_and_verify_blob(
+                            &blob_path,
+                            &layer.digest,
+                            &tmp_blob,
+                            &mut worker_token,
+                        )
+                        .with_context(|| format!("downloading layer {idx} ({})", layer.digest))
                     {
                         Ok(bytes) => {
                             if tx.send(Ok((idx, bytes))).is_err() {

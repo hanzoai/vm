@@ -189,7 +189,7 @@ pub(crate) fn initial_bearer_token(auth: Option<&CriAuthConfig>) -> Option<Strin
     None
 }
 
-fn basic_auth_header(auth: Option<&CriAuthConfig>) -> Option<String> {
+pub(crate) fn basic_auth_header(auth: Option<&CriAuthConfig>) -> Option<String> {
     let a = auth?;
     if !a.auth.trim().is_empty() {
         return Some(format!("Basic {}", a.auth.trim()));
