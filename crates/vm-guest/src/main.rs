@@ -293,9 +293,8 @@ mod guest {
 
         let c_merged = CString::new(merged.as_str()).unwrap();
         let c_oldroot = CString::new(oldroot.as_str()).unwrap();
-        let rc = unsafe {
-            libc::syscall(libc::SYS_pivot_root, c_merged.as_ptr(), c_oldroot.as_ptr())
-        };
+        let rc =
+            unsafe { libc::syscall(libc::SYS_pivot_root, c_merged.as_ptr(), c_oldroot.as_ptr()) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             let _ = unsafe { libc::umount2(c_merged.as_ptr(), libc::MNT_DETACH) };
@@ -332,6 +331,12 @@ mod guest {
 
     fn mount_filesystems() {
         mount_fs("proc", "/proc", "proc", None);
+        // Reclaim clean guest VFS/page cache promptly and bound dirty writeback
+        // so virtio-balloon free-page reporting returns unused host RAM instead
+        // of pinning duplicate host RssAnon.
+        let _ = std::fs::write("/proc/sys/vm/vfs_cache_pressure", b"200\n");
+        let _ = std::fs::write("/proc/sys/vm/dirty_background_bytes", b"16777216\n");
+        let _ = std::fs::write("/proc/sys/vm/dirty_bytes", b"67108864\n");
         mount_fs("sysfs", "/sys", "sysfs", None);
         if !std::path::Path::new("/dev/null").exists() {
             mount_fs("devtmpfs", "/dev", "devtmpfs", None);
@@ -688,6 +693,23 @@ mod guest {
                     std::io::Error::last_os_error()
                 );
             }
+            const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+            const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+            let buf_target: u64 = 2 * 1024 * 1024;
+            let _ = libc::setsockopt(
+                fd,
+                libc::AF_VSOCK,
+                SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+                (&raw const buf_target).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::AF_VSOCK,
+                SO_VM_SOCKETS_BUFFER_SIZE,
+                (&raw const buf_target).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            );
 
             let addr = SockaddrVm::new(port, libc::VMADDR_CID_ANY);
 
@@ -716,23 +738,57 @@ mod guest {
         }
     }
 
-    /// Write a ZAP1 binary frame using `writev` for a single atomic syscall.
-    /// Used by the PTY poll loop where we have a raw fd instead of a std Write.
-    fn write_frame_fd(fd: i32, msg_type: u8, payload: &[u8]) {
-        let hdr = frame::encode_header(msg_type, 0, 0, payload);
-        let iov = [
-            libc::iovec {
-                iov_base: hdr.as_ptr() as *mut libc::c_void,
-                iov_len: hdr.len(),
-            },
-            libc::iovec {
-                iov_base: payload.as_ptr() as *mut libc::c_void,
-                iov_len: payload.len(),
-            },
-        ];
-        unsafe {
-            libc::writev(fd, iov.as_ptr(), 2);
+    /// Write a complete ZAP1 binary frame to `fd` via `writev`, looping on
+    /// partial writes or `EINTR` so large 64 KiB chunks never truncate.
+    fn write_all_frame_fd(fd: i32, msg_type: u8, flags: u16, payload: &[u8]) -> bool {
+        let hdr = frame::encode_header(msg_type, flags, 0, payload);
+        let mut h: &[u8] = &hdr;
+        let mut p: &[u8] = payload;
+        while !h.is_empty() || !p.is_empty() {
+            let n = unsafe {
+                if !h.is_empty() && !p.is_empty() {
+                    let iov = [
+                        libc::iovec {
+                            iov_base: h.as_ptr() as *mut libc::c_void,
+                            iov_len: h.len(),
+                        },
+                        libc::iovec {
+                            iov_base: p.as_ptr() as *mut libc::c_void,
+                            iov_len: p.len(),
+                        },
+                    ];
+                    libc::writev(fd, iov.as_ptr(), 2)
+                } else if !h.is_empty() {
+                    libc::write(fd, h.as_ptr() as *const libc::c_void, h.len())
+                } else {
+                    libc::write(fd, p.as_ptr() as *const libc::c_void, p.len())
+                }
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if n == 0 {
+                return false;
+            }
+            let written = n as usize;
+            if written >= h.len() {
+                let rem = written - h.len();
+                h = &[];
+                p = &p[rem..];
+            } else {
+                h = &h[written..];
+            }
         }
+        true
+    }
+
+    /// Write a ZAP1 binary frame with `flags = 0`.
+    fn write_frame_fd(fd: i32, msg_type: u8, payload: &[u8]) {
+        let _ = write_all_frame_fd(fd, msg_type, 0, payload);
     }
 
     fn handle_connection(mut stream: std::net::TcpStream, place: auth::Slot) {
@@ -740,10 +796,16 @@ mod guest {
             return;
         }
         let _ = stream.set_nodelay(true);
-        let mut reader = stream.try_clone().expect("failed to clone stream");
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            stream.try_clone().expect("failed to clone stream"),
+        );
         let mut writer = stream;
+        let mut payload = Vec::with_capacity(4096);
 
-        while let Ok(Some((msg_type, payload))) = frame::read_frame(&mut reader) {
+        while let Ok(Some((msg_type, flags, _req_id))) =
+            frame::read_zap_frame_into(&mut reader, frame::MAX_FRAME, &mut payload)
+        {
             match msg_type {
                 frame::REKEY_REQ => match auth::rekeyed(&payload) {
                     Some(fresh) => {
@@ -767,6 +829,32 @@ mod guest {
                     let _ = frame::send_bin(&mut writer, frame::MOUNT_RESP, &resp);
                 }
                 frame::EXEC_REQ => {
+                    // Zero-copy fastpath for keep-alive non-stdin exec: borrows `&str`
+                    // slices straight from `&payload` with zero `Vec<String>` or `HashMap`
+                    // heap allocations, spawns zero auxiliary threads, and keeps vsock open.
+                    if (flags & frame::EXEC_FLAG_NO_STDIN) != 0 && reader.buffer().is_empty() {
+                        let view = match vm_proto::zap::ExecReqView::parse(&payload) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let msg = format!("invalid exec request: {}", e);
+                                let _ =
+                                    frame::write_frame(&mut writer, frame::ERROR, msg.as_bytes());
+                                continue;
+                            }
+                        };
+                        if view.argv_len() == 0 {
+                            let _ = frame::write_frame(&mut writer, frame::ERROR, b"empty argv");
+                            continue;
+                        }
+                        if !view.is_tty() {
+                            let raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(&writer);
+                            if !handle_piped_exec_keepalive_view(&view, raw_fd) {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+
                     let req = match ExecRequest::from_bin_bytes(&payload) {
                         Ok(r) => r,
                         Err(e) => {
@@ -791,7 +879,7 @@ mod guest {
                         return;
                     }
 
-                    // Non-TTY streaming mode: takes ownership of streams
+                    // Non-TTY streaming stdin mode: takes ownership of streams
                     handle_piped_exec(&req, reader, writer);
                     return;
                 }
@@ -991,9 +1079,6 @@ mod guest {
 
         match std::fs::write(&req.path, &data) {
             Ok(()) => {
-                unsafe {
-                    libc::sync();
-                }
                 let resp = WriteFileResponse {
                     ok: true,
                     error: None,
@@ -1425,9 +1510,192 @@ mod guest {
         }
     }
 
-    fn handle_piped_exec(
+    /// Zero-copy, zero-allocation, single-thread `poll(2)` execution path for
+    /// non-stdin `EXEC_REQ` (`EXEC_FLAG_NO_STDIN`): reads `&str` slices directly
+    /// from the wire payload (`0` `Vec<String>`, `0` `HashMap`), spawns zero
+    /// auxiliary threads, drains stdout/stderr in 64 KiB `writev` frames, emits
+    /// `EXIT_FLAG_KEEPALIVE`, and returns `true` so `handle_connection` reuses vsock.
+    fn handle_piped_exec_keepalive_view(
+        req: &vm_proto::zap::ExecReqView<'_>,
+        vsock_fd: i32,
+    ) -> bool {
+        use std::os::unix::io::AsRawFd;
+
+        let mut argv = req.argv();
+        let Some(prog) = argv.next() else {
+            return write_all_frame_fd(vsock_fd, frame::ERROR, 0, b"empty argv");
+        };
+        let mut cmd = Command::new(prog);
+        cmd.args(argv);
+        for (k, v) in req.env() {
+            cmd.env(k, v);
+        }
+        if let Some(cwd) = req.cwd() {
+            cmd.current_dir(cwd);
+        }
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("failed to spawn: {}", e);
+                return write_all_frame_fd(vsock_fd, frame::ERROR, 0, msg.as_bytes());
+            }
+        };
+
+        let child_pid = child.id() as i32;
+        let child_stdout = child.stdout.take().unwrap();
+        let child_stderr = child.stderr.take().unwrap();
+        let out_fd = child_stdout.as_raw_fd();
+        let err_fd = child_stderr.as_raw_fd();
+
+        unsafe {
+            for fd in [out_fd, err_fd] {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+        }
+
+        let mut out_open = true;
+        let mut err_open = true;
+        let mut buf = [0u8; 65536];
+
+        while out_open || err_open {
+            let mut fds = [
+                libc::pollfd {
+                    fd: vsock_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if out_open { out_fd } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if err_open { err_fd } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                unsafe { libc::kill(-child_pid, libc::SIGTERM) };
+                let _ = child.wait();
+                return false;
+            }
+
+            if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                loop {
+                    let n = unsafe {
+                        libc::read(out_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n > 0 {
+                        if !write_all_frame_fd(vsock_fd, frame::STDOUT, 0, &buf[..n as usize]) {
+                            unsafe { libc::kill(-child_pid, libc::SIGTERM) };
+                            let _ = child.wait();
+                            return false;
+                        }
+                    } else if n == 0 {
+                        out_open = false;
+                        break;
+                    } else {
+                        let e = std::io::Error::last_os_error();
+                        if e.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if e.raw_os_error() != Some(libc::EAGAIN)
+                            && e.raw_os_error() != Some(libc::EWOULDBLOCK)
+                        {
+                            out_open = false;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                loop {
+                    let n = unsafe {
+                        libc::read(err_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n > 0 {
+                        if !write_all_frame_fd(vsock_fd, frame::STDERR, 0, &buf[..n as usize]) {
+                            unsafe { libc::kill(-child_pid, libc::SIGTERM) };
+                            let _ = child.wait();
+                            return false;
+                        }
+                    } else if n == 0 {
+                        err_open = false;
+                        break;
+                    } else {
+                        let e = std::io::Error::last_os_error();
+                        if e.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if e.raw_os_error() != Some(libc::EAGAIN)
+                            && e.raw_os_error() != Some(libc::EWOULDBLOCK)
+                        {
+                            err_open = false;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                unsafe { libc::kill(-child_pid, libc::SIGTERM) };
+                let _ = child.wait();
+                return false;
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                let mut peek = [0u8; 1];
+                let n = unsafe {
+                    libc::recv(
+                        vsock_fd,
+                        peek.as_mut_ptr() as *mut libc::c_void,
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                if n == 0 {
+                    unsafe { libc::kill(-child_pid, libc::SIGTERM) };
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+
+        drop(child_stdout);
+        drop(child_stderr);
+        let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        write_all_frame_fd(
+            vsock_fd,
+            frame::EXIT,
+            frame::EXIT_FLAG_KEEPALIVE,
+            &frame::exit_payload(exit_code),
+        )
+    }
+
+    fn handle_piped_exec<R: Read + Send + 'static>(
         req: &ExecRequest,
-        vsock_reader: std::net::TcpStream,
+        vsock_reader: R,
         vsock_writer: std::net::TcpStream,
     ) {
         let mut cmd = Command::new(&req.argv[0]);
@@ -1470,12 +1738,12 @@ mod guest {
                     }
                 });
 
-                // Thread: child stdout -> STDOUT frames
+                // Thread: child stdout -> STDOUT frames (64 KiB chunks)
                 let child_stdout = child.stdout.take().unwrap();
                 let tx_stdout = tx.clone();
                 let stdout_thread = std::thread::spawn(move || {
                     let mut stdout = child_stdout;
-                    let mut buf = [0u8; 8192];
+                    let mut buf = [0u8; 65536];
                     loop {
                         match stdout.read(&mut buf) {
                             Ok(0) | Err(_) => break,
@@ -1488,12 +1756,12 @@ mod guest {
                     }
                 });
 
-                // Thread: child stderr -> STDERR frames
+                // Thread: child stderr -> STDERR frames (64 KiB chunks)
                 let child_stderr = child.stderr.take().unwrap();
                 let tx_stderr = tx.clone();
                 let stderr_thread = std::thread::spawn(move || {
                     let mut stderr = child_stderr;
-                    let mut buf = [0u8; 8192];
+                    let mut buf = [0u8; 65536];
                     loop {
                         match stderr.read(&mut buf) {
                             Ok(0) | Err(_) => break,
@@ -1534,10 +1802,6 @@ mod guest {
                 let _ = stderr_thread.join();
                 let status = child.wait().expect("failed to wait on child");
                 let exit_code = status.code().unwrap_or(-1);
-
-                unsafe {
-                    libc::sync();
-                }
 
                 let _ = tx.send((frame::EXIT, frame::exit_payload(exit_code).to_vec()));
                 drop(tx);
@@ -1809,7 +2073,7 @@ mod guest {
 
     fn pty_poll_loop(vsock_fd: i32, master_fd: i32, child_pid: libc::pid_t) {
         let mut vsock_buf: Vec<u8> = Vec::new();
-        let mut read_buf = [0u8; 4096];
+        let mut read_buf = [0u8; 65536];
 
         loop {
             let mut fds = [
@@ -1927,13 +2191,6 @@ mod guest {
         let mut status: libc::c_int = 0;
         unsafe {
             libc::waitpid(child_pid, &mut status, 0);
-        }
-
-        // Flush all filesystem writes to disk before reporting exit.
-        // Without this, data can be lost if the VM is stopped immediately
-        // after the exit code is sent (e.g. during checkpoint create).
-        unsafe {
-            libc::sync();
         }
 
         let exit_code = if libc::WIFEXITED(status) {
@@ -2074,7 +2331,9 @@ mod guest {
         match ensure_machine_id_at(std::path::Path::new("/etc/machine-id")) {
             Ok(true) => stage("machine-id initialized"),
             Ok(false) => {}
-            Err(e) => stage(&format!("warning: could not initialize /etc/machine-id: {e}")),
+            Err(e) => stage(&format!(
+                "warning: could not initialize /etc/machine-id: {e}"
+            )),
         }
     }
 
@@ -2244,7 +2503,9 @@ mod guest {
                 "root=/dev/vda ro rootfstype=squashfs hanzo.overlay=tmpfs quiet"
             ));
             assert!(wants_tmpfs_overlay("hanzo.overlay=tmpfs"));
-            assert!(!wants_tmpfs_overlay("root=/dev/vda rw rootfstype=ext4 quiet"));
+            assert!(!wants_tmpfs_overlay(
+                "root=/dev/vda rw rootfstype=ext4 quiet"
+            ));
             assert!(!wants_tmpfs_overlay("hanzo.overlay=tmpfs2"));
             assert!(!wants_tmpfs_overlay("foo=hanzo.overlay=tmpfs"));
             assert!(!wants_tmpfs_overlay("hanzo.overlay=other"));
@@ -2274,10 +2535,8 @@ mod guest {
 
         #[test]
         fn machine_id_initializes_missing_or_empty_and_preserves_valid() {
-            let path = std::env::temp_dir().join(format!(
-                "vm-guest-machine-id-{}",
-                std::process::id()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("vm-guest-machine-id-{}", std::process::id()));
             let _ = std::fs::remove_file(&path);
 
             assert!(ensure_machine_id_at(&path).unwrap());
@@ -2291,11 +2550,15 @@ mod guest {
 
             std::fs::write(&path, "").unwrap();
             assert!(ensure_machine_id_at(&path).unwrap());
-            assert!(is_valid_machine_id(&std::fs::read_to_string(&path).unwrap()));
+            assert!(is_valid_machine_id(
+                &std::fs::read_to_string(&path).unwrap()
+            ));
 
             std::fs::write(&path, "00000000000000000000000000000000\n").unwrap();
             assert!(ensure_machine_id_at(&path).unwrap());
-            assert!(is_valid_machine_id(&std::fs::read_to_string(&path).unwrap()));
+            assert!(is_valid_machine_id(
+                &std::fs::read_to_string(&path).unwrap()
+            ));
 
             let _ = std::fs::remove_file(&path);
         }
@@ -2307,6 +2570,73 @@ mod guest {
             let mut other = SockaddrVm::new(5000, auth::HOST_CID);
             other.svm_family = libc::AF_INET as libc::sa_family_t;
             assert!(!other.is_host(FULL));
+        }
+
+        #[test]
+        fn keepalive_piped_exec_streams_output_and_keeps_connection_open() {
+            let mut fds = [0i32; 2];
+            assert_eq!(
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+                0
+            );
+            let guest_fd = fds[0];
+            let host_fd = fds[1];
+
+            let handle = std::thread::spawn(move || {
+                let mut frame_buf = Vec::new();
+                let empty_env = std::collections::HashMap::new();
+                for word in ["first", "second"] {
+                    let script = format!("printf 'out-{word}'; printf 'err-{word}' >&2");
+                    let argv = ["/bin/sh", "-c", script.as_str()];
+                    vm_proto::zap::encode_vsock_exec_frame_into(
+                        frame::EXEC_FLAG_NO_STDIN,
+                        1,
+                        argv.iter().copied(),
+                        &empty_env,
+                        &empty_env,
+                        None,
+                        None,
+                        &mut frame_buf,
+                    )
+                    .unwrap();
+                    let view =
+                        vm_proto::zap::ExecReqView::parse(&frame_buf[frame::ZAP_HEADER_SIZE..])
+                            .unwrap();
+                    assert!(handle_piped_exec_keepalive_view(&view, guest_fd));
+                }
+                unsafe { libc::close(guest_fd) };
+            });
+
+            let mut host_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(host_fd) };
+            let mut payload = Vec::new();
+            for word in ["first", "second"] {
+                let mut got_out = Vec::new();
+                let mut got_err = Vec::new();
+                let keepalive_exit;
+                loop {
+                    let (mt, fl, _) = frame::read_zap_frame_into(
+                        &mut host_stream,
+                        frame::MAX_FRAME,
+                        &mut payload,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    match mt {
+                        frame::STDOUT => got_out.extend_from_slice(&payload),
+                        frame::STDERR => got_err.extend_from_slice(&payload),
+                        frame::EXIT => {
+                            assert_eq!(frame::parse_exit_code(&payload), Some(0));
+                            keepalive_exit = (fl & frame::EXIT_FLAG_KEEPALIVE) != 0;
+                            break;
+                        }
+                        other => panic!("unexpected frame 0x{other:02x}"),
+                    }
+                }
+                assert!(keepalive_exit);
+                assert_eq!(got_out, format!("out-{word}").as_bytes());
+                assert_eq!(got_err, format!("err-{word}").as_bytes());
+            }
+            handle.join().unwrap();
         }
     }
 }

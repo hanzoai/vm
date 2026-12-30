@@ -2144,6 +2144,7 @@ version = "2.2.22"
 dependencies = [
  "crc32fast",
  "serde",
+ "zap",
 ]
 
 [[package]]
@@ -2409,6 +2410,23 @@ dependencies = [
  "quote",
  "syn",
  "synstructure",
+]
+
+[[package]]
+name = "zap"
+version = "1.1.0"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+dependencies = [
+ "zapc",
+]
+
+[[package]]
+name = "zapc"
+version = "1.0.0"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+dependencies = [
+ "anyhow",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

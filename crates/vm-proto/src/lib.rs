@@ -1,10 +1,12 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 
 use frame::{BinCodec, BinReader, BinWriter};
 
-/// Pure binary ZAP1 framing for all vsock and runtime communication.
+/// Canonical Zero-Copy Application Protocol (`ZAP\0` v2) views and builders.
+pub mod zap;
+
+/// Pure binary ZAP1 framing for vsock and runtime communication.
 ///
 /// Frame format (20-byte header, matching `hanzo/node/daemon/src/ha/zap.rs`):
 /// `[b"ZAP1"][ver:u8][msg_type:u8][flags:u16 LE][len:u32 LE][req_id:u32 LE][crc32:u32 LE][payload...]`
@@ -33,18 +35,13 @@ pub use gpu::{
 
 // --- Exec protocol ---
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
-    #[serde(default)]
     pub env: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tty: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
 
@@ -80,7 +77,7 @@ pub struct PortMapping {
 }
 
 /// Sent by the host over vsock to request forwarding to a guest port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardRequest {
     pub port: u16,
 }
@@ -96,10 +93,9 @@ impl BinCodec for ForwardRequest {
 }
 
 /// Sent by the guest in response to a ForwardRequest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardResponse {
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
@@ -120,13 +116,12 @@ impl BinCodec for ForwardResponse {
 // --- Mount protocol ---
 
 /// Sent by the host over vsock to instruct the guest to mount a virtiofs device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountRequest {
     pub tag: String,
     pub guest_path: String,
     /// When true (default), guest mounts via overlay (writes go to tmpfs).
     /// When false, guest mounts VirtioFS directly (writes go to host).
-    #[serde(default = "default_true")]
     pub read_only: bool,
 }
 
@@ -147,11 +142,10 @@ impl BinCodec for MountRequest {
 }
 
 /// Sent by the guest in response to a MountRequest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountResponse {
     pub tag: String,
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -173,7 +167,7 @@ impl BinCodec for MountResponse {
 
 // --- File I/O protocol ---
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadFileRequest {
     pub path: String,
 }
@@ -188,7 +182,7 @@ impl BinCodec for ReadFileRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteFileRequest {
     pub path: String,
     pub len: u64,
@@ -208,10 +202,9 @@ impl BinCodec for WriteFileRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteFileResponse {
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -231,10 +224,9 @@ impl BinCodec for WriteFileResponse {
 
 // --- Filesystem operations protocol ---
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsOkResponse {
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -252,18 +244,16 @@ impl BinCodec for FsOkResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRequest {
     pub url: String,
     pub path: String,
     /// If true, decompress .tar.gz and extract to `path` as a directory.
-    #[serde(default)]
     pub extract: bool,
     /// When extracting, strip N leading path components from each entry,
     /// mirroring `tar --strip-components=N`. Defaults to 0 (keep paths as-is).
     /// Use `1` for releases wrapped in a single top-level directory
     /// (Node.js, Pi, etc.) so `node-v22/bin/node` becomes `bin/node`.
-    #[serde(default)]
     pub strip_components: u32,
 }
 
@@ -285,7 +275,7 @@ impl BinCodec for DownloadRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
     pub bytes_downloaded: u64,
     pub total_bytes: Option<u64>,
@@ -305,10 +295,9 @@ impl BinCodec for DownloadProgress {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MkdirRequest {
     pub path: String,
-    #[serde(default = "default_true")]
     pub recursive: bool,
 }
 
@@ -326,7 +315,7 @@ impl BinCodec for MkdirRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadDirRequest {
     pub path: String,
 }
@@ -341,10 +330,9 @@ impl BinCodec for ReadDirRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
-    #[serde(rename = "type")]
     pub entry_type: String,
     pub size: u64,
 }
@@ -365,7 +353,7 @@ impl BinCodec for DirEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadDirResponse {
     pub entries: Vec<DirEntry>,
 }
@@ -394,7 +382,7 @@ impl BinCodec for ReadDirResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatRequest {
     pub path: String,
 }
@@ -409,7 +397,7 @@ impl BinCodec for StatRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatResponse {
     pub size: u64,
     pub mode: u32,
@@ -441,10 +429,9 @@ impl BinCodec for StatResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoveRequest {
     pub path: String,
-    #[serde(default)]
     pub recursive: bool,
 }
 
@@ -464,7 +451,7 @@ impl BinCodec for RemoveRequest {
 
 /// Discard overlay changes for a file: removes it from the overlay upper dir,
 /// revealing the original host version from the lower layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscardRequest {
     /// Path relative to the overlay mount (e.g., "/workspace/src/main.rs")
     pub path: String,
@@ -480,7 +467,7 @@ impl BinCodec for DiscardRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameRequest {
     pub old_path: String,
     pub new_path: String,
@@ -500,11 +487,10 @@ impl BinCodec for RenameRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyRequest {
     pub src: String,
     pub dst: String,
-    #[serde(default)]
     pub recursive: bool,
 }
 
@@ -524,7 +510,7 @@ impl BinCodec for CopyRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChmodRequest {
     pub path: String,
     pub mode: u32,
@@ -546,10 +532,9 @@ impl BinCodec for ChmodRequest {
 
 // --- File watching protocol ---
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchRequest {
     pub path: String,
-    #[serde(default = "default_true")]
     pub recursive: bool,
 }
 
@@ -565,10 +550,6 @@ impl BinCodec for WatchRequest {
             recursive: r.bool()?,
         })
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Binary watch event kinds.
@@ -661,7 +642,10 @@ mod tests {
     #[test]
     fn all_fs_and_forward_types_roundtrip_binary() {
         let fwd = ForwardRequest { port: 8080 };
-        assert_eq!(ForwardRequest::from_bin_bytes(&fwd.to_bin_bytes()).unwrap(), fwd);
+        assert_eq!(
+            ForwardRequest::from_bin_bytes(&fwd.to_bin_bytes()).unwrap(),
+            fwd
+        );
         let fwd_r = ForwardResponse {
             status: "ok".into(),
             message: None,
@@ -689,7 +673,10 @@ mod tests {
             is_file: true,
             is_symlink: false,
         };
-        assert_eq!(StatResponse::from_bin_bytes(&st.to_bin_bytes()).unwrap(), st);
+        assert_eq!(
+            StatResponse::from_bin_bytes(&st.to_bin_bytes()).unwrap(),
+            st
+        );
         let dl = DownloadRequest {
             url: "https://example.com/a.tar.gz".into(),
             path: "/opt/a".into(),
