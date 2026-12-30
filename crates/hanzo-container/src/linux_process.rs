@@ -148,7 +148,15 @@ mkdir_0755() {
   IFS='/'
   for _seg in $_rel; do
     [ -n "$_seg" ] || continue
+    if [ "$_seg" = ".." ]; then
+      echo "hanzo-container: refusing parent traversal in target path: $_dir" >&2
+      exit 1
+    fi
     _cur="$_cur/$_seg"
+    if [ -L "$_cur" ]; then
+      echo "hanzo-container: refusing symlink component in target path: $_cur" >&2
+      exit 1
+    fi
     if [ ! -e "$_cur" ]; then
       mkdir -m 0755 "$_cur"
       chmod 0755 "$_cur" 2>/dev/null || true
@@ -235,13 +243,60 @@ while [ "$i" -lt "$NMOUNTS" ]; do
   RO="$3"
   shift 3
   TARGET="${ROOTFS}${DST}"
+  _rootfs_real="$(cd "$ROOTFS" && pwd -P)"
+  _cur="$ROOTFS"
+  _old_ifs="$IFS"
+  IFS='/'
+  for _seg in ${DST#/}; do
+    [ -n "$_seg" ] || continue
+    if [ "$_seg" = ".." ]; then
+      IFS="$_old_ifs"
+      echo "hanzo-container: refusing '..' in bind mount target: $DST" >&2
+      exit 1
+    fi
+    _cur="$_cur/$_seg"
+    if [ "$_cur" != "$TARGET" ] && [ -L "$_cur" ]; then
+      IFS="$_old_ifs"
+      echo "hanzo-container: refusing bind mount through symlink parent: $_cur" >&2
+      exit 1
+    fi
+  done
+  IFS="$_old_ifs"
   if [ -d "$SRC" ]; then
+    if [ -L "$TARGET" ]; then
+      echo "hanzo-container: refusing directory bind mount onto symlink: $TARGET" >&2
+      exit 1
+    fi
     mkdir_0755 "$TARGET"
+    if [ -d "$TARGET" ]; then
+      _target_real="$(cd "$TARGET" && pwd -P)"
+      case "$_target_real" in
+        "$_rootfs_real"|"$_rootfs_real"/*) ;;
+        *)
+          echo "hanzo-container: bind mount target escapes rootfs: $_target_real" >&2
+          exit 1
+          ;;
+      esac
+    fi
     mount --bind "$SRC" "$TARGET"
   elif [ -e "$SRC" ]; then
     mkdir_0755 "$(dirname "$TARGET")"
     if [ -L "$TARGET" ] && [ ! -e "$TARGET" ]; then
       rm -f "$TARGET"
+    fi
+    if [ -L "$TARGET" ]; then
+      echo "hanzo-container: refusing file bind mount onto symlink: $TARGET" >&2
+      exit 1
+    fi
+    if [ -d "$(dirname "$TARGET")" ]; then
+      _parent_real="$(cd "$(dirname "$TARGET")" && pwd -P)"
+      case "$_parent_real" in
+        "$_rootfs_real"|"$_rootfs_real"/*) ;;
+        *)
+          echo "hanzo-container: bind mount target parent escapes rootfs: $_parent_real" >&2
+          exit 1
+          ;;
+      esac
     fi
     if [ ! -e "$TARGET" ]; then
       : > "$TARGET"
@@ -256,8 +311,11 @@ while [ "$i" -lt "$NMOUNTS" ]; do
     mount -o remount,bind,ro,nosuid,nodev "$TARGET" || exit 1
   elif [ "$CHECKS" = 1 ]; then
     mount -o remount,bind,rw,nosuid,nodev "$TARGET" || exit 1
-  elif [ "$RO" = "1" ] && [ -e "$TARGET" ]; then
-    mount -o remount,bind,ro "$TARGET" 2>/dev/null || true
+  elif [ "$RO" = "1" ]; then
+    mount -o remount,bind,ro "$TARGET" || {
+      echo "hanzo-container: failed to remount bind target read-only: $TARGET" >&2
+      exit 1
+    }
   fi
   i=$((i + 1))
 done
@@ -1333,6 +1391,108 @@ mod tests {
         assert!(CONTAINER_BOOTSTRAP_SH.contains("__chroot-exec"));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("chmod 0755 \"$ROOTFS\""));
         assert!(CONTAINER_BOOTSTRAP_SH.contains("[ -L \"$TARGET\" ] && [ ! -e \"$TARGET\" ]"));
+        assert!(
+            !CONTAINER_BOOTSTRAP_SH.contains("remount,bind,ro \"$TARGET\" 2>/dev/null || true"),
+            "RO remount must fail closed, never swallow errors"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_rejects_symlink_bind_targets_and_fails_closed_on_ro_remount() {
+        let begin = CONTAINER_BOOTSTRAP_SH.find("i=0\nwhile").unwrap();
+        let end = CONTAINER_BOOTSTRAP_SH.find("UNSHARE_BIN=").unwrap();
+        let mount_loop = &CONTAINER_BOOTSTRAP_SH[begin..end];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        let outside = tmp.path().join("outside");
+        let src_dir = tmp.path().join("src_dir");
+        let src_file = tmp.path().join("src_file");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(&src_file, b"secret").unwrap();
+        fs::write(outside.join("existing"), b"untouched").unwrap();
+
+        // Plant symlinks inside rootfs pointing outside.
+        std::os::unix::fs::symlink(&outside, rootfs.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("existing"), rootfs.join("live_link")).unwrap();
+
+        let run_loop = |src: &Path, dst: &str, ro: &str, fail_ro: bool| {
+            let script = format!(
+                r#"
+                ROOTFS="$1"; shift
+                CHECKS=0; NMOUNTS=1; HC_BIN=/bin/echo; CTR_PATH=/bin
+                CWD=/; UID_VAL=0; GID_VAL=0; EXTRA_GIDS=-
+                mkdir_0755() {{ mkdir -p "$1"; }}
+                mount() {{
+                    if [ "$1" = --bind ]; then
+                        printf 'BIND:%s->%s\n' "$2" "$3"
+                        return 0
+                    fi
+                    if [ "$2" = "remount,bind,ro" ]; then
+                        printf 'REMOUNT_RO:%s\n' "$3"
+                        {ro_rc}
+                    fi
+                    return 0
+                }}
+                {mount_loop}
+                "#,
+                ro_rc = if fail_ro { "return 1" } else { "return 0" }
+            );
+            Command::new("sh")
+                .args(["-eu", "-c", &script, "--"])
+                .arg(&rootfs)
+                .arg(src)
+                .arg(dst)
+                .arg(ro)
+                .output()
+                .unwrap()
+        };
+
+        // 1. Directory bind mount through symlink parent fails closed before `mount --bind`.
+        let out = run_loop(&src_dir, "/escape/sub", "0", false);
+        assert!(!out.status.success(), "symlink parent dir mount must fail");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("BIND:"),
+            "must not invoke mount --bind through symlink parent"
+        );
+        assert!(!outside.join("sub").exists());
+
+        // 2. Directory bind mount directly onto symlink target fails closed.
+        let out = run_loop(&src_dir, "/escape", "0", false);
+        assert!(!out.status.success(), "symlink target dir mount must fail");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("BIND:"));
+
+        // 3. File bind mount onto live symlink pointing outside rootfs fails closed.
+        let out = run_loop(&src_file, "/live_link", "0", false);
+        assert!(!out.status.success(), "live symlink file mount must fail");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("BIND:"));
+
+        // 4. File bind mount through symlink parent fails closed.
+        let out = run_loop(&src_file, "/escape/existing", "0", false);
+        assert!(!out.status.success(), "symlink parent file mount must fail");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("BIND:"));
+
+        // 5. Read-only remount failure fails closed instead of silently remaining RW.
+        let out = run_loop(&src_dir, "/safe_ro", "1", true);
+        assert!(
+            !out.status.success(),
+            "failed RO remount must fail closed, stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("REMOUNT_RO:"));
+
+        // 6. Valid non-symlink RO bind mount succeeds when remount succeeds.
+        let out = run_loop(&src_dir, "/safe_ok", "1", false);
+        assert!(
+            out.status.success(),
+            "valid RO mount failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("REMOUNT_RO:"));
     }
 
     #[cfg(unix)]

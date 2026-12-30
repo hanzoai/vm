@@ -2,8 +2,11 @@
 //! ZipSlip protection, and container rootfs materialization.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read};
+#[cfg(not(target_os = "linux"))]
+use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -104,9 +107,398 @@ fn unpack_zstd_pure_rust(blob_path: &Path, rootfs: &Path) -> Result<()> {
     unpack_tar_reader(decoder, rootfs)
 }
 
+#[cfg(target_os = "linux")]
+mod confined {
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::io::{self, BufWriter, Read, Write};
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    use anyhow::{bail, Context, Result};
+    use rustix::fs::{
+        chownat, fchmod, fchown, linkat, mkdirat, open, openat, openat2, statat, symlinkat,
+        unlinkat, AtFlags, Gid, Mode, OFlags, RawDir, ResolveFlags, Uid,
+    };
+    use rustix::io::Errno;
+
+    use super::IO_BUF_BYTES;
+
+    const RESOLVE_CONFINED: ResolveFlags =
+        ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
+
+    pub(super) fn open_rootfs_dir(rootfs: &Path) -> Result<OwnedFd> {
+        open(
+            rootfs,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .with_context(|| format!("opening rootfs directory {}", rootfs.display()))
+    }
+
+    fn open_dir_seg(dirfd: BorrowedFd<'_>, seg: &OsStr) -> rustix::io::Result<OwnedFd> {
+        let oflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        match openat2(dirfd, seg, oflags, Mode::empty(), RESOLVE_CONFINED) {
+            Err(Errno::NOSYS) => openat(dirfd, seg, oflags | OFlags::NOFOLLOW, Mode::empty()),
+            res => res,
+        }
+    }
+
+    fn open_new_file_seg(
+        dirfd: BorrowedFd<'_>,
+        seg: &OsStr,
+        mode: Mode,
+    ) -> rustix::io::Result<OwnedFd> {
+        let oflags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        match openat2(dirfd, seg, oflags, mode, RESOLVE_CONFINED) {
+            Err(Errno::NOSYS) => openat(dirfd, seg, oflags | OFlags::NOFOLLOW, mode),
+            res => res,
+        }
+    }
+
+    fn open_readonly_file_seg(dirfd: BorrowedFd<'_>, seg: &OsStr) -> rustix::io::Result<OwnedFd> {
+        let oflags = OFlags::RDONLY | OFlags::CLOEXEC;
+        match openat2(dirfd, seg, oflags, Mode::empty(), RESOLVE_CONFINED) {
+            Err(Errno::NOSYS) => openat(dirfd, seg, oflags | OFlags::NOFOLLOW, Mode::empty()),
+            res => res,
+        }
+    }
+
+    fn check_single_segment(name: &OsStr) -> Result<()> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            bail!("invalid tar path segment '{}'", name.to_string_lossy());
+        }
+        Ok(())
+    }
+
+    /// Resolve `rel` strictly beneath `rootfs_fd`, creating missing directories as `0755`.
+    /// Fails closed if any ancestor traverses a symlink or non-directory.
+    pub(super) fn ensure_dir(rootfs_fd: BorrowedFd<'_>, rel: &Path) -> Result<OwnedFd> {
+        let mut cur = rootfs_fd
+            .try_clone_to_owned()
+            .context("cloning rootfs directory descriptor")?;
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                bail!("invalid directory component in '{}'", rel.display());
+            };
+            cur = match open_dir_seg(cur.as_fd(), seg) {
+                Ok(next) => next,
+                Err(Errno::NOENT) => {
+                    mkdirat(cur.as_fd(), seg, Mode::from_raw_mode(0o755))
+                        .map_err(io::Error::from)
+                        .with_context(|| {
+                            format!(
+                                "creating directory '{}' under '{}'",
+                                seg.to_string_lossy(),
+                                rel.display()
+                            )
+                        })?;
+                    let next = open_dir_seg(cur.as_fd(), seg)
+                        .map_err(io::Error::from)
+                        .with_context(|| {
+                            format!(
+                                "opening newly created directory '{}' under '{}'",
+                                seg.to_string_lossy(),
+                                rel.display()
+                            )
+                        })?;
+                    let _ = fchmod(next.as_fd(), Mode::from_raw_mode(0o755));
+                    next
+                }
+                Err(Errno::LOOP | Errno::NOTDIR | Errno::XDEV) => {
+                    bail!(
+                        "OCI tar entry traverses symlink or non-directory component '{}' in '{}'",
+                        seg.to_string_lossy(),
+                        rel.display()
+                    );
+                }
+                Err(err) => {
+                    return Err(io::Error::from(err)).with_context(|| {
+                        format!(
+                            "resolving directory component '{}' in '{}'",
+                            seg.to_string_lossy(),
+                            rel.display()
+                        )
+                    });
+                }
+            };
+        }
+        Ok(cur)
+    }
+
+    /// Resolve an existing directory `rel` strictly beneath `rootfs_fd`.
+    /// Returns `Ok(None)` if a component does not exist; fails closed on any symlink/escape.
+    pub(super) fn resolve_existing_dir(
+        rootfs_fd: BorrowedFd<'_>,
+        rel: &Path,
+    ) -> Result<Option<OwnedFd>> {
+        let mut cur = rootfs_fd
+            .try_clone_to_owned()
+            .context("cloning rootfs directory descriptor")?;
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                bail!("invalid directory component in '{}'", rel.display());
+            };
+            cur = match open_dir_seg(cur.as_fd(), seg) {
+                Ok(next) => next,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::LOOP | Errno::NOTDIR | Errno::XDEV) => {
+                    bail!(
+                        "OCI tar entry traverses symlink or non-directory component '{}' in '{}'",
+                        seg.to_string_lossy(),
+                        rel.display()
+                    );
+                }
+                Err(err) => {
+                    return Err(io::Error::from(err)).with_context(|| {
+                        format!(
+                            "resolving directory component '{}' in '{}'",
+                            seg.to_string_lossy(),
+                            rel.display()
+                        )
+                    });
+                }
+            };
+        }
+        Ok(Some(cur))
+    }
+
+    pub(super) fn list_dir_names(dir_fd: BorrowedFd<'_>) -> Result<Vec<OsString>> {
+        let scan_fd = openat(
+            dir_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .context("opening directory handle for listing")?;
+        let mut buf = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut iter = RawDir::new(scan_fd.as_fd(), &mut buf);
+        let mut names = Vec::new();
+        while let Some(entry_res) = iter.next() {
+            let entry = entry_res.map_err(io::Error::from)?;
+            let name_bytes = entry.file_name().to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            names.push(OsStr::from_bytes(name_bytes).to_os_string());
+        }
+        Ok(names)
+    }
+
+    /// Remove `name` under `parent_fd` without ever following symlinks.
+    pub(super) fn remove_entry(parent_fd: BorrowedFd<'_>, name: &OsStr) -> Result<()> {
+        check_single_segment(name)?;
+        let st = match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(err) => {
+                return Err(io::Error::from(err))
+                    .with_context(|| format!("stating '{}'", name.to_string_lossy()));
+            }
+        };
+        if (st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR {
+            let child_fd = open_dir_seg(parent_fd, name)
+                .map_err(io::Error::from)
+                .with_context(|| format!("opening directory '{}' for removal", name.to_string_lossy()))?;
+            for child_name in list_dir_names(child_fd.as_fd())? {
+                remove_entry(child_fd.as_fd(), &child_name)?;
+            }
+            drop(child_fd);
+            unlinkat(parent_fd, name, AtFlags::REMOVEDIR)
+                .map_err(io::Error::from)
+                .with_context(|| format!("removing directory '{}'", name.to_string_lossy()))?;
+        } else {
+            unlinkat(parent_fd, name, AtFlags::empty())
+                .map_err(io::Error::from)
+                .with_context(|| format!("unlinking '{}'", name.to_string_lossy()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn unpack_directory(
+        rootfs_fd: BorrowedFd<'_>,
+        parent_rel: &Path,
+        leaf: &OsStr,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        check_single_segment(leaf)?;
+        let parent_fd = ensure_dir(rootfs_fd, parent_rel)?;
+        match statat(parent_fd.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                if (st.st_mode as libc::mode_t & libc::S_IFMT) != libc::S_IFDIR {
+                    remove_entry(parent_fd.as_fd(), leaf)?;
+                    mkdirat(parent_fd.as_fd(), leaf, Mode::from_raw_mode(0o755))
+                        .map_err(io::Error::from)?;
+                }
+            }
+            Err(Errno::NOENT) => {
+                mkdirat(parent_fd.as_fd(), leaf, Mode::from_raw_mode(0o755))
+                    .map_err(io::Error::from)?;
+            }
+            Err(err) => return Err(io::Error::from(err).into()),
+        }
+        let dir_fd = open_dir_seg(parent_fd.as_fd(), leaf)
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening unpacked directory '{}'", leaf.to_string_lossy()))?;
+        let _ = fchown(dir_fd.as_fd(), uid.map(Uid::from_raw), gid.map(Gid::from_raw));
+        let raw_mode = mode.map(|m| (m & 0o7777) | 0o700).unwrap_or(0o755);
+        let _ = fchmod(dir_fd.as_fd(), Mode::from_raw_mode(raw_mode));
+        Ok(())
+    }
+
+    pub(super) fn unpack_regular<R: Read>(
+        rootfs_fd: BorrowedFd<'_>,
+        parent_rel: &Path,
+        leaf: &OsStr,
+        reader: &mut R,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        check_single_segment(leaf)?;
+        let parent_fd = ensure_dir(rootfs_fd, parent_rel)?;
+        remove_entry(parent_fd.as_fd(), leaf)?;
+        let fd = open_new_file_seg(parent_fd.as_fd(), leaf, Mode::from_raw_mode(0o644))
+            .map_err(io::Error::from)
+            .with_context(|| {
+                format!(
+                    "creating unpacked file '{}' in '{}'",
+                    leaf.to_string_lossy(),
+                    parent_rel.display()
+                )
+            })?;
+        let file = File::from(fd);
+        let mut bw = BufWriter::with_capacity(IO_BUF_BYTES, file);
+        io::copy(reader, &mut bw)?;
+        bw.flush()?;
+        let file = bw.into_inner().map_err(|e| e.into_error())?;
+        let _ = fchown(file.as_fd(), uid.map(Uid::from_raw), gid.map(Gid::from_raw));
+        let raw_mode = mode.map(|m| m & 0o7777).unwrap_or(0o644);
+        let _ = fchmod(file.as_fd(), Mode::from_raw_mode(raw_mode));
+        Ok(())
+    }
+
+    pub(super) fn unpack_symlink(
+        rootfs_fd: BorrowedFd<'_>,
+        parent_rel: &Path,
+        leaf: &OsStr,
+        link_target: &Path,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        check_single_segment(leaf)?;
+        let parent_fd = ensure_dir(rootfs_fd, parent_rel)?;
+        remove_entry(parent_fd.as_fd(), leaf)?;
+        symlinkat(link_target, parent_fd.as_fd(), leaf)
+            .map_err(io::Error::from)
+            .with_context(|| format!("creating symlink '{}'", leaf.to_string_lossy()))?;
+        let _ = chownat(
+            parent_fd.as_fd(),
+            leaf,
+            uid.map(Uid::from_raw),
+            gid.map(Gid::from_raw),
+            AtFlags::SYMLINK_NOFOLLOW,
+        );
+        Ok(())
+    }
+
+    pub(super) fn unpack_hardlink(
+        rootfs_fd: BorrowedFd<'_>,
+        dest_parent_rel: &Path,
+        dest_leaf: &OsStr,
+        target_rel: &Path,
+    ) -> Result<()> {
+        check_single_segment(dest_leaf)?;
+        let target_parent_rel = target_rel.parent().unwrap_or(Path::new(""));
+        let Some(target_leaf) = target_rel.file_name() else {
+            return Ok(());
+        };
+        check_single_segment(target_leaf)?;
+
+        let Some(target_parent_fd) = resolve_existing_dir(rootfs_fd, target_parent_rel)? else {
+            return Ok(());
+        };
+        let target_st = match statat(target_parent_fd.as_fd(), target_leaf, AtFlags::SYMLINK_NOFOLLOW)
+        {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(err) => return Err(io::Error::from(err).into()),
+        };
+        if (target_st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFLNK {
+            bail!(
+                "OCI tar hardlink target '{}' is a symlink (forbidden)",
+                target_rel.display()
+            );
+        }
+
+        let dest_parent_fd = ensure_dir(rootfs_fd, dest_parent_rel)?;
+        remove_entry(dest_parent_fd.as_fd(), dest_leaf)?;
+        if linkat(
+            target_parent_fd.as_fd(),
+            target_leaf,
+            dest_parent_fd.as_fd(),
+            dest_leaf,
+            AtFlags::empty(),
+        )
+        .is_err()
+        {
+            // Confined fallback copy without ever following symlinks.
+            let src_fd = open_readonly_file_seg(target_parent_fd.as_fd(), target_leaf)
+                .map_err(io::Error::from)
+                .with_context(|| {
+                    format!(
+                        "opening hardlink target '{}' for confined copy",
+                        target_rel.display()
+                    )
+                })?;
+            let mut src_file = File::from(src_fd);
+            let dst_fd = open_new_file_seg(
+                dest_parent_fd.as_fd(),
+                dest_leaf,
+                Mode::from_raw_mode(target_st.st_mode & 0o7777),
+            )
+            .map_err(io::Error::from)?;
+            let mut dst_file = File::from(dst_fd);
+            io::copy(&mut src_file, &mut dst_file)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_no_symlink_ancestors(rootfs: &Path, rel: &Path) -> Result<()> {
+    let mut cur = rootfs.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            bail!("invalid path component in '{}'", rel.display());
+        };
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "OCI tar entry traverses symlink component '{}' in '{}'",
+                    seg.to_string_lossy(),
+                    rel.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     let mut created_in_layer: HashSet<PathBuf> = HashSet::new();
+
+    #[cfg(target_os = "linux")]
+    let rootfs_fd = confined::open_rootfs_dir(rootfs)?;
 
     for entry_res in archive.entries().context("reading OCI tar layer entries")? {
         let mut entry = entry_res.context("reading OCI tar entry")?;
@@ -115,21 +507,39 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
             continue;
         };
 
-        let file_name = rel_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let Some(leaf_os) = rel_path.file_name().map(OsStr::to_os_string) else {
+            continue;
+        };
+        let file_name = leaf_os.to_str().unwrap_or("");
         let parent_rel = rel_path.parent().unwrap_or(Path::new(""));
 
         // OCI opaque directory whiteout: remove prior-layer entries in `parent_rel`.
         if file_name == ".wh..wh..opq" {
-            let target_dir = rootfs.join(parent_rel);
-            if target_dir.is_dir() {
-                for child in fs::read_dir(&target_dir)? {
-                    let child = child?;
-                    let child_rel = parent_rel.join(child.file_name());
-                    if !created_in_layer.contains(&child_rel) {
-                        remove_path_any(&child.path())?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsFd;
+                if let Some(target_dir_fd) =
+                    confined::resolve_existing_dir(rootfs_fd.as_fd(), parent_rel)?
+                {
+                    for child_name in confined::list_dir_names(target_dir_fd.as_fd())? {
+                        let child_rel = parent_rel.join(&child_name);
+                        if !created_in_layer.contains(&child_rel) {
+                            confined::remove_entry(target_dir_fd.as_fd(), &child_name)?;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                ensure_no_symlink_ancestors(rootfs, parent_rel)?;
+                let target_dir = rootfs.join(parent_rel);
+                if target_dir.is_dir() {
+                    for child in fs::read_dir(&target_dir)? {
+                        let child = child?;
+                        let child_rel = parent_rel.join(child.file_name());
+                        if !created_in_layer.contains(&child_rel) {
+                            remove_path_any(&child.path())?;
+                        }
                     }
                 }
             }
@@ -138,10 +548,27 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
 
         // OCI single-entry whiteout: `.wh.<name>` deletes `<parent>/<name>`.
         if let Some(target_name) = file_name.strip_prefix(".wh.") {
-            if !target_name.is_empty() && !target_name.contains('/') {
-                let target_path = rootfs.join(parent_rel).join(target_name);
-                if target_path.symlink_metadata().is_ok() {
-                    remove_path_any(&target_path)?;
+            if !target_name.is_empty()
+                && target_name != "."
+                && target_name != ".."
+                && !target_name.contains('/')
+            {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::fd::AsFd;
+                    if let Some(parent_fd) =
+                        confined::resolve_existing_dir(rootfs_fd.as_fd(), parent_rel)?
+                    {
+                        confined::remove_entry(parent_fd.as_fd(), OsStr::new(target_name))?;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    ensure_no_symlink_ancestors(rootfs, parent_rel)?;
+                    let target_path = rootfs.join(parent_rel).join(target_name);
+                    if target_path.symlink_metadata().is_ok() {
+                        remove_path_any(&target_path)?;
+                    }
                 }
             }
             continue;
@@ -153,94 +580,171 @@ fn unpack_tar_reader<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
             cur = cur.parent().unwrap_or(Path::new(""));
         }
 
-        let dest = rootfs.join(&rel_path);
         let entry_type = entry.header().entry_type();
         let mode = entry.header().mode().ok();
         let uid = entry.header().uid().ok().map(|u| u as u32);
         let gid = entry.header().gid().ok().map(|g| g as u32);
 
-        match entry_type {
-            tar::EntryType::Directory => {
-                if let Ok(meta) = dest.symlink_metadata() {
-                    if !meta.is_dir() {
-                        remove_path_any(&dest)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsFd;
+            match entry_type {
+                tar::EntryType::Directory => {
+                    confined::unpack_directory(
+                        rootfs_fd.as_fd(),
+                        parent_rel,
+                        &leaf_os,
+                        mode,
+                        uid,
+                        gid,
+                    )?;
+                }
+                tar::EntryType::Regular | tar::EntryType::Continuous => {
+                    confined::unpack_regular(
+                        rootfs_fd.as_fd(),
+                        parent_rel,
+                        &leaf_os,
+                        &mut entry,
+                        mode,
+                        uid,
+                        gid,
+                    )?;
+                }
+                tar::EntryType::Symlink => {
+                    if let Some(link_target) = entry.link_name()? {
+                        confined::unpack_symlink(
+                            rootfs_fd.as_fd(),
+                            parent_rel,
+                            &leaf_os,
+                            link_target.as_ref(),
+                            uid,
+                            gid,
+                        )?;
                     }
                 }
-                create_dir_all_0755(&dest, rootfs)?;
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::chown(&dest, uid, gid);
-                    if let Some(m) = mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(
-                            &dest,
-                            fs::Permissions::from_mode((m & 0o7777) | 0o700),
-                        );
+                tar::EntryType::Link => {
+                    if let Some(link_target) = entry.link_name()? {
+                        if let Some(target_rel) = sanitize_tar_rel_path(link_target.as_ref())? {
+                            confined::unpack_hardlink(
+                                rootfs_fd.as_fd(),
+                                parent_rel,
+                                &leaf_os,
+                                &target_rel,
+                            )?;
+                        }
                     }
                 }
+                tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                    tracing::debug!(
+                        path = %rel_path.display(),
+                        "skipping special device/fifo entry in unprivileged rootfs unpack"
+                    );
+                }
+                _ => {}
             }
-            tar::EntryType::Regular | tar::EntryType::Continuous => {
-                if let Some(parent) = dest.parent() {
-                    create_dir_all_0755(parent, rootfs)?;
-                }
-                if dest.symlink_metadata().is_ok() {
-                    remove_path_any(&dest)?;
-                }
-                let f = File::create(&dest)
-                    .with_context(|| format!("creating unpacked file {}", dest.display()))?;
-                let mut bw = BufWriter::with_capacity(IO_BUF_BYTES, f);
-                io::copy(&mut entry, &mut bw)?;
-                bw.flush()?;
-                drop(bw);
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::chown(&dest, uid, gid);
-                    if let Some(m) = mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(m & 0o7777));
-                    } else {
-                        set_file_0644(&dest);
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            ensure_no_symlink_ancestors(rootfs, parent_rel)?;
+            let dest = rootfs.join(&rel_path);
+            match entry_type {
+                tar::EntryType::Directory => {
+                    if let Ok(meta) = dest.symlink_metadata() {
+                        if !meta.is_dir() {
+                            remove_path_any(&dest)?;
+                        }
+                    }
+                    create_dir_all_0755(&dest, rootfs)?;
+                    #[cfg(unix)]
+                    {
+                        let _ = std::os::unix::fs::chown(&dest, uid, gid);
+                        if let Some(m) = mode {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(
+                                &dest,
+                                fs::Permissions::from_mode((m & 0o7777) | 0o700),
+                            );
+                        }
                     }
                 }
-            }
-            tar::EntryType::Symlink => {
-                if let Some(link_target) = entry.link_name()? {
+                tar::EntryType::Regular | tar::EntryType::Continuous => {
                     if let Some(parent) = dest.parent() {
                         create_dir_all_0755(parent, rootfs)?;
                     }
                     if dest.symlink_metadata().is_ok() {
                         remove_path_any(&dest)?;
                     }
+                    let f = File::create(&dest)
+                        .with_context(|| format!("creating unpacked file {}", dest.display()))?;
+                    let mut bw = BufWriter::with_capacity(IO_BUF_BYTES, f);
+                    io::copy(&mut entry, &mut bw)?;
+                    bw.flush()?;
+                    drop(bw);
                     #[cfg(unix)]
                     {
-                        std::os::unix::fs::symlink(link_target.as_ref(), &dest)?;
-                        let _ = std::os::unix::fs::lchown(&dest, uid, gid);
+                        let _ = std::os::unix::fs::chown(&dest, uid, gid);
+                        if let Some(m) = mode {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(
+                                &dest,
+                                fs::Permissions::from_mode(m & 0o7777),
+                            );
+                        } else {
+                            set_file_0644(&dest);
+                        }
                     }
                 }
-            }
-            tar::EntryType::Link => {
-                if let Some(link_target) = entry.link_name()? {
-                    if let Some(target_rel) = sanitize_tar_rel_path(link_target.as_ref())? {
-                        let target_abs = rootfs.join(target_rel);
+                tar::EntryType::Symlink => {
+                    if let Some(link_target) = entry.link_name()? {
                         if let Some(parent) = dest.parent() {
                             create_dir_all_0755(parent, rootfs)?;
                         }
                         if dest.symlink_metadata().is_ok() {
                             remove_path_any(&dest)?;
                         }
-                        if target_abs.exists() && fs::hard_link(&target_abs, &dest).is_err() {
-                            let _ = fs::copy(&target_abs, &dest);
+                        #[cfg(unix)]
+                        {
+                            std::os::unix::fs::symlink(link_target.as_ref(), &dest)?;
+                            let _ = std::os::unix::fs::lchown(&dest, uid, gid);
                         }
                     }
                 }
+                tar::EntryType::Link => {
+                    if let Some(link_target) = entry.link_name()? {
+                        if let Some(target_rel) = sanitize_tar_rel_path(link_target.as_ref())? {
+                            if let Some(tp) = target_rel.parent() {
+                                ensure_no_symlink_ancestors(rootfs, tp)?;
+                            }
+                            let target_abs = rootfs.join(&target_rel);
+                            if let Ok(meta) = target_abs.symlink_metadata() {
+                                if meta.file_type().is_symlink() {
+                                    bail!(
+                                        "OCI tar hardlink target '{}' is a symlink (forbidden)",
+                                        target_rel.display()
+                                    );
+                                }
+                                if let Some(parent) = dest.parent() {
+                                    create_dir_all_0755(parent, rootfs)?;
+                                }
+                                if dest.symlink_metadata().is_ok() {
+                                    remove_path_any(&dest)?;
+                                }
+                                if fs::hard_link(&target_abs, &dest).is_err() {
+                                    let _ = fs::copy(&target_abs, &dest);
+                                }
+                            }
+                        }
+                    }
+                }
+                tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                    tracing::debug!(
+                        path = %rel_path.display(),
+                        "skipping special device/fifo entry in unprivileged rootfs unpack"
+                    );
+                }
+                _ => {}
             }
-            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
-                tracing::debug!(
-                    path = %rel_path.display(),
-                    "skipping special device/fifo entry in unprivileged rootfs unpack"
-                );
-            }
-            _ => {}
         }
     }
     Ok(())
@@ -270,6 +774,7 @@ pub(crate) fn set_file_0644(path: &Path) {
 
 /// Create `dir` and any missing ancestors below `stop_at`, forcing `0755` on each newly created
 /// directory so inherited `umask 0027` or parent `setgid` bits cannot block non-root containers.
+#[cfg(any(test, not(target_os = "linux")))]
 fn create_dir_all_0755(dir: &Path, stop_at: &Path) -> Result<()> {
     let mut missing = Vec::new();
     let mut cur = dir;
@@ -537,6 +1042,141 @@ fn remove_path_any(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_tar_symlink_host_filesystem_escape_across_files_whiteouts_and_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"host-secret").unwrap();
+
+        let make_tar = |build: &dyn Fn(&mut tar::Builder<Vec<u8>>)| -> Vec<u8> {
+            let mut b = tar::Builder::new(Vec::new());
+            build(&mut b);
+            b.into_inner().unwrap()
+        };
+
+        let add_escape_symlink = |b: &mut tar::Builder<Vec<u8>>| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "escape", &outside).unwrap();
+        };
+
+        // 1. Symlink escape followed by regular file `escape/pwn` must fail closed.
+        {
+            let rootfs = tmp.path().join("rootfs-file");
+            fs::create_dir_all(&rootfs).unwrap();
+            let raw = make_tar(&|b| {
+                add_escape_symlink(b);
+                let data = b"pwned";
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                b.append_data(&mut h, "escape/pwn", &data[..]).unwrap();
+            });
+            let err = unpack_tar_reader(&raw[..], &rootfs).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink escape rejection, got: {err:#}"
+            );
+            assert!(!outside.join("pwn").exists(), "wrote file outside rootfs!");
+        }
+
+        // 2. Symlink escape followed by `.wh.victim.txt` whiteout must fail closed and spare host file.
+        {
+            let rootfs = tmp.path().join("rootfs-wh");
+            fs::create_dir_all(&rootfs).unwrap();
+            let raw = make_tar(&|b| {
+                add_escape_symlink(b);
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(0);
+                h.set_mode(0o644);
+                b.append_data(&mut h, "escape/.wh.victim.txt", &[][..])
+                    .unwrap();
+            });
+            assert!(unpack_tar_reader(&raw[..], &rootfs).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"host-secret");
+        }
+
+        // 3. Symlink escape followed by opaque whiteout `.wh..wh..opq` must fail closed.
+        {
+            let rootfs = tmp.path().join("rootfs-opq");
+            fs::create_dir_all(&rootfs).unwrap();
+            let raw = make_tar(&|b| {
+                add_escape_symlink(b);
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(0);
+                h.set_mode(0o644);
+                b.append_data(&mut h, "escape/.wh..wh..opq", &[][..])
+                    .unwrap();
+            });
+            assert!(unpack_tar_reader(&raw[..], &rootfs).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"host-secret");
+        }
+
+        // 4. Hardlink into escaped symlink parent (`escape/hl -> ok.txt`) must fail closed.
+        {
+            let rootfs = tmp.path().join("rootfs-hl-dst");
+            fs::create_dir_all(&rootfs).unwrap();
+            let raw = make_tar(&|b| {
+                add_escape_symlink(b);
+                let data = b"hello";
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                b.append_data(&mut h, "ok.txt", &data[..]).unwrap();
+                let mut hl = tar::Header::new_gnu();
+                hl.set_entry_type(tar::EntryType::Link);
+                hl.set_size(0);
+                b.append_link(&mut hl, "escape/hl", "ok.txt").unwrap();
+            });
+            assert!(unpack_tar_reader(&raw[..], &rootfs).is_err());
+            assert!(!outside.join("hl").exists());
+        }
+
+        // 5. Hardlink sourcing through escaped symlink (`stolen -> escape/victim.txt`) must fail closed.
+        {
+            let rootfs = tmp.path().join("rootfs-hl-src");
+            fs::create_dir_all(&rootfs).unwrap();
+            let raw = make_tar(&|b| {
+                add_escape_symlink(b);
+                let mut hl = tar::Header::new_gnu();
+                hl.set_entry_type(tar::EntryType::Link);
+                hl.set_size(0);
+                b.append_link(&mut hl, "stolen", "escape/victim.txt")
+                    .unwrap();
+            });
+            assert!(unpack_tar_reader(&raw[..], &rootfs).is_err());
+            assert!(!rootfs.join("stolen").exists());
+        }
+
+        // 6. Hardlink directly to a symlink entry (`stolen -> sym_victim`) must fail closed.
+        {
+            let rootfs = tmp.path().join("rootfs-hl-sym");
+            fs::create_dir_all(&rootfs).unwrap();
+            let raw = make_tar(&|b| {
+                let mut sh = tar::Header::new_gnu();
+                sh.set_entry_type(tar::EntryType::Symlink);
+                sh.set_size(0);
+                sh.set_mode(0o777);
+                b.append_link(&mut sh, "sym_victim", &victim).unwrap();
+                let mut hl = tar::Header::new_gnu();
+                hl.set_entry_type(tar::EntryType::Link);
+                hl.set_size(0);
+                b.append_link(&mut hl, "stolen", "sym_victim").unwrap();
+            });
+            assert!(unpack_tar_reader(&raw[..], &rootfs).is_err());
+            assert!(!rootfs.join("stolen").exists());
+        }
+    }
 
     #[test]
     fn rejects_parent_traversal_in_tar_paths() {

@@ -1413,6 +1413,17 @@ impl Sandbox {
         self.open_shell_with_cwd(argv, env, rows, cols, None)
     }
 
+    /// Open a vsock exec/shell stream with full [`ExecRequest`] isolation fields
+    /// (`uid`, `gid`, `additional_gids`, `no_new_privileges`, `rlimits`, `tty`, `cwd`).
+    pub fn open_exec_request(&self, req: &ExecRequest) -> Result<TcpStream> {
+        let stream = self.connect_vsock_single_use()?;
+        let mut writer = &stream;
+        let mut full = req.clone();
+        full.env = self.merged_env(&req.env);
+        frame::send_bin(&mut writer, frame::EXEC_REQ, &full)?;
+        Ok(stream)
+    }
+
     pub fn open_shell_with_cwd(
         &self,
         argv: &[impl AsRef<str>],
@@ -1421,20 +1432,20 @@ impl Sandbox {
         cols: u16,
         cwd: Option<&str>,
     ) -> Result<TcpStream> {
-        let stream = self.connect_vsock_single_use()?;
-        let mut writer = &stream;
-
         let req = ExecRequest {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
-            env: self.merged_env(env),
+            env: env.clone(),
             tty: Some(true),
             rows: Some(rows),
             cols: Some(cols),
             cwd: cwd.map(|s| s.to_string()),
+            uid: None,
+            gid: None,
+            additional_gids: Vec::new(),
+            no_new_privileges: false,
+            rlimits: Vec::new(),
         };
-        frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
-
-        Ok(stream)
+        self.open_exec_request(&req)
     }
 
     /// Open a vsock connection for file watching. Returns a stream that
@@ -1472,6 +1483,11 @@ impl Sandbox {
             rows: Some(rows),
             cols: Some(cols),
             cwd: None,
+            uid: None,
+            gid: None,
+            additional_gids: Vec::new(),
+            no_new_privileges: false,
+            rlimits: Vec::new(),
         };
         frame::send_bin(&mut writer, frame::EXEC_REQ, &req)?;
 

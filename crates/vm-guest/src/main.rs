@@ -1510,6 +1510,151 @@ mod guest {
         }
     }
 
+    /// Pre-parsed, async-signal-safe process isolation settings applied inside
+    /// `pre_exec` (or forked TTY child) before `exec`.
+    struct PreparedExecIsolation {
+        uid: Option<u32>,
+        gid: Option<u32>,
+        additional_gids: Vec<libc::gid_t>,
+        no_new_privileges: bool,
+        rlimits: Vec<(libc::c_int, libc::rlimit)>,
+    }
+
+    fn parse_rlimit_resource(name: &str) -> std::io::Result<libc::c_int> {
+        let res = match name {
+            "RLIMIT_AS" => libc::RLIMIT_AS,
+            "RLIMIT_CORE" => libc::RLIMIT_CORE,
+            "RLIMIT_CPU" => libc::RLIMIT_CPU,
+            "RLIMIT_DATA" => libc::RLIMIT_DATA,
+            "RLIMIT_FSIZE" => libc::RLIMIT_FSIZE,
+            "RLIMIT_LOCKS" => libc::RLIMIT_LOCKS,
+            "RLIMIT_MEMLOCK" => libc::RLIMIT_MEMLOCK,
+            "RLIMIT_MSGQUEUE" => libc::RLIMIT_MSGQUEUE,
+            "RLIMIT_NICE" => libc::RLIMIT_NICE,
+            "RLIMIT_NOFILE" => libc::RLIMIT_NOFILE,
+            "RLIMIT_NPROC" => libc::RLIMIT_NPROC,
+            "RLIMIT_RSS" => libc::RLIMIT_RSS,
+            "RLIMIT_RTPRIO" => libc::RLIMIT_RTPRIO,
+            "RLIMIT_RTTIME" => libc::RLIMIT_RTTIME,
+            "RLIMIT_SIGPENDING" => libc::RLIMIT_SIGPENDING,
+            "RLIMIT_STACK" => libc::RLIMIT_STACK,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsupported rlimit resource '{name}'"),
+                ));
+            }
+        };
+        Ok(res as libc::c_int)
+    }
+
+    impl PreparedExecIsolation {
+        fn prepare<'a>(
+            uid: Option<u32>,
+            gid: Option<u32>,
+            additional_gids: impl IntoIterator<Item = u32>,
+            no_new_privileges: bool,
+            rlimits: impl IntoIterator<Item = (&'a str, u64, u64)>,
+        ) -> std::io::Result<Self> {
+            let mut parsed_rlimits = Vec::new();
+            for (name, soft, hard) in rlimits {
+                if soft > hard {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid rlimit '{name}': soft ({soft}) > hard ({hard})"),
+                    ));
+                }
+                let resource = parse_rlimit_resource(name)?;
+                parsed_rlimits.push((
+                    resource,
+                    libc::rlimit {
+                        rlim_cur: soft as libc::rlim_t,
+                        rlim_max: hard as libc::rlim_t,
+                    },
+                ));
+            }
+            let gids: Vec<libc::gid_t> = additional_gids
+                .into_iter()
+                .map(|g| g as libc::gid_t)
+                .collect();
+            Ok(Self {
+                uid,
+                gid,
+                additional_gids: gids,
+                no_new_privileges,
+                rlimits: parsed_rlimits,
+            })
+        }
+
+        fn from_request(req: &ExecRequest) -> std::io::Result<Self> {
+            Self::prepare(
+                req.uid,
+                req.gid,
+                req.additional_gids.iter().copied(),
+                req.no_new_privileges,
+                req.rlimits
+                    .iter()
+                    .map(|r| (r.resource.as_str(), r.soft, r.hard)),
+            )
+        }
+
+        fn from_view(view: &vm_proto::zap::ExecReqView<'_>) -> std::io::Result<Self> {
+            Self::prepare(
+                view.uid(),
+                view.gid(),
+                view.additional_gids(),
+                view.no_new_privileges(),
+                view.rlimits(),
+            )
+        }
+
+        /// Enforce rlimits -> setgroups/setgid/setuid -> PR_SET_NO_NEW_PRIVS.
+        /// Async-signal-safe: allocates nothing and invokes only libc syscalls.
+        #[allow(clippy::unnecessary_cast)]
+        unsafe fn apply_in_child(&self) -> std::io::Result<()> {
+            // 1. Apply rlimits before dropping root/CAP_SYS_RESOURCE.
+            for (resource, lim) in &self.rlimits {
+                if libc::setrlimit(*resource as _, lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
+            // 2. Apply supplementary groups, primary GID, and UID in strict privilege-drop order.
+            let drop_creds = self.uid.is_some_and(|u| u != 0)
+                || self.gid.is_some_and(|g| g != 0)
+                || !self.additional_gids.is_empty();
+            if drop_creds {
+                let gptr = if self.additional_gids.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.additional_gids.as_ptr()
+                };
+                if libc::setgroups(self.additional_gids.len() as _, gptr) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(g) = self.gid {
+                    if libc::setgid(g as libc::gid_t) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(u) = self.uid {
+                    if libc::setuid(u as libc::uid_t) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+            }
+
+            // 3. Enforce PR_SET_NO_NEW_PRIVS after credential transition.
+            if self.no_new_privileges
+                && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            Ok(())
+        }
+    }
+
     /// Zero-copy, zero-allocation, single-thread `poll(2)` execution path for
     /// non-stdin `EXEC_REQ` (`EXEC_FLAG_NO_STDIN`): reads `&str` slices directly
     /// from the wire payload (`0` `Vec<String>`, `0` `HashMap`), spawns zero
@@ -1525,6 +1670,13 @@ mod guest {
         let Some(prog) = argv.next() else {
             return write_all_frame_fd(vsock_fd, frame::ERROR, 0, b"empty argv");
         };
+        let isolation = match PreparedExecIsolation::from_view(req) {
+            Ok(iso) => iso,
+            Err(e) => {
+                let msg = format!("invalid exec isolation: {e}");
+                return write_all_frame_fd(vsock_fd, frame::ERROR, 0, msg.as_bytes());
+            }
+        };
         let mut cmd = Command::new(prog);
         cmd.args(argv);
         for (k, v) in req.env() {
@@ -1538,9 +1690,9 @@ mod guest {
         cmd.stderr(Stdio::piped());
 
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 libc::setpgid(0, 0);
-                Ok(())
+                isolation.apply_in_child()
             });
         }
 
@@ -1698,6 +1850,15 @@ mod guest {
         vsock_reader: R,
         vsock_writer: std::net::TcpStream,
     ) {
+        let isolation = match PreparedExecIsolation::from_request(req) {
+            Ok(iso) => iso,
+            Err(e) => {
+                let msg = format!("invalid exec isolation: {e}");
+                let mut w = vsock_writer;
+                let _ = frame::write_frame(&mut w, frame::ERROR, msg.as_bytes());
+                return;
+            }
+        };
         let mut cmd = Command::new(&req.argv[0]);
         if req.argv.len() > 1 {
             cmd.args(&req.argv[1..]);
@@ -1715,9 +1876,9 @@ mod guest {
         // Put the child in its own process group so we can kill the
         // entire group (sh + any children) with a single signal.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 libc::setpgid(0, 0);
-                Ok(())
+                isolation.apply_in_child()
             });
         }
 
@@ -1951,6 +2112,16 @@ mod guest {
     fn handle_tty_exec(vsock_fd: i32, req: &ExecRequest) {
         use std::ffi::CString;
 
+        let isolation = match PreparedExecIsolation::from_request(req) {
+            Ok(iso) => iso,
+            Err(e) => {
+                let msg = format!("invalid exec isolation: {e}");
+                write_frame_fd(vsock_fd, frame::ERROR, msg.as_bytes());
+                unsafe { libc::close(vsock_fd) };
+                return;
+            }
+        };
+
         unsafe {
             // Set up initial winsize
             let ws = libc::winsize {
@@ -2040,6 +2211,13 @@ mod guest {
                     )
                     .unwrap();
                     libc::putenv(path.into_raw());
+                }
+
+                // Enforce rlimits, uid/gid/groups drop, and no_new_privileges before execvp.
+                if let Err(err) = isolation.apply_in_child() {
+                    let msg = format!("hanzo-vm: isolation failed: {err}\n");
+                    libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+                    libc::_exit(126);
                 }
 
                 // Build argv and exec
@@ -2637,6 +2815,95 @@ mod guest {
                 assert_eq!(got_err, format!("err-{word}").as_bytes());
             }
             handle.join().unwrap();
+        }
+
+        #[test]
+        fn exec_isolation_enforces_no_new_privileges_and_rlimits_and_rejects_bad_rlimit() {
+            // Invalid rlimit name and soft > hard must fail closed before fork.
+            assert!(PreparedExecIsolation::prepare(
+                None,
+                None,
+                [],
+                false,
+                [("RLIMIT_DOES_NOT_EXIST", 1, 1)],
+            )
+            .is_err());
+            assert!(PreparedExecIsolation::prepare(
+                None,
+                None,
+                [],
+                false,
+                [("RLIMIT_NOFILE", 512, 256)],
+            )
+            .is_err());
+
+            // End-to-end piped exec enforces PR_SET_NO_NEW_PRIVS=1 and RLIMIT_NOFILE=128 in child.
+            let mut fds = [0i32; 2];
+            assert_eq!(
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+                0
+            );
+            let guest_fd = fds[0];
+            let host_fd = fds[1];
+
+            let handle = std::thread::spawn(move || {
+                let req = ExecRequest {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "grep '^NoNewPrivs:' /proc/self/status; ulimit -n".into(),
+                    ],
+                    env: std::collections::HashMap::new(),
+                    tty: None,
+                    rows: None,
+                    cols: None,
+                    cwd: None,
+                    uid: None,
+                    gid: None,
+                    additional_gids: Vec::new(),
+                    no_new_privileges: true,
+                    rlimits: vec![vm_proto::ExecRlimit {
+                        resource: "RLIMIT_NOFILE".into(),
+                        soft: 128,
+                        hard: 128,
+                    }],
+                };
+                let bytes = req.to_bin_bytes();
+                let view = vm_proto::zap::ExecReqView::parse(&bytes).unwrap();
+                assert!(view.no_new_privileges());
+                assert_eq!(
+                    view.rlimits().collect::<Vec<_>>(),
+                    vec![("RLIMIT_NOFILE", 128, 128)]
+                );
+                assert!(handle_piped_exec_keepalive_view(&view, guest_fd));
+                unsafe { libc::close(guest_fd) };
+            });
+
+            let mut host_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(host_fd) };
+            let mut payload = Vec::new();
+            let mut out = Vec::new();
+            loop {
+                let (mt, _, _) =
+                    frame::read_zap_frame_into(&mut host_stream, frame::MAX_FRAME, &mut payload)
+                        .unwrap()
+                        .unwrap();
+                match mt {
+                    frame::STDOUT => out.extend_from_slice(&payload),
+                    frame::EXIT => {
+                        assert_eq!(frame::parse_exit_code(&payload), Some(0));
+                        break;
+                    }
+                    frame::STDERR => {}
+                    other => panic!("unexpected frame 0x{other:02x}"),
+                }
+            }
+            handle.join().unwrap();
+
+            let text = String::from_utf8(out).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "unexpected output: {text:?}");
+            assert_eq!(lines[0].trim(), "NoNewPrivs:\t1");
+            assert_eq!(lines[1].trim(), "128");
         }
     }
 }

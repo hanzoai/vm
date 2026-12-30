@@ -155,6 +155,94 @@ impl NetworkAttachmentPlan {
         Ok(())
     }
 
+    /// Open a TAP descriptor (`IFF_TAP | IFF_NO_PI`) inside the validated CNI network
+    /// namespace on a dedicated helper thread (so the caller thread's netns is never
+    /// altered). Returns `Ok(None)` when the sandbox uses loopback-only isolation
+    /// (`netns_path == None`) or when unprivileged (`EPERM`/`EACCES`) without `CAP_NET_ADMIN`.
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    pub fn open_netns_tap_fd(&self) -> Result<Option<std::os::fd::OwnedFd>> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let Some(ref netns_path) = self.netns_path else {
+            return Ok(None);
+        };
+        let tap_name = self.tap.host_tap_name.clone();
+        ensure!(
+            !tap_name.is_empty() && tap_name.len() <= MAX_IFNAME_LEN && !tap_name.contains('\0'),
+            "invalid TAP interface name '{tap_name}'"
+        );
+        self.verify_live_netns()?;
+
+        let netns = netns_path.clone();
+        let joined = std::thread::Builder::new()
+            .name("hc-netns-tap".to_string())
+            .spawn(move || -> std::io::Result<OwnedFd> {
+                const IFF_TAP: libc::c_short = 0x0002;
+                const IFF_NO_PI: libc::c_short = 0x1000;
+                const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+
+                let ns_file = std::fs::File::open(&netns)?;
+                // SAFETY: `ns_file` is a valid open descriptor to the validated netns file;
+                // `setns` runs exclusively on this short-lived worker thread.
+                if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                drop(ns_file);
+
+                // SAFETY: opening `/dev/net/tun` with CLOEXEC/NONBLOCK returns a fresh fd.
+                let raw_fd = unsafe {
+                    libc::open(
+                        c"/dev/net/tun".as_ptr(),
+                        libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    )
+                };
+                if raw_fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `raw_fd` is exclusively owned by this function.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+                // SAFETY: zeroed `ifreq` populated with bounded ASCII interface name and flags.
+                let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+                for (dst, &b) in ifr.ifr_name.iter_mut().zip(tap_name.as_bytes()) {
+                    *dst = b as libc::c_char;
+                }
+                ifr.ifr_ifru.ifru_flags = IFF_TAP | IFF_NO_PI;
+                if unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFF as _, &mut ifr) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(owned)
+            })
+            .map_err(|e| anyhow::anyhow!("spawning netns TAP opener thread: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("netns TAP opener thread panicked"))?;
+
+        match joined {
+            Ok(fd) => Ok(Some(fd)),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV)
+                ) =>
+            {
+                tracing::debug!(
+                    netns = %netns_path.display(),
+                    tap = %self.tap.host_tap_name,
+                    error = %err,
+                    "CNI netns TAP fd unavailable without privileges or /dev/net/tun; continuing without TAP fd"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(anyhow::anyhow!(
+                "opening TAP '{}' in CNI netns '{}': {}",
+                self.tap.host_tap_name,
+                netns_path.display(),
+                err
+            )),
+        }
+    }
+
     /// Produce the deterministic teardown record for resource reclaim on sandbox delete.
     pub fn teardown_plan(&self) -> NetworkTeardownPlan {
         NetworkTeardownPlan {
@@ -331,5 +419,25 @@ mod tests {
         let plan = NetworkAttachmentPlan::build("sb-loopback", true, None, 1, &policy).unwrap();
         assert_eq!(plan.netns_path, None);
         assert_eq!(plan.tap.queue_pairs, 1);
+        #[cfg(target_os = "linux")]
+        assert!(plan.open_netns_tap_fd().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_netns_tap_fd_rejects_missing_netns_and_invalid_tap_name() {
+        let policy = NetworkPolicy::default();
+        let mut plan = NetworkAttachmentPlan::build(
+            "sb-missing-netns",
+            true,
+            Some("/var/run/netns/does-not-exist-99999"),
+            1,
+            &policy,
+        )
+        .unwrap();
+        assert!(plan.open_netns_tap_fd().is_err());
+
+        plan.tap.host_tap_name = "this-tap-name-is-way-too-long".into();
+        assert!(plan.open_netns_tap_fd().is_err());
     }
 }

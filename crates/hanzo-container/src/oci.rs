@@ -26,6 +26,10 @@ pub const CRI_IMAGE_NAME: &str = "io.kubernetes.cri.image-name";
 pub const KERNEL: &str = "hanzo.ai/kernel";
 pub const KERNEL_OWN: &str = "own";
 
+/// Confidential computing annotations selecting hardware attestation requirements.
+pub const CONFIDENTIAL_WORKLOAD: &str = "hanzo.ai/confidential";
+pub const ATTESTATION_PLATFORM: &str = "hanzo.ai/attestation-platform";
+
 /// Alternative CRI-O annotation keys accepted for compatibility.
 const CRIO_CONTAINER_TYPE: &str = "io.kubernetes.cri-o.ContainerType";
 const CRIO_SANDBOX_ID: &str = "io.kubernetes.cri-o.SandboxID";
@@ -361,6 +365,15 @@ pub struct SecurityPolicy {
     /// (e.g. `/var/lib/hanzo/disks`). Empty means any non-forbidden absolute host path is allowed.
     #[serde(default)]
     pub allowed_share_roots: Vec<PathBuf>,
+    /// Require hardware confidential-computing attestation (SEV-SNP, TDX, or NVIDIA CC).
+    #[serde(default)]
+    pub require_hardware_attestation: bool,
+    /// Allowed hardware attestation platforms for confidential workloads (empty = any non-None platform).
+    #[serde(default)]
+    pub allowed_attestation_platforms: Vec<vm_measure::attest::HardwarePlatform>,
+    /// Require active PCIe/NVLink TDISP IO-TEE isolation for NVIDIA CC workloads.
+    #[serde(default)]
+    pub require_io_tee: bool,
 }
 
 impl Default for SecurityPolicy {
@@ -383,6 +396,9 @@ impl SecurityPolicy {
             max_vcpus: MAX_VCPUS,
             max_memory_mb: MAX_MEMORY_MB,
             allowed_share_roots: Vec::new(),
+            require_hardware_attestation: false,
+            allowed_attestation_platforms: Vec::new(),
+            require_io_tee: false,
         }
     }
 }
@@ -522,6 +538,59 @@ impl VmPlan {
     /// Whether the pod asked for a kernel of its own.
     pub fn own_kernel(&self) -> bool {
         self.annotations.get(KERNEL).is_some_and(|v| v == KERNEL_OWN)
+    }
+
+    /// Whether the pod requested confidential hardware-attested execution.
+    pub fn is_confidential(&self) -> bool {
+        self.annotations
+            .get(CONFIDENTIAL_WORKLOAD)
+            .is_some_and(|v| matches!(v.as_str(), "true" | "1" | "required"))
+            || self
+                .annotations
+                .get(ATTESTATION_PLATFORM)
+                .and_then(|v| vm_measure::attest::HardwarePlatform::from_label(v).ok())
+                .is_some_and(|p| p.is_confidential())
+    }
+
+    /// Build the [`vm_measure::attest::AttestationPolicy`] for this plan against
+    /// `expected_launch_digest` and the active [`SecurityPolicy`].
+    pub fn attestation_policy(
+        &self,
+        expected_launch_digest: &str,
+        policy: &SecurityPolicy,
+    ) -> Result<vm_measure::attest::AttestationPolicy> {
+        let require_confidential = policy.require_hardware_attestation || self.is_confidential();
+        let mut allowed_platforms = policy.allowed_attestation_platforms.clone();
+        if let Some(raw) = self.annotations.get(ATTESTATION_PLATFORM) {
+            let requested = vm_measure::attest::HardwarePlatform::from_label(raw)?;
+            if require_confidential && !requested.is_confidential() {
+                bail!("confidential workload cannot request attestation platform 'none'");
+            }
+            if !allowed_platforms.is_empty() && !allowed_platforms.contains(&requested) {
+                bail!(
+                    "requested attestation platform '{}' is disallowed by SecurityPolicy",
+                    requested.label()
+                );
+            }
+            allowed_platforms = vec![requested];
+        }
+        Ok(vm_measure::attest::AttestationPolicy {
+            expected_launch_digest: expected_launch_digest.to_string(),
+            require_confidential,
+            allowed_platforms,
+            require_io_tee: policy.require_io_tee,
+        })
+    }
+
+    /// Verify a hardware attestation quote against this plan's launch digest and policy.
+    pub fn verify_hardware_attestation(
+        &self,
+        quote: &vm_measure::attest::AttestationQuote,
+        expected_launch_digest: &str,
+        policy: &SecurityPolicy,
+    ) -> Result<vm_measure::attest::VerifiedAttestation> {
+        let attest_policy = self.attestation_policy(expected_launch_digest, policy)?;
+        vm_measure::attest::verify_attestation_quote(quote, &attest_policy)
     }
 
     /// Parse an OCI `config.json` (or `spec.json`) inside `bundle_dir` and translate it.
@@ -1890,5 +1959,50 @@ mod tests {
                 "expected deny for {src}"
             );
         }
+    }
+
+    #[test]
+    fn confidential_workload_verifies_nvidia_cc_quote_and_rejects_none_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_sandbox_spec();
+        spec.annotations
+            .insert(CONFIDENTIAL_WORKLOAD.into(), "true".into());
+        spec.annotations
+            .insert(ATTESTATION_PLATFORM.into(), "nvidia-cc".into());
+        let raw = serde_json::to_vec(&spec).unwrap();
+        let mut policy = SecurityPolicy::hip1146_strict();
+        policy.require_io_tee = true;
+
+        let plan = VmPlan::from_oci_spec("sb-cc-gpu", tmp.path(), &spec, &raw, &policy).unwrap();
+        assert!(plan.is_confidential());
+
+        let launch = vm_measure::Digest::of(b"launch-image-v1").hex();
+        let quote = vm_measure::attest::AttestationQuote {
+            platform: vm_measure::attest::HardwarePlatform::NvidiaCC,
+            measurement_digest: "ab".repeat(64),
+            launch_digest: launch.clone(),
+            raw_quote_hex: "ef".repeat(96),
+            nvidia_cc: Some(vm_measure::attest::NvidiaCcEvidence {
+                spdm_digest: vm_measure::Digest::of(b"spdm-gpu-0").hex(),
+                rim_digest: vm_measure::Digest::of(b"rim-hopper").hex(),
+                nras_token: Some("nras-eat-jwt".into()),
+                io_tee_active: true,
+            }),
+        };
+        let verified = plan
+            .verify_hardware_attestation(&quote, &launch, &policy)
+            .unwrap();
+        assert_eq!(
+            verified.platform,
+            vm_measure::attest::HardwarePlatform::NvidiaCC
+        );
+        assert!(verified.io_tee_verified);
+
+        // Platform::None is rejected for confidential workloads.
+        let mut unattested = quote;
+        unattested.platform = vm_measure::attest::Platform::None;
+        assert!(plan
+            .verify_hardware_attestation(&unattested, &launch, &policy)
+            .is_err());
     }
 }

@@ -464,6 +464,11 @@ struct Dir {
 }
 
 impl Dir {
+    /// Active guest<->host UID/GID translation, or `None` when no mapping is configured.
+    pub(super) fn id_translation(&self) -> Option<Owner> {
+        (self.owner.uid.count > 0 || self.owner.gid.count > 0).then_some(self.owner)
+    }
+
     /// Obtain a cloned `Arc<File>` for `fh` and release all share locks (`inodes` and `fhs`)
     /// immediately so blocking syscalls (`fsync`, `pread`, `pwrite`, `fallocate`) execute
     /// concurrently without holding the global share mutexes.

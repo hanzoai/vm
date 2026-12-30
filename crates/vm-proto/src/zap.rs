@@ -745,6 +745,7 @@ pub fn ws_read_zap_into(
 
 // --- Zero-alloc AF_VSOCK EXEC_REQ direct encoder & zero-copy guest view ---
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_vsock_exec_frame_into<'a, I>(
     flags: u16,
     req_id: u32,
@@ -842,6 +843,13 @@ pub struct ExecReqView<'a> {
     rows: Option<u16>,
     cols: Option<u16>,
     cwd: Option<&'a str>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    gids_count: usize,
+    gids_off: usize,
+    no_new_privileges: bool,
+    rlimits_count: usize,
+    rlimits_off: usize,
 }
 
 impl<'a> ExecReqView<'a> {
@@ -891,6 +899,52 @@ impl<'a> ExecReqView<'a> {
             _ => return Err(invalid("zap: invalid cwd option tag")),
         };
 
+        let (uid, gid, gids_count, gids_off, no_new_privileges, rlimits_count, rlimits_off) =
+            if off < buf.len() {
+                let uid = match read_u8_at(buf, &mut off)? {
+                    0 => None,
+                    1 => Some(read_u32_at(buf, &mut off)?),
+                    _ => return Err(invalid("zap: invalid uid option tag")),
+                };
+                let gid = match read_u8_at(buf, &mut off)? {
+                    0 => None,
+                    1 => Some(read_u32_at(buf, &mut off)?),
+                    _ => return Err(invalid("zap: invalid gid option tag")),
+                };
+                let gids_count = read_u32_at(buf, &mut off)? as usize;
+                if gids_count > (buf.len().saturating_sub(off)) / 4 {
+                    return Err(invalid("zap: truncated additional_gids count"));
+                }
+                let gids_off = off;
+                off += gids_count * 4;
+                let no_new_privileges = match read_u8_at(buf, &mut off)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("zap: invalid no_new_privileges bool")),
+                };
+                let rlimits_count = read_u32_at(buf, &mut off)? as usize;
+                if rlimits_count > (buf.len().saturating_sub(off)) / 20 {
+                    return Err(invalid("zap: truncated rlimits count"));
+                }
+                let rlimits_off = off;
+                for _ in 0..rlimits_count {
+                    let _ = read_str_at(buf, &mut off)?;
+                    let _ = read_u64_at(buf, &mut off)?;
+                    let _ = read_u64_at(buf, &mut off)?;
+                }
+                (
+                    uid,
+                    gid,
+                    gids_count,
+                    gids_off,
+                    no_new_privileges,
+                    rlimits_count,
+                    rlimits_off,
+                )
+            } else {
+                (None, None, 0, off, false, 0, off)
+            };
+
         if off != buf.len() {
             return Err(invalid("zap: trailing bytes in ExecReqView"));
         }
@@ -905,6 +959,13 @@ impl<'a> ExecReqView<'a> {
             rows,
             cols,
             cwd,
+            uid,
+            gid,
+            gids_count,
+            gids_off,
+            no_new_privileges,
+            rlimits_count,
+            rlimits_off,
         })
     }
 
@@ -931,6 +992,39 @@ impl<'a> ExecReqView<'a> {
     #[inline]
     pub fn cwd(&self) -> Option<&'a str> {
         self.cwd
+    }
+
+    #[inline]
+    pub fn uid(&self) -> Option<u32> {
+        self.uid
+    }
+
+    #[inline]
+    pub fn gid(&self) -> Option<u32> {
+        self.gid
+    }
+
+    #[inline]
+    pub fn no_new_privileges(&self) -> bool {
+        self.no_new_privileges
+    }
+
+    #[inline]
+    pub fn additional_gids(&self) -> ExecU32Iter<'a> {
+        ExecU32Iter {
+            buf: self.buf,
+            off: self.gids_off,
+            rem: self.gids_count,
+        }
+    }
+
+    #[inline]
+    pub fn rlimits(&self) -> ExecRlimitIter<'a> {
+        ExecRlimitIter {
+            buf: self.buf,
+            off: self.rlimits_off,
+            rem: self.rlimits_count,
+        }
     }
 
     #[inline]
@@ -1007,6 +1101,77 @@ impl<'a> Iterator for ExecEnvIter<'a> {
 }
 
 impl<'a> ExactSizeIterator for ExecEnvIter<'a> {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecU32Iter<'a> {
+    buf: &'a [u8],
+    off: usize,
+    rem: usize,
+}
+
+impl<'a> Iterator for ExecU32Iter<'a> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem == 0 {
+            return None;
+        }
+        self.rem -= 1;
+        read_u32_at(self.buf, &mut self.off).ok()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl<'a> ExactSizeIterator for ExecU32Iter<'a> {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecRlimitIter<'a> {
+    buf: &'a [u8],
+    off: usize,
+    rem: usize,
+}
+
+impl<'a> Iterator for ExecRlimitIter<'a> {
+    type Item = (&'a str, u64, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem == 0 {
+            return None;
+        }
+        self.rem -= 1;
+        let resource = read_str_at(self.buf, &mut self.off).ok()?;
+        let soft = read_u64_at(self.buf, &mut self.off).ok()?;
+        let hard = read_u64_at(self.buf, &mut self.off).ok()?;
+        Some((resource, soft, hard))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.rem, Some(self.rem))
+    }
+}
+
+impl<'a> ExactSizeIterator for ExecRlimitIter<'a> {}
+
+#[inline]
+fn read_u64_at(buf: &[u8], off: &mut usize) -> io::Result<u64> {
+    let Some(s) = buf.get(*off..*off + 8) else {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "zap: truncated u64",
+        ));
+    };
+    *off += 8;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
 
 #[inline]
 fn read_u8_at(buf: &[u8], off: &mut usize) -> io::Result<u8> {
@@ -1230,6 +1395,11 @@ mod tests {
             rows: None,
             cols: None,
             cwd: Some("/app".to_string()),
+            uid: None,
+            gid: None,
+            additional_gids: Vec::new(),
+            no_new_privileges: false,
+            rlimits: Vec::new(),
         };
         let mut legacy_frame = Vec::new();
         frame::send_bin_with_flags(

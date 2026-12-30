@@ -559,15 +559,102 @@ fn owner_and_mode_set_together_both_hold() {
     let was = g.getattr(id).unwrap();
     let req = FuseSetattrIn {
         valid: FATTR_MODE | FATTR_UID | FATTR_GID,
-        mode: 0o4755,
+        mode: 0o1755,
         uid: was.uid,
         gid: was.gid,
         ..Default::default()
     };
     for _ in 0..2 {
         g.call(FUSE_SETATTR, id, &bytes(&req)).unwrap();
-        assert_eq!(g.getattr(id).unwrap().mode & 0o7777, 0o4755);
+        assert_eq!(g.getattr(id).unwrap().mode & 0o7777, 0o1755);
     }
+}
+
+#[test]
+fn suid_and_sgid_bits_are_stripped_in_setattr_create_and_mknod() {
+    let g = Guest::new();
+
+    // 1. op_setattr strips S_ISUID (0o4000) and S_ISGID (0o2000) while preserving 0o1777.
+    let id = g.create(ROOT, "bin", "elf").unwrap();
+    for (requested, expected) in [
+        (0o4755u32, 0o0755u32),
+        (0o2755, 0o0755),
+        (0o6755, 0o0755),
+        (0o7755, 0o1755),
+    ] {
+        let req = FuseSetattrIn {
+            valid: FATTR_MODE,
+            mode: requested,
+            ..Default::default()
+        };
+        g.call(FUSE_SETATTR, id, &bytes(&req)).unwrap();
+        let host_mode = std::fs::metadata(g.dir.join("bin")).unwrap().mode() & 0o7777;
+        assert_eq!(
+            host_mode, expected,
+            "requested {requested:#o}, expected {expected:#o}, got {host_mode:#o}"
+        );
+    }
+
+    // 2. op_create strips S_ISUID | S_ISGID.
+    let create_req = FuseCreateIn {
+        flags: libc::O_RDWR as u32,
+        mode: 0o6755,
+        umask: 0,
+        ..Default::default()
+    };
+    let out = g
+        .call(FUSE_CREATE, ROOT, &[bytes(&create_req), cstr("created_suid")].concat())
+        .unwrap();
+    let open: FuseOpenOut = parse(&out[std::mem::size_of::<FuseEntryOut>()..]);
+    g.release(open.fh);
+    let created_mode = std::fs::metadata(g.dir.join("created_suid")).unwrap().mode() & 0o7777;
+    assert_eq!(created_mode & 0o6000, 0, "op_create retained SUID/SGID: {created_mode:#o}");
+
+    // 3. op_mknod strips S_ISUID | S_ISGID for regular files and FIFOs.
+    for (name, raw_mode) in [
+        ("mknod_reg", libc::S_IFREG | 0o6755),
+        ("mknod_fifo", libc::S_IFIFO | 0o6644),
+    ] {
+        let req = FuseMknodIn {
+            mode: raw_mode,
+            umask: 0,
+            ..Default::default()
+        };
+        g.entry(FUSE_MKNOD, ROOT, &[bytes(&req), cstr(name)].concat())
+            .unwrap();
+        let mode = std::fs::metadata(g.dir.join(name)).unwrap().mode() & 0o7777;
+        assert_eq!(mode & 0o6000, 0, "op_mknod({name}) retained SUID/SGID: {mode:#o}");
+    }
+}
+
+#[test]
+fn unmapped_fchownat_in_setattr_returns_eperm() {
+    let g = Guest::new(); // Owner::default() -> id_translation() == None
+    assert!(g.dir().id_translation().is_none());
+    let id = g.create(ROOT, "owned", "data").unwrap();
+    let was = g.getattr(id).unwrap();
+
+    // Attempting to change uid or gid without active id_translation MUST return EPERM.
+    assert_eq!(
+        setattr_owner(&g, id, FATTR_UID, was.uid.wrapping_add(1), was.gid),
+        Err(libc::EPERM)
+    );
+    assert_eq!(
+        setattr_owner(&g, id, FATTR_GID, was.uid, was.gid.wrapping_add(1)),
+        Err(libc::EPERM)
+    );
+    assert_eq!(
+        setattr_owner(
+            &g,
+            id,
+            FATTR_UID | FATTR_GID,
+            was.uid.wrapping_add(1),
+            was.gid.wrapping_add(1),
+        ),
+        Err(libc::EPERM)
+    );
+    // Idempotent no-op chown to existing owner still succeeds.
+    setattr_owner(&g, id, FATTR_UID | FATTR_GID, was.uid, was.gid).unwrap();
 }
 
 #[test]

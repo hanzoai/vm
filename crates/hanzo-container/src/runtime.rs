@@ -121,7 +121,7 @@ pub struct CheckpointParams {
     /// Tenant / owner identity cryptographically bound into AES-256-GCM AAD.
     #[serde(default = "default_owner")]
     pub owner: String,
-    /// Optional sealing key (passphrase or 64-hex); falls back to `HANZO_VM_SEAL_KEY` or ephemeral dev key.
+    /// Optional sealing key (passphrase or 64-hex); falls back to `HANZO_VM_SEAL_KEY` or `VM_SEAL_KEY`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealing_key: Option<String>,
     /// Whether to attempt full live memory snapshot (native KVM `vm-linux`) vs disk-only checkpoint.
@@ -350,6 +350,35 @@ impl NativeVmHypervisor {
 struct NativeVmInstance {
     sandbox: Arc<Sandbox>,
     next_pid: Arc<AtomicU32>,
+    #[cfg(target_os = "linux")]
+    _tap_fd: Option<std::os::fd::OwnedFd>,
+}
+
+/// Build the vsock [`vm_proto::ExecRequest`] from a validated [`ProcessPlan`],
+/// propagating guest UID/GID/supplementary groups, `no_new_privileges`, and `rlimits`.
+fn build_guest_exec_request(process: &ProcessPlan, stdio: &StdioSpec) -> vm_proto::ExecRequest {
+    let is_tty = process.terminal || stdio.terminal;
+    vm_proto::ExecRequest {
+        argv: process.args.clone(),
+        env: process.env.clone(),
+        tty: is_tty.then_some(true),
+        rows: is_tty.then_some(24),
+        cols: is_tty.then_some(80),
+        cwd: (!process.cwd.is_empty()).then(|| process.cwd.clone()),
+        uid: Some(process.user.uid),
+        gid: Some(process.user.gid),
+        additional_gids: process.user.additional_gids.clone(),
+        no_new_privileges: process.no_new_privileges,
+        rlimits: process
+            .rlimits
+            .iter()
+            .map(|r| vm_proto::ExecRlimit {
+                resource: r.rlimit_type.clone(),
+                soft: r.soft,
+                hard: r.hard,
+            })
+            .collect(),
+    }
 }
 
 type SharedExitState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
@@ -460,18 +489,8 @@ impl MicroVmInstance for NativeVmInstance {
     ) -> Result<Arc<dyn GuestProcessHandle>> {
         ensure!(!crate::checks::requested(process), "this adapter cannot enforce private checks mounts");
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        let stream = if process.terminal || stdio.terminal {
-            self.sandbox.open_shell_with_cwd(
-                &process.args,
-                &process.env,
-                24,
-                80,
-                Some(&process.cwd),
-            )?
-        } else {
-            self.sandbox
-                .open_exec(&process.args, &process.env, Some(&process.cwd))?
-        };
+        let req = build_guest_exec_request(process, stdio);
+        let stream = self.sandbox.open_exec_request(&req)?;
         let _ = stream.set_nodelay(true);
 
         let writer = stream.try_clone().context("cloning vsock writer stream")?;
@@ -561,20 +580,35 @@ impl SandboxHypervisor for NativeVmHypervisor {
         assets: &VmAssets,
         restore_snapshot_dir: Option<&Path>,
     ) -> Result<Arc<dyn MicroVmInstance>> {
+        #[cfg(target_os = "linux")]
+        let tap_fd = if let Some(ref net) = plan.network {
+            net.verify_live_netns()?;
+            net.open_netns_tap_fd()?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
         if let Some(ref net) = plan.network {
             net.verify_live_netns()?;
         }
 
+        #[cfg(target_os = "linux")]
+        let network_fd = tap_fd.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+        #[cfg(not(target_os = "linux"))]
+        let network_fd: Option<i32> = None;
+
         let sandbox = if let Some(snap_dir) = restore_snapshot_dir {
             Sandbox::from_snapshot(snap_dir)?
         } else {
-            plan.to_vm_config_builder(assets, None)?.build()?
+            plan.to_vm_config_builder(assets, network_fd)?.build()?
         };
 
         let base = self.next_pid.fetch_add(100, Ordering::Relaxed);
         Ok(Arc::new(NativeVmInstance {
             sandbox: Arc::new(sandbox),
             next_pid: Arc::new(AtomicU32::new(base + 1)),
+            #[cfg(target_os = "linux")]
+            _tap_fd: tap_fd,
         }))
     }
 }
@@ -2295,10 +2329,16 @@ fn resolve_sealing_key(override_key: Option<&str>) -> Result<SealingKey> {
     if let Some(raw) = override_key {
         return SealingKey::from_passphrase_or_hex(raw);
     }
-    if let Ok(key) = SealingKey::from_env() {
-        return Ok(key);
+    if let Ok(raw) = std::env::var("HANZO_VM_SEAL_KEY") {
+        return SealingKey::from_passphrase_or_hex(&raw);
     }
-    SealingKey::from_passphrase_or_hex("hanzo-container-local-dev-seal-key-v1")
+    if let Ok(raw) = std::env::var("VM_SEAL_KEY") {
+        return SealingKey::from_passphrase_or_hex(&raw);
+    }
+    bail!(
+        "checkpoint sealing key not configured: set HANZO_VM_SEAL_KEY or VM_SEAL_KEY, \
+         or supply an explicit sealing_key"
+    )
 }
 
 #[inline]
@@ -2886,5 +2926,89 @@ mod tests {
         }
         slow_handle.join().unwrap();
         assert_eq!(rt.state("sb-slow", "").unwrap().status, TaskStatus::Running);
+    }
+
+    static SEAL_KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn resolve_sealing_key_fails_closed_when_unset_and_accepts_explicit_or_env() {
+        let _guard = SEAL_KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_hanzo = std::env::var("HANZO_VM_SEAL_KEY").ok();
+        let saved_vm = std::env::var("VM_SEAL_KEY").ok();
+        std::env::remove_var("HANZO_VM_SEAL_KEY");
+        std::env::remove_var("VM_SEAL_KEY");
+
+        // Unset must fail closed (no hardcoded dev key fallback).
+        let err = resolve_sealing_key(None)
+            .err()
+            .expect("resolve_sealing_key(None) must fail closed when unset");
+        assert!(
+            err.to_string().contains("HANZO_VM_SEAL_KEY"),
+            "expected clear seal key error, got: {err}"
+        );
+
+        // Explicit key succeeds even with env unset.
+        assert!(resolve_sealing_key(Some("explicit-test-key")).is_ok());
+
+        // VM_SEAL_KEY fallback works when set.
+        std::env::set_var("VM_SEAL_KEY", "vm-seal-env-key");
+        assert!(resolve_sealing_key(None).is_ok());
+
+        // HANZO_VM_SEAL_KEY takes precedence.
+        std::env::set_var("HANZO_VM_SEAL_KEY", "hanzo-seal-env-key");
+        assert!(resolve_sealing_key(None).is_ok());
+
+        // Empty HANZO_VM_SEAL_KEY fails closed.
+        std::env::set_var("HANZO_VM_SEAL_KEY", "   ");
+        assert!(resolve_sealing_key(None).is_err());
+
+        // Restore caller environment cleanly.
+        match saved_hanzo {
+            Some(v) => std::env::set_var("HANZO_VM_SEAL_KEY", v),
+            None => std::env::remove_var("HANZO_VM_SEAL_KEY"),
+        }
+        match saved_vm {
+            Some(v) => std::env::set_var("VM_SEAL_KEY", v),
+            None => std::env::remove_var("VM_SEAL_KEY"),
+        }
+    }
+
+    #[test]
+    fn guest_exec_request_propagates_uid_gid_groups_no_new_privs_and_rlimits() {
+        let process = ProcessPlan {
+            args: vec!["/bin/app".into(), "--run".into()],
+            env: HashMap::from([("A".into(), "1".into())]),
+            cwd: "/work".into(),
+            user: crate::oci::OciUser {
+                uid: 1000,
+                gid: 2000,
+                additional_gids: vec![44, 995],
+            },
+            no_new_privileges: true,
+            rlimits: vec![crate::oci::OciRlimit {
+                rlimit_type: "RLIMIT_NOFILE".into(),
+                soft: 1024,
+                hard: 4096,
+            }],
+            terminal: false,
+            seccomp: crate::oci::SeccompMode::RuntimeDefault,
+            rootfs: None,
+            readonly_rootfs: true,
+            mounts: Vec::new(),
+        };
+        let req = build_guest_exec_request(&process, &StdioSpec::default());
+        assert_eq!(req.uid, Some(1000));
+        assert_eq!(req.gid, Some(2000));
+        assert_eq!(req.additional_gids, vec![44, 995]);
+        assert!(req.no_new_privileges);
+        assert_eq!(
+            req.rlimits,
+            vec![vm_proto::ExecRlimit {
+                resource: "RLIMIT_NOFILE".into(),
+                soft: 1024,
+                hard: 4096,
+            }]
+        );
+        assert!(req.has_isolation());
     }
 }

@@ -27,6 +27,11 @@ impl Range {
     pub fn to_guest(self, id: u32) -> u32 {
         shift(id, self.host, self.guest, self.count)
     }
+
+    /// Whether `id` falls within the mapped guest range `guest..guest + count`.
+    pub fn contains_guest(self, id: u32) -> bool {
+        id.checked_sub(self.guest).is_some_and(|off| off < self.count)
+    }
 }
 
 fn shift(id: u32, from: u32, to: u32, count: u32) -> u32 {

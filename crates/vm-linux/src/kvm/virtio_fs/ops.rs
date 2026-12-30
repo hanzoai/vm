@@ -12,6 +12,9 @@ use super::inodes::{at, check, handle_path, os, own, reopen, InodeTable};
 use super::wire::*;
 use super::{Dir, RequestReader, ResponseWriter};
 
+/// Permission bitmask preserving sticky + rwx bits while stripping `S_ISUID | S_ISGID` (`0o6000`).
+const SAFE_MODE_MASK: u32 = 0o1777;
+
 /// Open flags that belong to the guest's own open call. Replies go through a buffer that
 /// is not aligned, so `O_DIRECT` cannot be passed on.
 const GUEST_ONLY: i32 =
@@ -277,6 +280,14 @@ impl Dir {
             now.gid()
         };
         if (uid, gid) != (now.uid(), now.gid()) {
+            let Some(mapped) = self.id_translation() else {
+                return Err(os(libc::EPERM));
+            };
+            let uid_ok = !has(FATTR_UID) || uid == now.uid() || mapped.uid.contains_guest(req.uid);
+            let gid_ok = !has(FATTR_GID) || gid == now.gid() || mapped.gid.contains_guest(req.gid);
+            if !uid_ok || !gid_ok {
+                return Err(os(libc::EPERM));
+            }
             check(unsafe {
                 libc::fchownat(
                     node.as_raw_fd(),
@@ -287,8 +298,11 @@ impl Dir {
                 )
             })?;
         }
-        if has(FATTR_MODE) && req.mode & 0o7777 != node.metadata()?.mode() & 0o7777 {
-            check(unsafe { libc::chmod(path.as_ptr(), req.mode & 0o7777) })?;
+        if has(FATTR_MODE) {
+            let mode = req.mode & SAFE_MODE_MASK;
+            if mode != node.metadata()?.mode() & 0o7777 {
+                check(unsafe { libc::chmod(path.as_ptr(), mode) })?;
+            }
         }
         if has(FATTR_SIZE) {
             let size = req.size as libc::off_t;
@@ -392,11 +406,13 @@ impl Dir {
     ) -> Result<u32> {
         let req: FuseMknodIn = take(reader)?;
         let name = take_name(reader)?;
-        match req.mode as libc::mode_t & libc::S_IFMT {
+        let ftype = req.mode as libc::mode_t & libc::S_IFMT;
+        match ftype {
             0 | libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK => {}
             _ => return Err(os(libc::EPERM)),
         }
-        let mode = (req.mode & !req.umask) as libc::mode_t;
+        let perms = ((req.mode & !req.umask) & SAFE_MODE_MASK) as libc::mode_t;
+        let mode = ftype | perms;
         self.make(parent, &name, writer, |dir| unsafe {
             libc::mknodat(dir, name.as_ptr(), mode, 0)
         })
@@ -410,7 +426,7 @@ impl Dir {
     ) -> Result<u32> {
         let req: FuseMkdirIn = take(reader)?;
         let name = take_name(reader)?;
-        let mode = (req.mode & !req.umask) as libc::mode_t;
+        let mode = ((req.mode & !req.umask) & SAFE_MODE_MASK) as libc::mode_t;
         self.make(parent, &name, writer, |dir| unsafe {
             libc::mkdirat(dir, name.as_ptr(), mode)
         })
@@ -626,7 +642,7 @@ impl Dir {
                 dir.as_raw_fd(),
                 name.as_ptr(),
                 (req.flags as i32 & !GUEST_ONLY) | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                (req.mode & !req.umask) as libc::mode_t,
+                ((req.mode & !req.umask) & SAFE_MODE_MASK) as libc::mode_t,
             )
         });
         let file = match made {

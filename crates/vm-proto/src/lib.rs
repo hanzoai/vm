@@ -36,6 +36,13 @@ pub use gpu::{
 // --- Exec protocol ---
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRlimit {
+    pub resource: String,
+    pub soft: u64,
+    pub hard: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
     pub env: HashMap<String, String>,
@@ -43,6 +50,22 @@ pub struct ExecRequest {
     pub rows: Option<u16>,
     pub cols: Option<u16>,
     pub cwd: Option<String>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub additional_gids: Vec<u32>,
+    pub no_new_privileges: bool,
+    pub rlimits: Vec<ExecRlimit>,
+}
+
+impl ExecRequest {
+    /// True when any process-isolation field (uid/gid/groups/no_new_privileges/rlimits) is set.
+    pub fn has_isolation(&self) -> bool {
+        self.uid.is_some()
+            || self.gid.is_some()
+            || !self.additional_gids.is_empty()
+            || self.no_new_privileges
+            || !self.rlimits.is_empty()
+    }
 }
 
 impl BinCodec for ExecRequest {
@@ -53,16 +76,79 @@ impl BinCodec for ExecRequest {
         w.opt_u16(self.rows);
         w.opt_u16(self.cols);
         w.opt_str(self.cwd.as_deref());
+        if self.has_isolation() {
+            w.opt_u32(self.uid);
+            w.opt_u32(self.gid);
+            w.u32(self.additional_gids.len() as u32);
+            for &g in &self.additional_gids {
+                w.u32(g);
+            }
+            w.bool(self.no_new_privileges);
+            w.u32(self.rlimits.len() as u32);
+            for rl in &self.rlimits {
+                w.str(&rl.resource);
+                w.u64(rl.soft);
+                w.u64(rl.hard);
+            }
+        }
     }
 
     fn decode_bin(r: &mut BinReader<'_>) -> io::Result<Self> {
+        let argv = r.vec_str()?;
+        let env = r.map_str()?;
+        let tty = r.opt_bool()?;
+        let rows = r.opt_u16()?;
+        let cols = r.opt_u16()?;
+        let cwd = r.opt_str()?;
+        let (uid, gid, additional_gids, no_new_privileges, rlimits) = if r.remaining() > 0 {
+            let uid = r.opt_u32()?;
+            let gid = r.opt_u32()?;
+            let gid_count = r.u32()? as usize;
+            if gid_count > r.remaining() / 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "zap: truncated ExecRequest additional_gids",
+                ));
+            }
+            let mut additional_gids = Vec::with_capacity(gid_count);
+            for _ in 0..gid_count {
+                additional_gids.push(r.u32()?);
+            }
+            let no_new_privileges = r.bool()?;
+            let rl_count = r.u32()? as usize;
+            if rl_count > r.remaining() / 20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "zap: truncated ExecRequest rlimits",
+                ));
+            }
+            let mut rlimits = Vec::with_capacity(rl_count);
+            for _ in 0..rl_count {
+                let resource = r.str()?;
+                let soft = r.u64()?;
+                let hard = r.u64()?;
+                rlimits.push(ExecRlimit {
+                    resource,
+                    soft,
+                    hard,
+                });
+            }
+            (uid, gid, additional_gids, no_new_privileges, rlimits)
+        } else {
+            (None, None, Vec::new(), false, Vec::new())
+        };
         Ok(Self {
-            argv: r.vec_str()?,
-            env: r.map_str()?,
-            tty: r.opt_bool()?,
-            rows: r.opt_u16()?,
-            cols: r.opt_u16()?,
-            cwd: r.opt_str()?,
+            argv,
+            env,
+            tty,
+            rows,
+            cols,
+            cwd,
+            uid,
+            gid,
+            additional_gids,
+            no_new_privileges,
+            rlimits,
         })
     }
 }
@@ -624,6 +710,15 @@ mod tests {
             rows: Some(24),
             cols: Some(80),
             cwd: Some("/workspace".into()),
+            uid: Some(1000),
+            gid: Some(1000),
+            additional_gids: vec![44, 100],
+            no_new_privileges: true,
+            rlimits: vec![ExecRlimit {
+                resource: "RLIMIT_NOFILE".into(),
+                soft: 4096,
+                hard: 8192,
+            }],
         };
         let req_b = ExecRequest {
             argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
@@ -632,6 +727,15 @@ mod tests {
             rows: Some(24),
             cols: Some(80),
             cwd: Some("/workspace".into()),
+            uid: Some(1000),
+            gid: Some(1000),
+            additional_gids: vec![44, 100],
+            no_new_privileges: true,
+            rlimits: vec![ExecRlimit {
+                resource: "RLIMIT_NOFILE".into(),
+                soft: 4096,
+                hard: 8192,
+            }],
         };
         let ba = req_a.to_bin_bytes();
         let bb = req_b.to_bin_bytes();

@@ -464,6 +464,11 @@ mod tests {
                 rows: None,
                 cols: None,
                 cwd: None,
+                uid: None,
+                gid: None,
+                additional_gids: Vec::new(),
+                no_new_privileges: false,
+                rlimits: Vec::new(),
             };
             frame::send_bin(s, frame::EXEC_REQ, &req)?;
             match frame::read_frame(s) {
