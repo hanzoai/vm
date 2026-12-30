@@ -34,7 +34,7 @@ type PauseState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
 // Keep the directory pinned so a later path substitution cannot redirect a
 // reopen. The RPC supplies only a container ID, never a path.
 #[cfg(target_os = "linux")]
-struct LogRotation {
+pub(crate) struct LogRotation {
     parent: File,
     path: PathBuf,
     writer: std::sync::Weak<Mutex<File>>,
@@ -42,14 +42,31 @@ struct LogRotation {
 
 #[cfg(target_os = "linux")]
 impl LogRotation {
-    fn open(path: &Path) -> Result<(Self, Arc<Mutex<File>>)> {
+    pub(crate) fn open(path: &Path) -> Result<(Self, Arc<Mutex<File>>)> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let dir = path.parent().context("missing CRI log directory")?;
-        fs::create_dir_all(dir)?;
-        let parent = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)?;
+        ensure!(path.is_absolute(), "CRI log path must be absolute");
+        // Walk from a pinned directory. A symlink in any ancestor must not
+        // redirect creation of a missing container log or its parent.
+        let mut parent = File::open("/")?;
+        for part in dir.components().skip(1) {
+            let Component::Normal(name) = part else {
+                bail!("invalid CRI log directory");
+            };
+            use rustix::fs::{mkdirat, openat, Mode, OFlags};
+            let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = match openat(&parent, name, flags, Mode::empty()) {
+                Err(rustix::io::Errno::NOENT) => {
+                    match mkdirat(&parent, name, Mode::from_raw_mode(0o750)) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                    openat(&parent, name, flags, Mode::empty())?
+                }
+                other => other?,
+            };
+            parent = File::from(fd);
+        }
         let mut rotation = Self {
             parent,
             path: path.to_owned(),
@@ -81,7 +98,7 @@ impl LogRotation {
         Ok(root.join(self.path.file_name().context("missing CRI log name")?))
     }
 
-    fn reopen(&self) -> Result<()> {
+    pub(crate) fn reopen(&self) -> Result<()> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let writer = self.writer.upgrade().context("CRI log closed")?;
         let mut active = writer
@@ -451,6 +468,29 @@ fn open_output_file(path: &str, append: bool) -> Option<File> {
         .ok()
 }
 
+// A guest frame can hold several lines or only part of one. Preserve the
+// original bytes and serialize timestamps, tags and payloads with rotation.
+pub(crate) fn write_cri_log(
+    file: &Mutex<File>,
+    stream: &str,
+    bytes: &[u8],
+    complete: bool,
+) -> io::Result<()> {
+    let mut file = file
+        .lock()
+        .map_err(|_| io::Error::other("CRI log unavailable"))?;
+    for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+        let (line, flag) = match chunk.strip_suffix(b"\n") {
+            Some(line) => (line.strip_suffix(b"\r").unwrap_or(line), 'F'),
+            None => (chunk, if complete { 'F' } else { 'P' }),
+        };
+        write!(file, "{} {stream} {flag} ", current_rfc3339_nano())?;
+        file.write_all(line)?;
+        file.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 fn pipe_to_cri_log<R: Read>(reader: R, stream_name: &'static str, file: Arc<Mutex<File>>) {
     let mut br = BufReader::new(reader);
     let mut buf = Vec::with_capacity(1024);
@@ -459,19 +499,7 @@ fn pipe_to_cri_log<R: Read>(reader: R, stream_name: &'static str, file: Arc<Mute
         match br.read_until(b'\n', &mut buf) {
             Ok(0) => break,
             Ok(_) => {
-                if buf.ends_with(b"\n") {
-                    buf.pop();
-                }
-                if buf.ends_with(b"\r") {
-                    buf.pop();
-                }
-                let line = String::from_utf8_lossy(&buf);
-                let ts = current_rfc3339_nano();
-                let formatted = format!("{ts} {stream_name} F {line}\n");
-                if let Ok(mut f) = file.lock() {
-                    let _ = f.write_all(formatted.as_bytes());
-                    let _ = f.flush();
-                }
+                let _ = write_cri_log(&file, stream_name, &buf, true);
             }
             Err(_) => break,
         }
@@ -693,13 +721,16 @@ impl GuestProcessHandle for LinuxProcessHandle {
     }
 
     fn wait_exit(&self) -> Option<(u32, u64)> {
-        let (lock, cvar) = &*self.exit_state;
-        let guard = lock.lock().unwrap();
         // The command deadline is enforced by the reaper. Allow one
         // additional second to reap and confirm both pipes have drained.
-        let budget = self.exec_deadline.map_or(Duration::from_secs(60), |end| {
+        self.wait_exit_for(self.exec_deadline.map_or(Duration::from_secs(60), |end| {
             end.saturating_duration_since(std::time::Instant::now()) + Duration::from_secs(1)
-        });
+        }))
+    }
+
+    fn wait_exit_for(&self, budget: Duration) -> Option<(u32, u64)> {
+        let (lock, cvar) = &*self.exit_state;
+        let guard = lock.lock().unwrap();
         let (guard, _) = cvar
             .wait_timeout_while(guard, budget, |st| matches!(st, GuestExit::Running))
             .unwrap();

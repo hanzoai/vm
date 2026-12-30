@@ -18,7 +18,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -267,6 +267,9 @@ pub trait GuestProcessHandle: Send + Sync {
     /// Wait for the guest process to exit (blocking for real microVM processes;
     /// non-blocking default for simulated processes).
     fn wait_exit(&self) -> Option<(u32, u64)> {
+        self.wait_exit_for(Duration::from_secs(60))
+    }
+    fn wait_exit_for(&self, _budget: Duration) -> Option<(u32, u64)> {
         self.try_exit_status()
     }
 }
@@ -412,12 +415,23 @@ impl GuestExit {
 pub(crate) type SharedExitState = Arc<(Mutex<GuestExit>, Condvar)>;
 
 struct NativeGuestProcess {
+    #[cfg(target_os = "linux")]
+    rotation: Option<crate::linux_process::LogRotation>,
     pid: u32,
     writer: Mutex<Option<TcpStream>>,
     exit_state: SharedExitState,
 }
 
 impl GuestProcessHandle for NativeGuestProcess {
+    #[cfg(target_os = "linux")]
+    fn reopen_container_log(&self) -> Result<()> {
+        ensure!(
+            matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Running),
+            "process not running"
+        );
+        self.rotation.as_ref().context("no CRI writer")?.reopen()
+    }
+
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -461,13 +475,11 @@ impl GuestProcessHandle for NativeGuestProcess {
         matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Lost)
     }
 
-    fn wait_exit(&self) -> Option<(u32, u64)> {
+    fn wait_exit_for(&self, budget: Duration) -> Option<(u32, u64)> {
         let (lock, cvar) = &*self.exit_state;
         let guard = lock.lock().unwrap();
         let (guard, _) = cvar
-            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |st| {
-                matches!(st, GuestExit::Running)
-            })
+            .wait_timeout_while(guard, budget, |st| matches!(st, GuestExit::Running))
             .unwrap();
         guard.status()
     }
@@ -515,6 +527,18 @@ impl MicroVmInstance for NativeVmInstance {
     ) -> Result<Arc<dyn GuestProcessHandle>> {
         ensure!(!crate::checks::requested(process), "this adapter cannot enforce private checks mounts");
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        // Kubelet may read the log as soon as StartContainer returns, even
+        // for a silent process. Fail before sending the guest any work.
+        #[cfg(target_os = "linux")]
+        let (rotation, cri_log) = if stdio.cri_log_format {
+            let (rotation, writer) =
+                crate::linux_process::LogRotation::open(Path::new(&stdio.stdout))?;
+            (Some(rotation), Some(writer))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cri_log: Option<Arc<Mutex<std::fs::File>>> = None;
         let req = build_guest_exec_request(process, stdio);
         let stream = self.sandbox.open_exec_request(&req)?;
         let _ = stream.set_nodelay(true);
@@ -529,7 +553,7 @@ impl MicroVmInstance for NativeVmInstance {
         std::thread::Builder::new()
             .name(format!("hc-exec-{pid}"))
             .spawn(move || {
-                let mut stdout_file = if !stdout_path.is_empty() {
+                let mut stdout_file = if cri_log.is_none() && !stdout_path.is_empty() {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -539,7 +563,7 @@ impl MicroVmInstance for NativeVmInstance {
                 } else {
                     None
                 };
-                let mut stderr_file = if !stderr_path.is_empty() {
+                let mut stderr_file = if cri_log.is_none() && !stderr_path.is_empty() {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -554,24 +578,30 @@ impl MicroVmInstance for NativeVmInstance {
                 let exit = loop {
                     match frame::read_zap_frame_into(&mut reader, frame::MAX_FRAME, &mut frame_buf)
                     {
-                        Ok(Some((frame::STDOUT, _, _))) => {
-                            if let Some(ref mut f) = stdout_file {
-                                let _ = f.write_all(&frame_buf);
+                        Ok(Some((kind @ (frame::STDOUT | frame::STDERR | frame::ERROR), _, _))) => {
+                            let (stream, raw) = if kind == frame::STDOUT {
+                                ("stdout", &mut stdout_file)
+                            } else {
+                                ("stderr", &mut stderr_file)
+                            };
+                            if let Some(file) = &cri_log {
+                                if let Err(err) = crate::linux_process::write_cri_log(
+                                    file,
+                                    stream,
+                                    &frame_buf,
+                                    kind == frame::ERROR,
+                                ) {
+                                    tracing::warn!(%err, "writing guest CRI log");
+                                }
+                            } else if let Some(file) = raw {
+                                let _ = file.write_all(&frame_buf);
                             }
-                        }
-                        Ok(Some((frame::STDERR, _, _))) => {
-                            if let Some(ref mut f) = stderr_file {
-                                let _ = f.write_all(&frame_buf);
+                            if kind == frame::ERROR {
+                                break GuestExit::Lost;
                             }
                         }
                         Ok(Some((frame::EXIT, _, _))) => {
                             break GuestExit::reported(&frame_buf);
-                        }
-                        Ok(Some((frame::ERROR, _, _))) => {
-                            if let Some(ref mut f) = stderr_file {
-                                let _ = f.write_all(&frame_buf);
-                            }
-                            break GuestExit::Lost;
                         }
                         Ok(Some(_)) => {}
                         Ok(None) | Err(_) => break GuestExit::Lost,
@@ -585,6 +615,8 @@ impl MicroVmInstance for NativeVmInstance {
             })?;
 
         Ok(Arc::new(NativeGuestProcess {
+            #[cfg(target_os = "linux")]
+            rotation,
             pid,
             writer: Mutex::new(Some(writer)),
             exit_state,
@@ -892,6 +924,8 @@ impl ProcessRecord {
                 self.status = TaskStatus::Stopped;
                 self.exit_status = code;
                 self.exited_at_unix_ns = ts;
+            } else if handle.exit_lost() {
+                self.status = TaskStatus::Unknown;
             }
         }
     }
@@ -1363,7 +1397,12 @@ impl RuntimeManager {
                     );
                     Arc::clone(&sb.vm)
                 };
-                let ctr = inner.containers.get(id).unwrap();
+                let ctr = inner.containers.get_mut(id).unwrap();
+                ctr.main_process.refresh_exit();
+                ensure!(
+                    ctr.main_process.status == TaskStatus::Running,
+                    "cannot start exec in non-running container '{id}'"
+                );
                 let proc = ctr
                     .execs
                     .get(exec_id)
@@ -2279,6 +2318,51 @@ impl RuntimeManager {
         Ok(manifest)
     }
 
+    // A placeholder with no live handle is removable but has not exited.
+    pub(crate) fn ensure_exited(&self, id: &str) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.ensure_stopped(id)?;
+        ensure!(
+            inner.containers[id].main_process.status == TaskStatus::Stopped,
+            "container '{id}' exit unconfirmed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn stop_workload(&self, id: &str, grace: Duration) -> Result<TaskState> {
+        let handles = {
+            let inner = self.inner.lock().unwrap();
+            let ctr = inner.containers.get(id).context("container not found")?;
+            ensure!(ctr.role == ContainerRole::Workload, "not a workload");
+            std::iter::once(&ctr.main_process)
+                .chain(ctr.execs.values())
+                .filter_map(|p| p.handle.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // One budget for all processes. Never wait with the inventory locked.
+        let signal = |sig, budget: Duration| -> Result<bool> {
+            self.kill(id, "", sig, true)?;
+            let until = Instant::now() + budget;
+            for handle in &handles {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if handle.wait_exit_for(remaining).is_none() {
+                    ensure!(!handle.exit_lost(), "container '{id}' exit unconfirmed");
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if grace.is_zero() || !signal(15, grace)? {
+            ensure!(
+                signal(9, Duration::from_secs(2))?,
+                "container '{id}' did not exit after KILL"
+            );
+        }
+        self.ensure_exited(id)?;
+        self.state(id, "")
+    }
+
     /// CRI removal may be retried after a failed DEL. Never free networking
     /// or mounts until both the task and its execs have actually exited.
     pub(crate) fn stop_cri(&self, id: &str, remove: bool) -> Result<()> {
@@ -2693,11 +2777,157 @@ mod tests {
     }
 
     #[test]
+    fn cri_replacement_requires_confirmed_exit() {
+        use crate::cri::{
+            CniManager, CriContainerConfig, CriContainerMetadata, CriContainerState, CriImageSpec,
+            CriPodSandboxConfig, CriPodSandboxMetadata, CriService,
+        };
+        use crate::protocol::TaskRpcResult;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let rt = Arc::new(RuntimeManager::simulated(test_runtime_config(dir)));
+        let cni = CniManager::new(
+            dir.join("no-cni"),
+            vec![],
+            dir.join("netns"),
+            dir.join("records"),
+        );
+        let svc = CriService::with_cni(rt.clone(), dir.to_owned(), cni);
+        let create = |namespace: &str, uid: &str| {
+            let pod = CriPodSandboxConfig {
+                metadata: CriPodSandboxMetadata {
+                    name: "db-0".into(),
+                    namespace: namespace.into(),
+                    uid: uid.into(),
+                    attempt: 0,
+                },
+                ..Default::default()
+            };
+            let TaskRpcResult::CriRunPodSandbox(sb) =
+                svc.run_pod_sandbox(pod, "vm".into()).unwrap()
+            else {
+                panic!("missing sandbox");
+            };
+            let config = CriContainerConfig {
+                metadata: CriContainerMetadata {
+                    name: "db".into(),
+                    attempt: 0,
+                },
+                image: CriImageSpec {
+                    image: "db:1".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let TaskRpcResult::CriCreateContainer(c) = svc
+                .create_container(sb.pod_sandbox_id, config, None)
+                .unwrap()
+            else {
+                panic!("missing container");
+            };
+            c.container_id
+        };
+        let old = create("a", "first");
+        let next = create("a", "second");
+        let other = create("b", "third");
+        svc.start_container(&old).unwrap();
+        svc.start_container(&other).unwrap();
+        assert!(svc.start_container(&next).is_err());
+
+        let exit = Arc::new((Mutex::new(GuestExit::Lost), Condvar::new()));
+        let handle = NativeGuestProcess {
+            #[cfg(target_os = "linux")]
+            rotation: None,
+            pid: 100,
+            writer: Mutex::new(None),
+            exit_state: exit.clone(),
+        };
+        {
+            let mut inner = rt.inner.lock().unwrap();
+            let ctr = inner.containers.get_mut(&old).unwrap();
+            ctr.main_process.handle = Some(Arc::new(handle));
+        }
+        let status = || {
+            let TaskRpcResult::CriContainerStatus(r) = svc.container_status(&old, false).unwrap()
+            else {
+                panic!("missing status");
+            };
+            r.status
+        };
+        assert!(svc.stop_container(&old, 0).is_err());
+        assert_eq!(status().state, CriContainerState::ContainerUnknown);
+        assert_eq!(status().finished_at, 0);
+        assert!(svc.start_container(&next).is_err());
+
+        *exit.0.lock().unwrap() = GuestExit::Exited(137, 42);
+        svc.stop_container(&old, 0).unwrap();
+        assert_eq!(status().state, CriContainerState::ContainerExited);
+        assert_eq!(status().finished_at, 42);
+        assert_eq!(status().exit_code, 137);
+        assert_eq!(status().reason, "Error");
+        svc.start_container(&next).unwrap();
+        svc.stop_container(&old, 1).unwrap();
+        svc.remove_container(&old).unwrap();
+        assert_eq!(rt.state(&next, "").unwrap().status, TaskStatus::Running);
+        assert!(svc.start_container(&create("a", "fourth")).is_err());
+        svc.stop_container(&next, 1).unwrap();
+        assert_eq!(rt.state(&next, "").unwrap().exit_status, 143);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_cri_log_exists_before_output_and_reopens_both_streams() {
+        use crate::linux_process::{write_cri_log, LogRotation};
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pod/app/0.log");
+        let (rotation, writer) = LogRotation::open(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        let process = NativeGuestProcess {
+            rotation: Some(rotation),
+            pid: 100,
+            writer: Mutex::new(None),
+            exit_state: Arc::new((Mutex::new(GuestExit::Running), Condvar::new())),
+        };
+        write_cri_log(&writer, "stdout", b"first\nnext", false).unwrap();
+        write_cri_log(&writer, "stderr", b"error\r\n", false).unwrap();
+        write_cri_log(&writer, "stdout", b" line\n", false).unwrap();
+        let old = path.with_extension("old");
+        fs::rename(&path, &old).unwrap();
+        process.reopen_container_log().unwrap();
+        write_cri_log(&writer, "stderr", b"after\n", false).unwrap();
+        let before = fs::read_to_string(old).unwrap();
+        let lines: Vec<_> = before
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "stdout F first",
+                "stdout P next",
+                "stderr F error",
+                "stdout F  line"
+            ]
+        );
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .ends_with(" stderr F after\n"));
+        std::os::unix::fs::symlink(tmp.path().join("pod"), tmp.path().join("link")).unwrap();
+        assert!(LogRotation::open(&tmp.path().join("link/escape/1.log")).is_err());
+        assert!(!tmp.path().join("pod/escape").exists());
+    }
+
+    #[test]
     fn native_signal_requires_a_confirmed_exit() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut reader, _) = listener.accept().unwrap();
         let process = NativeGuestProcess {
+            #[cfg(target_os = "linux")]
+            rotation: None,
             pid: 100,
             writer: Mutex::new(Some(writer)),
             exit_state: Arc::new((Mutex::new(GuestExit::Running), Condvar::new())),
