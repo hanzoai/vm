@@ -1,3 +1,6 @@
+mod dispatch;
+use dispatch::{Mounts, Retry};
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -623,14 +626,12 @@ impl VmConfigBuilder {
             .validate()
             .map_err(|e| anyhow::anyhow!("VM configuration invalid: {}", e))?;
 
-        let has_pending_mounts = !mount_requests.is_empty();
         let base_gpu_env = gpu_plan.guest_env(None);
 
         Ok(Sandbox {
             vm: Arc::new(VirtualMachine::new(&config)),
             token,
-            has_pending_mounts: AtomicBool::new(has_pending_mounts),
-            mounts: Mutex::new(mount_requests),
+            mounts: Mounts::new(mount_requests),
             _console: shown,
             base_gpu_env,
             gpu_plan,
@@ -751,8 +752,7 @@ pub struct Sandbox {
     _console: Option<std::io::PipeWriter>,
     /// This run's secret. It lives in this process and in the guest, nowhere else.
     token: Token,
-    has_pending_mounts: AtomicBool,
-    mounts: Mutex<Vec<MountRequest>>,
+    mounts: Mounts,
     /// Precomputed default GPU guest env (`guest_env(None)`) to avoid per-exec allocations.
     base_gpu_env: HashMap<String, String>,
     /// Resolved OS-native GPU plan for this sandbox.
@@ -798,8 +798,7 @@ impl Sandbox {
             let mut sandbox = Sandbox {
                 vm: Arc::new(vm),
                 token,
-                has_pending_mounts: AtomicBool::new(false),
-                mounts: Mutex::new(Vec::new()),
+                mounts: Mounts::default(),
                 _console: None,
                 base_gpu_env,
                 gpu_plan,
@@ -967,6 +966,7 @@ impl Sandbox {
     /// it cannot see, and the first request pays the whole wait.
     pub fn wait_ready(&self) -> Result<()> {
         let stream = self.connect_vsock_fresh()?;
+        self.mounts.prepare(&stream)?;
         self.recycle_vsock(stream);
         self.schedule_prewarm();
         Ok(())
@@ -976,82 +976,16 @@ impl Sandbox {
         self.vm.state_channel()
     }
 
-    /// Send pending mount requests over an established vsock connection.
-    /// Fast-paths via `has_pending_mounts` (zero mutex lock after initialization).
-    fn send_mount_requests(&self, writer: &mut impl Write, reader: &mut impl Read) -> Result<()> {
-        if !self.has_pending_mounts.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mounts = {
-            let mut guard = self.mounts.lock().unwrap();
-            if guard.is_empty() {
-                self.has_pending_mounts.store(false, Ordering::Release);
-                return Ok(());
-            }
-            std::mem::take(&mut *guard)
-        };
-        self.has_pending_mounts.store(false, Ordering::Release);
-        for req in &mounts {
-            frame::send_bin(writer, frame::MOUNT_REQ, req).context("sending mount request")?;
-            let (_msg_type, payload) = frame::read_frame(reader)
-                .context("reading mount response")?
-                .context("guest closed connection during mount init")?;
-            let resp = match MountResponse::from_bin_bytes(&payload) {
-                Ok(r) => r,
-                Err(_) => {
-                    bail!(
-                        "guest does not support directory mounts. \
-                         Run `hanzo-vm upgrade` and recreate the checkpoint to enable --mount."
-                    );
-                }
-            };
-            if !resp.ok {
-                bail!(
-                    "mount failed: {} -> {}: {}",
-                    req.tag,
-                    req.guest_path,
-                    resp.error.unwrap_or_else(|| "unknown error".into())
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Execute a single non-streaming request over a pooled authenticated vsock
-    /// connection, returning the connection to `idle_vsock` on success and
-    /// transparently dialing a fresh stream if an idle stream went stale.
-    fn with_pooled_vsock<T>(&self, mut op: impl FnMut(&TcpStream) -> Result<T>) -> Result<T> {
-        let (stream, from_pool) = self.acquire_vsock()?;
-        let mut w = &stream;
-        let mut r = &stream;
-        if let Err(err) = self.send_mount_requests(&mut w, &mut r) {
-            if from_pool && is_stale_vsock_io(&err) {
-                let fresh = self.connect_vsock_fresh()?;
-                let mut fw = &fresh;
-                let mut fr = &fresh;
-                self.send_mount_requests(&mut fw, &mut fr)?;
-                let out = op(&fresh)?;
-                self.recycle_vsock(fresh);
-                return Ok(out);
-            }
-            return Err(err);
-        }
-        match op(&stream) {
-            Ok(out) => {
-                self.recycle_vsock(stream);
-                Ok(out)
-            }
-            Err(err) if from_pool && is_stale_vsock_io(&err) => {
-                let fresh = self.connect_vsock_fresh()?;
-                let mut fw = &fresh;
-                let mut fr = &fresh;
-                self.send_mount_requests(&mut fw, &mut fr)?;
-                let out = op(&fresh)?;
-                self.recycle_vsock(fresh);
-                Ok(out)
-            }
-            Err(err) => Err(err),
-        }
+    fn with_pooled_vsock<T>(
+        &self,
+        retry: Retry,
+        op: impl FnMut(&TcpStream) -> Result<T>,
+    ) -> Result<T> {
+        let (stream, pooled) = self.acquire_vsock()?;
+        let (stream, value) =
+            dispatch::request(stream, pooled, retry, || self.connect_vsock_fresh(), op)?;
+        self.recycle_vsock(stream);
+        Ok(value)
     }
 
     /// Run a command non-interactively over vsock, streaming output to the
@@ -1102,95 +1036,16 @@ impl Sandbox {
         )
         .context("encoding exec request")?;
 
-        let (mut stream, mut from_pool) = self.acquire_vsock()?;
-        loop {
-            let mut w = &stream;
-            let mut r = &stream;
-            if let Err(err) = self.send_mount_requests(&mut w, &mut r) {
-                if from_pool && is_stale_vsock_io(&err) {
-                    stream = self.connect_vsock_fresh()?;
-                    from_pool = false;
-                    continue;
-                }
-                return Err(err);
-            }
-            if let Err(err) = w
-                .write_all(&req_frame)
-                .and_then(|()| w.flush())
-                .context("sending exec request")
-            {
-                if from_pool && is_stale_vsock_io(&err) {
-                    stream = self.connect_vsock_fresh()?;
-                    from_pool = false;
-                    continue;
-                }
-                return Err(err);
-            }
-
-            let mut reader = BufReader::with_capacity(64 * 1024, &stream);
-            let mut payload = Vec::with_capacity(8192);
-            let mut first_frame = true;
-            let mut exit_code = 0;
-            let mut keep_alive = false;
-
-            loop {
-                match frame::read_zap_frame_into(&mut reader, frame::MAX_FRAME, &mut payload)
-                    .context("reading vsock response")
-                {
-                    Ok(Some((frame::STDOUT, _, _))) => {
-                        first_frame = false;
-                        stdout.write_all(&payload)?;
-                    }
-                    Ok(Some((frame::STDERR, _, _))) => {
-                        first_frame = false;
-                        stderr.write_all(&payload)?;
-                    }
-                    Ok(Some((frame::EXIT, exit_flags, _))) => {
-                        exit_code = frame::parse_exit_code(&payload).unwrap_or(0);
-                        keep_alive = (exit_flags & frame::EXIT_FLAG_KEEPALIVE) != 0
-                            && reader.buffer().is_empty();
-                        break;
-                    }
-                    Ok(Some((frame::ERROR, _, _))) => {
-                        let msg = String::from_utf8_lossy(&payload);
-                        write!(stderr, "guest error: {}", msg)?;
-                        exit_code = 1;
-                        break;
-                    }
-                    Ok(Some(_)) => {
-                        first_frame = false;
-                    }
-                    Ok(None) if first_frame && from_pool => {
-                        drop(reader);
-                        stream = self.connect_vsock_fresh()?;
-                        from_pool = false;
-                        exit_code = i32::MIN;
-                        break;
-                    }
-                    Ok(None) => break,
-                    Err(err) if first_frame && from_pool && is_stale_vsock_io(&err) => {
-                        drop(reader);
-                        stream = self.connect_vsock_fresh()?;
-                        from_pool = false;
-                        exit_code = i32::MIN;
-                        break;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            if exit_code == i32::MIN && !from_pool {
-                continue;
-            }
-
-            if keep_alive {
-                self.recycle_vsock(stream);
-            } else {
-                drop(stream);
-                self.schedule_prewarm();
-            }
-            return Ok(exit_code);
+        let (stream, _) = self.acquire_vsock()?;
+        let (code, keep_alive) =
+            dispatch::exec_once(&req_frame, &mut &stream, &stream, stdout, stderr)?;
+        if keep_alive {
+            self.recycle_vsock(stream);
+        } else {
+            drop(stream);
+            self.schedule_prewarm();
         }
+        Ok(code)
     }
 
     /// Ask the guest's platform for a report over `bind`.
@@ -1204,7 +1059,7 @@ impl Sandbox {
     /// the frame in silence, and a caller must not wait out a vm's whole life
     /// on a question it was never able to hear.
     pub fn attest(&self, bind: &[u8; 64]) -> Result<vm_measure::attest::Status> {
-        self.with_pooled_vsock(|stream| {
+        self.with_pooled_vsock(Retry::ReadOnly, |stream| {
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut writer = stream;
             let mut reader = stream;
@@ -1230,7 +1085,7 @@ impl Sandbox {
         let req = ReadFileRequest {
             path: path.to_string(),
         };
-        self.with_pooled_vsock(|stream| {
+        self.with_pooled_vsock(Retry::ReadOnly, |stream| {
             let mut writer = stream;
             let mut reader = stream;
             frame::send_bin(&mut writer, frame::READ_FILE_REQ, &req)?;
@@ -1259,13 +1114,13 @@ impl Sandbox {
             path: path.to_string(),
             len: content.len() as u64,
         };
-        self.with_pooled_vsock(|stream| {
+        self.with_pooled_vsock(Retry::Never, |stream| {
             let mut writer = stream;
             let mut reader = stream;
             frame::send_bin(&mut writer, frame::WRITE_FILE_REQ, &req)?;
             frame::write_frame(&mut writer, frame::WRITE_FILE_DATA, content)?;
 
-            let (_msg_type, payload) = frame::read_frame(&mut reader)
+            let (msg_type, payload) = frame::read_frame(&mut reader)
                 .context("reading write_file response")?
                 .ok_or_else(|| {
                     std::io::Error::new(
@@ -1273,6 +1128,9 @@ impl Sandbox {
                         "guest closed connection during write_file",
                     )
                 })?;
+            if msg_type != frame::WRITE_FILE_RESP {
+                bail!("unexpected write_file response type 0x{msg_type:02x}");
+            }
 
             let resp = WriteFileResponse::from_bin_bytes(&payload)
                 .context("parsing write_file response")?;
@@ -1290,7 +1148,7 @@ impl Sandbox {
 
     /// Send a request and expect FS_OK_RESP or ERROR. Used by void fs ops.
     fn void_fs_op(&self, req_frame: u8, req: &impl frame::BinCodec) -> Result<()> {
-        self.with_pooled_vsock(|stream| {
+        self.with_pooled_vsock(Retry::Never, |stream| {
             let mut writer = stream;
             let mut reader = stream;
             frame::send_bin(&mut writer, req_frame, req)?;
@@ -1347,7 +1205,6 @@ impl Sandbox {
         let (stream, _) = self.acquire_vsock()?;
         let mut writer = &stream;
         let mut reader = &stream;
-        self.send_mount_requests(&mut writer, &mut reader)?;
         frame::send_bin(&mut writer, frame::DOWNLOAD_REQ, &req)?;
 
         // Read progress frames until FS_OK_RESP or ERROR
@@ -1382,7 +1239,7 @@ impl Sandbox {
         let req = ReadDirRequest {
             path: path.to_string(),
         };
-        self.with_pooled_vsock(|stream| {
+        self.with_pooled_vsock(Retry::ReadOnly, |stream| {
             let mut writer = stream;
             let mut reader = stream;
             frame::send_bin(&mut writer, frame::READ_DIR_REQ, &req)?;
@@ -1411,7 +1268,7 @@ impl Sandbox {
         let req = StatRequest {
             path: path.to_string(),
         };
-        self.with_pooled_vsock(|stream| {
+        self.with_pooled_vsock(Retry::ReadOnly, |stream| {
             let mut writer = stream;
             let mut reader = stream;
             frame::send_bin(&mut writer, frame::STAT_REQ, &req)?;
@@ -1512,9 +1369,6 @@ impl Sandbox {
     {
         let stream = self.connect_vsock_single_use()?;
         let mut writer = &stream;
-        let mut reader = &stream;
-
-        self.send_mount_requests(&mut writer, &mut reader)?;
 
         let mut req_frame = Vec::with_capacity(256);
         vm_proto::zap::encode_vsock_exec_frame_into(
@@ -1557,9 +1411,6 @@ impl Sandbox {
     ) -> Result<TcpStream> {
         let stream = self.connect_vsock_single_use()?;
         let mut writer = &stream;
-        let mut reader = &stream;
-
-        self.send_mount_requests(&mut writer, &mut reader)?;
 
         let req = ExecRequest {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
@@ -1579,9 +1430,6 @@ impl Sandbox {
     pub fn open_watch(&self, path: &str, recursive: bool) -> Result<TcpStream> {
         let stream = self.connect_vsock_single_use()?;
         let mut writer = &stream;
-        let mut reader = &stream;
-
-        self.send_mount_requests(&mut writer, &mut reader)?;
 
         let req = WatchRequest {
             path: path.to_string(),
@@ -1602,10 +1450,7 @@ impl Sandbox {
 
         let stream = self.connect_vsock_single_use()?;
         let mut writer = stream.try_clone()?;
-        let mut reader = stream;
-
-        // Mount phase (sync, before raw mode)
-        self.send_mount_requests(&mut writer, &mut reader)?;
+        let reader = stream;
 
         // Send ExecRequest with tty=true
         let req = ExecRequest {
@@ -1802,10 +1647,13 @@ impl Sandbox {
     const REACHABLE: Duration = Duration::from_secs(60);
 
     fn acquire_vsock(&self) -> Result<(TcpStream, bool)> {
-        if let Some(stream) = self.idle_vsock.lock().unwrap().pop() {
-            return Ok((stream, true));
-        }
-        Ok((self.connect_vsock_fresh()?, false))
+        let idle = self.idle_vsock.lock().unwrap().pop();
+        let (stream, pooled) = match idle {
+            Some(stream) => (stream, true),
+            None => (self.connect_vsock_fresh()?, false),
+        };
+        self.mounts.prepare(&stream)?;
+        Ok((stream, pooled))
     }
 
     fn connect_vsock_single_use(&self) -> Result<TcpStream> {
@@ -1826,7 +1674,7 @@ impl Sandbox {
     /// whenever the pool runs empty so the next continuous operation skips
     /// connect + auth latency completely.
     fn schedule_prewarm(&self) {
-        if self.has_pending_mounts.load(Ordering::Acquire) || self.vm.state() != VmState::Running {
+        if !self.mounts.ready() || self.vm.state() != VmState::Running {
             return;
         }
         if !self.idle_vsock.lock().unwrap().is_empty() {
