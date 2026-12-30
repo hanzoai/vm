@@ -2,6 +2,8 @@
 
 [![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/vm&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/vm&ref=main&action=edit)
 
+**[Website](https://hanzo.ai/vm)** · **[Documentation](https://docs.hanzo.ai/docs/vm)** · **[Hanzo Platform](https://platform.hanzo.ai)**
+
 Hanzo's microVM layer. `hanzo-vm` boots a small Linux guest on the host you are
 on, runs a command in it, and throws the disk away when the command exits. The
 guest gets a copy-on-write clone of the root image, so packages installed and
@@ -22,6 +24,30 @@ files written inside a run never touch the host or the next run.
 - **Linux x86_64** — cloud-hypervisor backend (`crates/vm-ch`), hosts with
   `/dev/kvm` plus the `cloud-hypervisor` and `virtiofsd` binaries (see
   [Linux hosts](#linux-hosts)).
+
+## Pure-PQ ZAP & `.zt` Fabric
+
+`hanzo-vm` speaks native zero-copy binary ZAP across every host, guest, and
+cluster boundary with unconditional post-quantum transport security:
+
+- **Control plane (`zap+unix://`)**: Zero-copy `ZAP\0` v2 control server over
+  `HANZO_VM_ZAP_SOCKET` (for example `zap+unix:///run/hanzo-vm/zap.sock`),
+  locked down to `0660`/`0750` permissions with Linux `SO_PEERCRED` peer
+  verification and zero HTTP/JSON overhead.
+- **Guest & CRI transport (`zap+vsock://`)**: CRI pod sandboxes and guest
+  execution run directly over `zap+vsock://` with exclusive per-guest vsock
+  CIDs, per-run 256-bit guest auth tokens, host-only CID 2 enforcement, and
+  vsock loopback disabled in the guest kernel.
+- **Pure-PQ mTLS (`zap+pq://`, `MLKEM1024` + `ML-DSA-65`)**: Outbound proxy
+  and remote checkpoint/Quasar control hops enforce strict TLS 1.3 with pure
+  post-quantum `MLKEM1024` key exchange and `ML-DSA-65` identities anchored to
+  the native Hanzo Root CA (`/etc/hanzo/pki/ca.crt`), failing closed on
+  classical-only or unauthenticated peers.
+- **`.zt` internal service identity (`vm.zt`, `*.zt`)**: Pass
+  `--zt-service <domain>[:<port>][=<host:port>]` (such as `api.hanzo.zt`,
+  `s3.zt:18901`, or `oci.zt:443`) to project dark `.zt` services into the guest
+  through a host-managed Hanzo ZT tunnel without ever exposing host identities,
+  certificates, or tokens inside the microVM.
 
 ## Install
 
@@ -231,7 +257,10 @@ hanzo-vm run -- echo hello
 hanzo-vm run --allow-net
 
 # Restrict to specific hosts
-hanzo-vm run --allow-net --allow-host api.openai.com --allow-host registry.npmjs.org
+hanzo-vm run --allow-net --allow-host api.hanzo.ai --allow-host docs.hanzo.ai
+
+# Project dark .zt services into the guest over host-managed Hanzo ZT
+hanzo-vm run --zt-service api.hanzo.zt --zt-service s3.zt:18901 -- sh
 
 # Use a specific DNS resolver
 hanzo-vm run --allow-net --dns-resolver 1.1.1.1 -- curl https://example.com
@@ -276,7 +305,7 @@ hanzo-vm run --from py -p 8080:8000 -- python3 -m http.server 8000
 curl http://127.0.0.1:8080/
 
 # Several ports
-hanzo-vm run -p 8080:80 -p 8443:443 -- nginx
+hanzo-vm run -p 8080:8080 -p 8443:8443 -- ./app-server
 ```
 
 Port forwards can also be listed in `vm.json`.
@@ -376,11 +405,11 @@ named environment variable; the host-side proxy substitutes the real value only
 on HTTPS requests to the listed hosts.
 
 ```sh
-hanzo-vm run --allow-net --secret API_KEY=OPENAI_API_KEY@api.openai.com -- curl https://api.openai.com/v1/models
+hanzo-vm run --allow-net --secret API_KEY=HANZO_API_KEY@api.hanzo.ai -- curl https://api.hanzo.ai/v1/models
 
 hanzo-vm run --allow-net \
-  --secret API_KEY=OPENAI_API_KEY@api.openai.com \
-  --secret GH_TOKEN=GITHUB_TOKEN@api.github.com \
+  --secret API_KEY=HANZO_API_KEY@api.hanzo.ai \
+  --secret REGISTRY_TOKEN=OCI_TOKEN@oci.hanzo.ai \
   -- sh
 ```
 
@@ -406,12 +435,12 @@ that mints the value and is re-run as it expires; see
   "command": ["python", "script.py"],
   "secrets": {
     "API_KEY": {
-      "from": "OPENAI_API_KEY",
-      "hosts": ["api.openai.com"]
+      "from": "HANZO_API_KEY",
+      "hosts": ["api.hanzo.ai"]
     }
   },
   "network": {
-    "allow": ["api.openai.com", "registry.npmjs.org"]
+    "allow": ["api.hanzo.ai", "oci.hanzo.ai"]
   }
 }
 ```
@@ -448,6 +477,12 @@ The guest image is built by `scripts/prepare-rootfs.sh` (kernel via
 (building the guest needs `musl-tools` for the musl target) and inside Docker
 on macOS. CI publishes the image with every release.
 
+## Documentation & Platform
+
+- **Product**: [hanzo.ai/vm](https://hanzo.ai/vm)
+- **Docs**: [docs.hanzo.ai/docs/vm](https://docs.hanzo.ai/docs/vm)
+- **Console**: [platform.hanzo.ai](https://platform.hanzo.ai)
+
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).
@@ -455,3 +490,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+---
+
+Hanzo AI, Inc. · San Francisco, CA · https://hanzo.ai
