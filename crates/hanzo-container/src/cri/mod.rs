@@ -212,7 +212,10 @@ impl CriService {
         let mut info = BTreeMap::new();
         if verbose {
             let caps = current_capabilities();
-            let st = self.state.lock().unwrap();
+            let (sandboxes, containers) = {
+                let st = self.state.lock().unwrap();
+                (st.sandboxes.len(), st.containers.len())
+            };
             info.insert("runtime".into(), RUNTIME_TYPE.into());
             info.insert("protocol".into(), ZAP_WIRE_PROTOCOL.into());
             info.insert("reopen_container_log".into(), "v1".into());
@@ -220,8 +223,8 @@ impl CriService {
             info.insert("vmm_backend".into(), caps.vmm_backend.to_string());
             info.insert("arch".into(), caps.arch);
             info.insert("version".into(), env!("CARGO_PKG_VERSION").into());
-            info.insert("sandboxes".into(), st.sandboxes.len().to_string());
-            info.insert("containers".into(), st.containers.len().to_string());
+            info.insert("sandboxes".into(), sandboxes.to_string());
+            info.insert("containers".into(), containers.to_string());
             info.insert("images".into(), self.images.count().to_string());
         }
         Ok(TaskRpcResult::CriStatus(CriStatusResult {

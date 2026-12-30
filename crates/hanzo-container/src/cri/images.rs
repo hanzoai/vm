@@ -47,7 +47,9 @@ pub struct ImageStore {
     // Serialize samples independently of the image index and per-pull locks.
     fs_sample: Mutex<Option<Arc<FsScan>>>,
     fs_generation: AtomicU64,
-    images: Mutex<BTreeMap<String, CriImage>>,
+    // Writers serialize index replacement. Readers retain the last published snapshot.
+    writer: Mutex<()>,
+    images: Mutex<Arc<BTreeMap<String, CriImage>>>,
     /// One pull per image reference: a second pull of the same image waits for
     /// the first and reuses its rootfs instead of downloading it again.
     inflight: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
@@ -60,15 +62,29 @@ impl ImageStore {
             images_dir,
             fs_sample: Mutex::new(None),
             fs_generation: AtomicU64::new(0),
-            images: Mutex::new(loaded),
+            writer: Mutex::new(()),
+            images: Mutex::new(Arc::new(loaded)),
             inflight: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn snapshot(&self) -> Arc<BTreeMap<String, CriImage>> {
+        Arc::clone(&self.images.lock().unwrap())
+    }
+
+    // Hold writer from the initial snapshot through publication. Neither serialization
+    // nor the atomic rename may hold the mutex used by inventory requests.
+    fn publish(&self, next: BTreeMap<String, CriImage>) -> Result<()> {
+        save_image_index(&self.images_dir.join("index.json"), &next)?;
+        *self.images.lock().unwrap() = Arc::new(next);
+        self.fs_generation.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// The image id for `raw_ref` when it is indexed and its rootfs is unpacked.
     fn cached(&self, raw_ref: &str, normalized: &str) -> Option<String> {
         let candidate = {
-            let map = self.images.lock().unwrap();
+            let map = self.snapshot();
             let existing = map
                 .values()
                 .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
@@ -99,7 +115,7 @@ impl ImageStore {
         if query.trim().is_empty() {
             return String::new();
         }
-        let map = self.images.lock().unwrap();
+        let map = self.snapshot();
         map.values()
             .find(|img| image_matches(img, query))
             .map(|img| img.id.clone())
@@ -121,7 +137,7 @@ impl ImageStore {
     }
 
     fn image_dir(&self, query: &str) -> Option<PathBuf> {
-        let map = self.images.lock().unwrap();
+        let map = self.snapshot();
         let img = map.values().find(|img| image_matches(img, query))?;
         let hex = img.id.strip_prefix("sha256:")?;
         if hex.len() < 24 {
@@ -135,7 +151,7 @@ impl ImageStore {
             .and_then(|f| f.image)
             .map(|spec| spec.image)
             .unwrap_or_default();
-        let map = self.images.lock().unwrap();
+        let map = self.snapshot();
         let images = map
             .values()
             .filter(|img| query.is_empty() || image_matches(img, &query))
@@ -146,7 +162,7 @@ impl ImageStore {
 
     pub fn status(&self, image: CriImageSpec, verbose: bool) -> Result<CriImageStatusResult> {
         ensure!(!image.image.is_empty(), "image reference must not be empty");
-        let map = self.images.lock().unwrap();
+        let map = self.snapshot();
         let found = map
             .values()
             .find(|img| image_matches(img, &image.image))
@@ -223,7 +239,10 @@ impl ImageStore {
             .map(|idx_digest| format!("{}@{}", pulled.display_repo, idx_digest));
         let repo_tag = parsed_ref.display_tag();
 
-        let mut map = self.images.lock().unwrap();
+        let _writer = self.writer.lock().unwrap();
+        // A removal may have won between OCI publication and this index update.
+        ensure!(pulled.rootfs_dir.is_dir(), "image removed during pull");
+        let mut map = (*self.snapshot()).clone();
         if let Some(ref tag) = repo_tag {
             for (id, other) in map.iter_mut() {
                 if id != &pulled.image_id {
@@ -260,8 +279,7 @@ impl ImageStore {
             entry.repo_digests.push(repo_digest);
         }
         entry.size = pulled.size_bytes;
-        save_image_index(&self.images_dir.join("index.json"), &map)?;
-        self.fs_generation.fetch_add(1, Ordering::Release);
+        self.publish(map)?;
 
         Ok(CriPullImageResult {
             image_ref: pulled.image_id,
@@ -276,9 +294,10 @@ impl ImageStore {
         let trimmed = local_name.trim();
         ensure!(!trimmed.is_empty(), "oci-local:// image name must not be empty");
         let normalized = normalize_image_ref(trimmed);
+        let _writer = self.writer.lock().unwrap();
 
         {
-            let map = self.images.lock().unwrap();
+            let map = self.snapshot();
             if let Some(existing) = map
                 .values()
                 .find(|img| image_matches(img, trimmed) || image_matches(img, &normalized))
@@ -333,10 +352,9 @@ impl ImageStore {
             }),
             pinned: false,
         };
-        let mut map = self.images.lock().unwrap();
+        let mut map = (*self.snapshot()).clone();
         map.entry(image_id.clone()).or_insert(record);
-        save_image_index(&self.images_dir.join("index.json"), &map)?;
-        self.fs_generation.fetch_add(1, Ordering::Release);
+        self.publish(map)?;
 
         Ok(CriPullImageResult {
             image_ref: image_id,
@@ -345,45 +363,42 @@ impl ImageStore {
 
     pub fn remove(&self, image: CriImageSpec) -> Result<()> {
         ensure!(!image.image.is_empty(), "image reference must not be empty");
-        // Rename the image directory aside under the index lock (O(1)) so a concurrent
-        // re-pull of the same digest cannot collide, then perform the recursive delete
-        // completely outside the mutex to avoid stalling ImageStatus/CreateContainer.
-        let dir_to_delete = {
-            let mut map = self.images.lock().unwrap();
-            let target_id = map
+        let staged = {
+            let _writer = self.writer.lock().unwrap();
+            let snapshot = self.snapshot();
+            let Some(target) = snapshot
                 .values()
                 .find(|img| image_matches(img, &image.image))
-                .map(|img| img.id.clone());
-            if let Some(id) = target_id {
-                map.remove(&id);
-                let _ = save_image_index(&self.images_dir.join("index.json"), &map);
-                id.strip_prefix("sha256:")
-                    .filter(|hex| hex.len() >= 24)
-                    .and_then(|hex| {
-                        static RM_SEQ: AtomicU64 = AtomicU64::new(0);
-                        let src = self.images_dir.join(&hex[..24]);
-                        if !src.exists() {
-                            return None;
-                        }
-                        let seq = RM_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let staged = self.images_dir.join(format!(
-                            ".rm-{}-{}-{seq}",
-                            &hex[..24],
-                            std::process::id()
-                        ));
-                        match std::fs::rename(&src, &staged) {
-                            Ok(()) => Some(staged),
-                            Err(_) => Some(src),
-                        }
-                    })
-            } else {
+            else {
                 return Ok(());
+            };
+            let hex = target.id.strip_prefix("sha256:").unwrap_or_default();
+            ensure!(
+                hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid image digest"
+            );
+            let mut map = (*snapshot).clone();
+            map.remove(&target.id);
+            let src = self.images_dir.join(&hex[..24]);
+            static RM_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = RM_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staged =
+                self.images_dir
+                    .join(format!(".rm-{}-{}-{seq}", &hex[..24], std::process::id()));
+            // An index write may block or fail. Keep the published rootfs usable
+            // until readers can observe the successful removal.
+            self.publish(map)?;
+            match std::fs::rename(&src, &staged) {
+                Ok(()) => Some(staged),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
             }
         };
-        if let Some(dir) = dir_to_delete {
-            let _ = std::fs::remove_dir_all(dir);
+        // Never fall back to removing the live path. A fresh pull may own it.
+        if let Some(dir) = staged {
+            std::fs::remove_dir_all(dir)?;
+            self.fs_generation.fetch_add(1, Ordering::Release);
         }
-        self.fs_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -526,9 +541,14 @@ fn save_image_index(path: &Path, images: &BTreeMap<String, CriImage>) -> Result<
     let raw = serde_json::to_vec_pretty(images)?;
     let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, raw)?;
-    crate::cri::layers::set_file_0644(&tmp);
-    std::fs::rename(&tmp, path)?;
+    let result = std::fs::write(&tmp, raw).and_then(|()| {
+        crate::cri::layers::set_file_0644(&tmp);
+        std::fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
     Ok(())
 }
 
@@ -576,6 +596,85 @@ fn dir_usage(dir: &Path) -> std::io::Result<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local(name: &str) -> CriImageSpec {
+        CriImageSpec {
+            image: format!("oci-local://{name}:1"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inventory_reads_the_committed_index_while_a_writer_is_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path().to_owned());
+        let pulled = store.pull(local("one"), None, None).unwrap();
+        let image = CriImageSpec {
+            image: pulled.image_ref.clone(),
+            ..Default::default()
+        };
+        let writer = store.writer.lock().unwrap();
+        let mut pending = (*store.snapshot()).clone();
+        pending.get_mut(&pulled.image_ref).unwrap().pinned = true;
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = &store;
+            scope.spawn(move || {
+                assert_eq!(reader.count(), 1);
+                assert!(!reader.list(None).unwrap().images[0].pinned);
+                assert!(!reader.status(image, true).unwrap().image.unwrap().pinned);
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            store.publish(pending).unwrap();
+            drop(writer);
+            result.expect("inventory waited for the writer");
+        });
+        assert!(store.list(None).unwrap().images[0].pinned);
+        let reopened = ImageStore::open(dir.path().to_owned());
+        assert_eq!(store.list(None).unwrap(), reopened.list(None).unwrap());
+    }
+
+    #[test]
+    fn failed_index_replace_keeps_the_prior_image_and_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path().to_owned());
+        let pulled = store.pull(local("one"), None, None).unwrap();
+        let index = dir.path().join("index.json");
+        std::fs::rename(&index, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        assert!(store.pull(local("two"), None, None).is_err());
+        assert_eq!(store.count(), 1);
+        let spec = CriImageSpec {
+            image: pulled.image_ref.clone(),
+            ..Default::default()
+        };
+        assert!(store.remove(spec.clone()).is_err());
+        assert_eq!(store.count(), 1);
+        assert!(store.rootfs_dir(&pulled.image_ref).is_some());
+        assert!(dir.path().read_dir().unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            !name.starts_with("index.json.tmp-") && !name.starts_with(".rm-")
+        }));
+        std::fs::remove_dir(&index).unwrap();
+        store.remove(spec).unwrap();
+        assert_eq!(ImageStore::open(dir.path().to_owned()).count(), 0);
+    }
+
+    #[test]
+    fn independent_pulls_keep_both_commits_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path().to_owned());
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.pull(local("one"), None, None).unwrap());
+            scope.spawn(|| store.pull(local("two"), None, None).unwrap());
+        });
+        let reopened = ImageStore::open(dir.path().to_owned());
+        assert_eq!(reopened.count(), 2);
+        assert_eq!(store.list(None).unwrap(), reopened.list(None).unwrap());
+    }
 
     #[test]
     fn concurrent_pulls_of_one_image_share_a_gate() {

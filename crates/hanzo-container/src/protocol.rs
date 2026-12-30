@@ -3601,9 +3601,17 @@ const MAX_ZAP_DISPATCH_WORKERS: usize = 64;
 /// (image pulls, rootfs materialization, CNI, VM start/stop/exec/checkpoint) dispatch onto
 /// the shared RPC pool so a slow call never head-of-line blocks subsequent requests sent on
 /// the same multiplexed `zap+unix://` socket.
-const fn opcode_runs_concurrently(opcode: ZapOpcode) -> bool {
+const fn runs_concurrently(req: &TaskRpcRequest) -> bool {
+    // Verbose status samples process trees and smaps. A relist on the same
+    // connection must not wait for a process blocked on filesystem I/O.
+    if matches!(
+        req,
+        TaskRpcRequest::CriContainerStatus { verbose: true, .. }
+    ) {
+        return true;
+    }
     !matches!(
-        opcode,
+        req.opcode(),
         ZapOpcode::Shutdown
             | ZapOpcode::Capabilities
             | ZapOpcode::Connect
@@ -3637,10 +3645,24 @@ fn write_encoded_unix_frame(
 ) -> io::Result<()> {
     let res = {
         let mut w = writer.lock().unwrap();
-        w.write_all(tx_buf).and_then(|()| w.flush())
+        let result = w.write_all(tx_buf).and_then(|()| w.flush());
+        if result.is_err() {
+            // A partial frame makes this stream unusable. Close it before another
+            // response takes the writer and wake the reader even on worker errors.
+            let _ = w.0.shutdown(Shutdown::Both);
+        }
+        result
     };
     maybe_shrink_scratch(tx_buf);
     res
+}
+
+fn configure_unix_peer(stream: &UnixStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    // Idle clients are fine. A peer that stops consuming responses must
+    // not tie up a reader and dispatch workers indefinitely.
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))
 }
 
 fn serve_zap_unix_conn(
@@ -3685,7 +3707,7 @@ fn serve_zap_unix_conn(
                 }
             };
 
-        if opcode_runs_concurrently(header.opcode) {
+        if runs_concurrently(&req) {
             dispatch_pool.submit(UnixRpcJob {
                 header,
                 req,
@@ -3783,7 +3805,6 @@ pub fn serve_zap_unix_listener(listener: ZapUnixListener, service: Arc<TaskServi
                 if !svc_rpc.runtime().is_shutdown() {
                     tracing::warn!("ZAP write error on zap+unix: {e:#}");
                 }
-                let _ = job.writer.lock().unwrap().0.shutdown(Shutdown::Both);
             }
         },
     ));
@@ -3827,8 +3848,10 @@ pub fn serve_zap_unix_listener(listener: ZapUnixListener, service: Arc<TaskServi
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(None);
+                if let Err(e) = configure_unix_peer(&stream) {
+                    tracing::warn!("cannot configure ZAP peer: {e}");
+                    continue;
+                }
                 pool.submit(stream);
             }
             Err(e)
@@ -4129,6 +4152,40 @@ mod tests {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use std::collections::HashMap;
     use std::io::Cursor;
+
+    #[test]
+    fn process_sampling_leaves_the_reader_free_for_health_and_inventory() {
+        let status = |verbose| TaskRpcRequest::CriContainerStatus {
+            container_id: "working".into(),
+            verbose,
+        };
+        assert!(runs_concurrently(&status(true)));
+        assert!(!runs_concurrently(&status(false)));
+        assert!(!runs_concurrently(&TaskRpcRequest::CriStatus {
+            verbose: false
+        }));
+        assert!(!runs_concurrently(&TaskRpcRequest::CriListPodSandbox {
+            filter: None
+        }));
+        assert!(!runs_concurrently(&TaskRpcRequest::CriListContainers {
+            filter: None
+        }));
+    }
+
+    #[test]
+    fn failed_frame_closes_both_directions_before_releasing_the_writer() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        configure_unix_peer(&stream).unwrap();
+        assert!(stream.read_timeout().unwrap().is_none());
+        assert_eq!(
+            stream.write_timeout().unwrap(),
+            Some(Duration::from_secs(10))
+        );
+        let writer = Mutex::new(SharedUnixStream(Arc::new(stream)));
+        peer.shutdown(Shutdown::Read).unwrap();
+        assert!(write_encoded_unix_frame(&writer, &mut vec![1; 256]).is_err());
+        assert!(peer.write_all(&[1]).is_err());
+    }
 
     fn write_sandbox_bundle(dir: &Path) {
         std::fs::create_dir_all(dir.join("rootfs")).unwrap();
