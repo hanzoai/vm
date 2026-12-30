@@ -561,7 +561,7 @@ fn build_bearer_token_request(
     agent: &ureq::Agent,
     token_url: &str,
     challenge: &AuthChallenge,
-    auth: Option<&CriAuthConfig>,
+    basic_auth: Option<&str>,
     remaining: Duration,
 ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     let mut req = agent
@@ -575,16 +575,13 @@ fn build_bearer_token_request(
     if let Some(scope) = challenge.params.get("scope") {
         req = req.query("scope", scope);
     }
-    if let Some(basic) = basic_auth_header(auth) {
-        req = req.header("Authorization", &basic);
+    if let Some(basic) = basic_auth {
+        req = req.header("Authorization", basic);
     }
     req
 }
 
-fn parse_bearer_token_response(
-    token_url: &str,
-    resp: ureq::http::Response<ureq::Body>,
-) -> Result<String> {
+fn read_bearer_token_response(resp: ureq::http::Response<ureq::Body>) -> Result<(u16, Vec<u8>)> {
     let status = resp.status().as_u16();
     let body = resp
         .into_body()
@@ -592,18 +589,64 @@ fn parse_bearer_token_response(
         .limit(1024 * 1024)
         .read_to_vec()
         .context("reading Bearer token response")?;
+    Ok((status, body))
+}
+
+fn parse_bearer_token_body(token_url: &str, status: u16, body: &[u8]) -> Result<String> {
     ensure!(
         (200..300).contains(&status),
         "Bearer token exchange at {token_url} failed with HTTP {status}: {}",
         String::from_utf8_lossy(&body[..body.len().min(256)])
     );
     let parsed: TokenResponse =
-        serde_json::from_slice(&body).context("parsing Bearer token JSON response")?;
+        serde_json::from_slice(body).context("parsing Bearer token JSON response")?;
     parsed
         .token
         .filter(|t| !t.is_empty())
         .or_else(|| parsed.access_token.filter(|t| !t.is_empty()))
         .ok_or_else(|| anyhow::anyhow!("Bearer token response from {token_url} contained no token"))
+}
+
+fn exchange_bearer_token_at(
+    agent: &ureq::Agent,
+    token_url: &str,
+    challenge: &AuthChallenge,
+    basic_auth: Option<&str>,
+    retries: &mut Retries,
+    use_retries: bool,
+) -> Result<String> {
+    let send = |retries: &mut Retries, basic: Option<&str>| -> Result<(u16, Vec<u8>)> {
+        let resp = if use_retries {
+            retries
+                .get(|remaining| {
+                    build_bearer_token_request(agent, token_url, challenge, basic, remaining).call()
+                })
+                .with_context(|| format!("requesting Bearer token from {token_url}"))?
+        } else {
+            let remaining = retries.remaining();
+            ensure!(!remaining.is_zero(), "OCI pull request deadline exceeded");
+            build_bearer_token_request(agent, token_url, challenge, basic, remaining)
+                .call()
+                .with_context(|| format!("requesting Bearer token from mirror {token_url}"))?
+        };
+        read_bearer_token_response(resp)
+    };
+
+    let (mut status, mut body) = send(retries, basic_auth)?;
+
+    // If credentials from imagePullSecrets are stale/unrecognized (401/403), retry once
+    // anonymously so public repositories (e.g. oci.hanzo.ai/hanzoai/*) still pull cleanly,
+    // matching containerd/Docker behavior. Preserve the original error if anonymous also fails.
+    if basic_auth.is_some() && matches!(status, 401 | 403) && !retries.remaining().is_zero() {
+        if let Ok((anon_status, anon_body)) = send(retries, None) {
+            if (200..300).contains(&anon_status) {
+                status = anon_status;
+                body = anon_body;
+            }
+        }
+    }
+
+    parse_bearer_token_body(token_url, status, &body)
 }
 
 fn exchange_bearer_token(
@@ -618,25 +661,22 @@ fn exchange_bearer_token(
         .get("realm")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Bearer challenge missing realm parameter"))?;
+    let basic = basic_auth_header(auth);
 
     if let Some(local_realm) = mirror_base
         .and_then(|base| rewrite_realm_for_mirror(realm, base))
         .filter(|rewritten| rewritten != realm)
     {
         ensure_allowed_oci_url(&local_realm)?;
-        let remaining = retries.remaining();
-        if !remaining.is_zero() {
-            let local_attempt = build_bearer_token_request(
+        if !retries.remaining().is_zero() {
+            match exchange_bearer_token_at(
                 agent,
                 &local_realm,
                 challenge,
-                auth,
-                remaining,
-            )
-            .call()
-            .with_context(|| format!("requesting Bearer token from mirror {local_realm}"))
-            .and_then(|resp| parse_bearer_token_response(&local_realm, resp));
-            match local_attempt {
+                basic.as_deref(),
+                retries,
+                false,
+            ) {
                 Ok(token) => return Ok(token),
                 Err(err) => {
                     tracing::debug!(
@@ -651,10 +691,7 @@ fn exchange_bearer_token(
     }
 
     ensure_allowed_oci_url(realm)?;
-    let resp = retries
-        .get(|remaining| build_bearer_token_request(agent, realm, challenge, auth, remaining).call())
-        .with_context(|| format!("requesting Bearer token from {realm}"))?;
-    parse_bearer_token_response(realm, resp)
+    exchange_bearer_token_at(agent, realm, challenge, basic.as_deref(), retries, true)
 }
 
 pub(crate) fn registries_yaml_path() -> PathBuf {
@@ -833,5 +870,96 @@ configs:
             ch.params.get("scope").map(String::as_str),
             Some("repository:library/alpine:pull")
         );
+    }
+
+    fn spawn_mock_token_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<bool>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut saw_auth = Vec::new();
+            for (status_line, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                saw_auth.push(req_str.contains("authorization: basic "));
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            saw_auth
+        });
+        (format!("http://{addr}/v2/token"), handle)
+    }
+
+    #[test]
+    fn bearer_token_exchange_falls_back_to_anonymous_on_stale_basic_401() {
+        let (realm, srv) = spawn_mock_token_server(vec![
+            (
+                "401 Unauthorized",
+                r#"{"errors":[{"code":"UNAUTHORIZED","message":""}]}"#,
+            ),
+            ("200 OK", r#"{"token":"anon-public-token"}"#),
+        ]);
+        let mut params = BTreeMap::new();
+        params.insert("realm".to_string(), realm);
+        params.insert("service".to_string(), "registry".to_string());
+        params.insert("scope".to_string(), "repository:hanzoai/edge:pull".to_string());
+        let challenge = AuthChallenge {
+            scheme: "bearer".to_string(),
+            params,
+        };
+        let auth = CriAuthConfig {
+            username: "stale".to_string(),
+            password: "expired".to_string(),
+            ..Default::default()
+        };
+        let agent = build_http_agent().unwrap();
+        let mut retries = Retries::new();
+        let token =
+            exchange_bearer_token(&agent, &challenge, Some(&auth), None, &mut retries).unwrap();
+        assert_eq!(token, "anon-public-token");
+        let saw_auth = srv.join().unwrap();
+        assert_eq!(saw_auth, vec![true, false]);
+    }
+
+    #[test]
+    fn bearer_token_exchange_fails_when_private_repo_rejects_both_basic_and_anon() {
+        let (realm, srv) = spawn_mock_token_server(vec![
+            (
+                "401 Unauthorized",
+                r#"{"errors":[{"code":"UNAUTHORIZED","message":"bad creds"}]}"#,
+            ),
+            (
+                "401 Unauthorized",
+                r#"{"errors":[{"code":"UNAUTHORIZED","message":"private repo"}]}"#,
+            ),
+        ]);
+        let mut params = BTreeMap::new();
+        params.insert("realm".to_string(), realm);
+        params.insert("service".to_string(), "registry".to_string());
+        params.insert("scope".to_string(), "repository:hanzoai/edge:pull".to_string());
+        let challenge = AuthChallenge {
+            scheme: "bearer".to_string(),
+            params,
+        };
+        let auth = CriAuthConfig {
+            username: "stale".to_string(),
+            password: "expired".to_string(),
+            ..Default::default()
+        };
+        let agent = build_http_agent().unwrap();
+        let mut retries = Retries::new();
+        let err = exchange_bearer_token(&agent, &challenge, Some(&auth), None, &mut retries)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 401") && msg.contains("bad creds"), "got: {msg}");
+        let saw_auth = srv.join().unwrap();
+        assert_eq!(saw_auth, vec![true, false]);
     }
 }
