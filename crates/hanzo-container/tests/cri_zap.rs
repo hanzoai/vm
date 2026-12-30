@@ -408,6 +408,34 @@ fn zap_cri_full_20_method_lifecycle_over_unix_socket() {
         other => panic!("unexpected CriExecSync result: {other:?}"),
     }
 
+    // A simulated long-running exec has no exit outcome. An RPC error
+    // must not be confused with a successful probe or a completed failure.
+    let unfinished = client
+        .call(&TaskRpcRequest::CriExecSync {
+            container_id: container_id.clone(),
+            cmd: vec!["sleep".into(), "60".into()],
+            timeout: 1,
+        })
+        .unwrap();
+    assert_ne!(unfinished.code, RpcCode::Ok);
+    assert!(unfinished.result.is_none());
+    assert_eq!(svc.runtime().pids(&container_id).unwrap().len(), 1);
+    let exec_files = std::fs::read_dir(tmp.path().join("cri/exec")).unwrap();
+    assert_eq!(exec_files.count(), 0);
+
+    let failed = client
+        .call(&TaskRpcRequest::CriExecSync {
+            container_id: container_id.clone(),
+            cmd: vec!["false".into()],
+            timeout: 1,
+        })
+        .unwrap();
+    assert_eq!(failed.code, RpcCode::Ok);
+    match failed.result {
+        Some(TaskRpcResult::CriExecSync(r)) => assert_eq!(r.exit_code, 1),
+        other => panic!("expected a completed probe failure, got {other:?}"),
+    }
+
     // 6. Stop + Remove container, Stop + Remove sandbox, Remove image
     assert_eq!(
         client

@@ -737,6 +737,16 @@ impl MicroVmInstance for SimulatedVmInstance {
         process: &ProcessPlan,
         stdio: &StdioSpec,
     ) -> Result<Arc<dyn GuestProcessHandle>> {
+        self.spawn_task("", false, process, stdio)
+    }
+
+    fn spawn_task(
+        &self,
+        _id: &str,
+        exec: bool,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
         let st = *self.state.lock().unwrap();
         ensure!(
             st == SandboxState::Running,
@@ -751,9 +761,16 @@ impl MicroVmInstance for SimulatedVmInstance {
                 .open(&stdio.stdout)
                 .and_then(|mut f| writeln!(f, "exec:{}", process.args.join(" ")));
         }
+        // Model completed built-in commands in the simulator itself. Main
+        // processes and other execs remain running until explicitly signalled.
+        let completed = match (exec, process.args.first().map(String::as_str)) {
+            (true, Some("echo" | "true")) => Some((0, now_unix_ns())),
+            (true, Some("false")) => Some((1, now_unix_ns())),
+            _ => None,
+        };
         Ok(Arc::new(SimulatedProcess {
             pid,
-            exit_status: Mutex::new(None),
+            exit_status: Mutex::new(completed),
             signals: Mutex::new(Vec::new()),
             pty_size: Mutex::new((24, 80)),
             stdin_closed: Mutex::new(false),

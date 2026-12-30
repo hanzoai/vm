@@ -884,10 +884,14 @@ impl CriService {
                 let _ = self.runtime.delete(container_id, &exec_id);
                 outcome.exit_status as i32
             }
-            Err(_) => {
+            Err(err) => {
                 let _ = self.runtime.kill(container_id, &exec_id, 15, false);
                 let _ = self.runtime.delete(container_id, &exec_id);
-                0
+                let _ = std::fs::remove_file(&stdout_path);
+                let _ = std::fs::remove_file(&stderr_path);
+                // Without a completed wait there is no command exit status.
+                // Return an RPC error so probes cannot mistake this for success.
+                return Err(err);
             }
         };
 
