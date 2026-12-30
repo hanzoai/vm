@@ -502,6 +502,8 @@ fn cmd_serve(
         Arc::new(RuntimeManager::native(cfg))
     };
     let service = Arc::new(TaskService::with_state_dir(rt, cli.state_dir.clone()));
+    // Sandboxes live in this process alone, so any left from before are orphans.
+    service.cri().reclaim();
 
     match (sock_path, listen_addr, tcp_tls) {
         (Some(sock), Some(addr), Some(tls_cfg)) => {

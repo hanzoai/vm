@@ -108,9 +108,6 @@ impl CriService {
     pub fn with_cni(runtime: Arc<RuntimeManager>, state_dir: PathBuf, cni: CniManager) -> Self {
         let cri_dir = state_dir.join("cri");
         let images = ImageStore::open(cri_dir.join("images"));
-        // No sandbox is tracked yet: release what gone processes left attached
-        // before the first request can ask for an address.
-        cni.reclaim();
         Self {
             runtime,
             cri_dir,
@@ -119,6 +116,14 @@ impl CriService {
             state: Mutex::new(CriState::default()),
             seq: AtomicU64::new(1),
         }
+    }
+
+    /// Release what gone processes left attached, on a thread of its own so no
+    /// plugin holds up the caller. Safe beside new sandboxes: an address stays
+    /// leased until its `DEL`, and a live sandbox's record is locked.
+    pub fn reclaim(&self) -> std::thread::JoinHandle<()> {
+        let cni = self.cni.clone();
+        std::thread::spawn(move || cni.reclaim())
     }
 
     /// Borrow the underlying persistent OCI [`ImageStore`].

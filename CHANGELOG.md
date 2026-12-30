@@ -4,7 +4,9 @@
 
 - `hanzo-container`: a sandbox's CNI attachment is recorded in `/var/lib/cni/hanzo`
   before `ADD`. A starting runtime kills what still runs in the netns of a gone
-  owner and runs `DEL` for it, so its address returns to the pool.
+  owner and runs `DEL` for it, so its address returns to the pool. It does so beside
+  serving, and a CNI plugin call still running after 60 s is killed; its record
+  stays for the next start.
 
 - `vm-linux`: the native KVM backend's own virtio-fs device translates owners as
   `vm-ch` has `virtiofsd` do: a VM started by a user other than root or 1000
