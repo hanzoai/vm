@@ -1,6 +1,6 @@
 //! Native binary ZAP CRI (`RuntimeService` + `ImageService`) for `hanzo-vm`.
 //!
-//! Backs all 19 core Kubelet CRI operations over `ZAP\x01` binary frames (`zap+unix://` /
+//! Backs all 19 core Kubelet CRI operations over `ZAP1` binary frames (`zap+unix://` /
 //! `zap+tcp://`) directly against [`RuntimeManager`], [`ImageStore`], and [`CniManager`],
 //! with zero `ttrpc`, zero `protobuf`, and zero `containerd`.
 
@@ -161,7 +161,11 @@ impl CriService {
             CriRuntimeCondition {
                 condition_type: "RuntimeReady".into(),
                 status: ready,
-                reason: if ready { String::new() } else { "Shutdown".into() },
+                reason: if ready {
+                    String::new()
+                } else {
+                    "Shutdown".into()
+                },
                 message: String::new(),
             },
             CriRuntimeCondition {
@@ -186,7 +190,10 @@ impl CriService {
             info.insert("containers".into(), st.containers.len().to_string());
             info.insert("images".into(), self.images.count().to_string());
         }
-        Ok(TaskRpcResult::CriStatus(CriStatusResult { conditions, info }))
+        Ok(TaskRpcResult::CriStatus(CriStatusResult {
+            conditions,
+            info,
+        }))
     }
 
     pub fn run_pod_sandbox(
@@ -208,7 +215,9 @@ impl CriService {
         let bundle_dir = self.cri_dir.join("bundles").join(&sandbox_id);
 
         let host_network = is_host_network(&config);
-        let cni_attachment = self.cni.setup_sandbox(&sandbox_id, &name, &ns, host_network)?;
+        let cni_attachment = self
+            .cni
+            .setup_sandbox(&sandbox_id, &name, &ns, host_network)?;
         let network = cni_attachment
             .as_ref()
             .map(|a| a.network.clone())
@@ -313,7 +322,10 @@ impl CriService {
     }
 
     pub fn stop_pod_sandbox(&self, pod_sandbox_id: &str) -> Result<TaskRpcResult> {
-        ensure!(!pod_sandbox_id.is_empty(), "pod_sandbox_id must not be empty");
+        ensure!(
+            !pod_sandbox_id.is_empty(),
+            "pod_sandbox_id must not be empty"
+        );
         let child_ids: Vec<String> = {
             let st = self.state.lock().unwrap();
             if !st.sandboxes.contains_key(pod_sandbox_id) {
@@ -356,7 +368,10 @@ impl CriService {
     }
 
     pub fn remove_pod_sandbox(&self, pod_sandbox_id: &str) -> Result<TaskRpcResult> {
-        ensure!(!pod_sandbox_id.is_empty(), "pod_sandbox_id must not be empty");
+        ensure!(
+            !pod_sandbox_id.is_empty(),
+            "pod_sandbox_id must not be empty"
+        );
         let (child_ids, sb_bundle, cni_to_teardown) = {
             let mut st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get_mut(pod_sandbox_id) else {
@@ -393,12 +408,11 @@ impl CriService {
         Ok(TaskRpcResult::Empty)
     }
 
-    pub fn pod_sandbox_status(
-        &self,
-        pod_sandbox_id: &str,
-        verbose: bool,
-    ) -> Result<TaskRpcResult> {
-        ensure!(!pod_sandbox_id.is_empty(), "pod_sandbox_id must not be empty");
+    pub fn pod_sandbox_status(&self, pod_sandbox_id: &str, verbose: bool) -> Result<TaskRpcResult> {
+        ensure!(
+            !pod_sandbox_id.is_empty(),
+            "pod_sandbox_id must not be empty"
+        );
         let live_state = self.runtime.state(pod_sandbox_id, "").ok();
         let mut st = self.state.lock().unwrap();
         let sb = st
@@ -434,10 +448,7 @@ impl CriService {
         ))
     }
 
-    pub fn list_pod_sandbox(
-        &self,
-        filter: Option<CriPodSandboxFilter>,
-    ) -> Result<TaskRpcResult> {
+    pub fn list_pod_sandbox(&self, filter: Option<CriPodSandboxFilter>) -> Result<TaskRpcResult> {
         let st = self.state.lock().unwrap();
         let items = st
             .sandboxes
@@ -477,7 +488,10 @@ impl CriService {
         mut config: CriContainerConfig,
         sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<TaskRpcResult> {
-        ensure!(!pod_sandbox_id.is_empty(), "pod_sandbox_id must not be empty");
+        ensure!(
+            !pod_sandbox_id.is_empty(),
+            "pod_sandbox_id must not be empty"
+        );
         let (sb_uid, sb_log_dir, sb_resolv_conf, sb_netns_path) = {
             let st = self.state.lock().unwrap();
             let sb = st
@@ -724,10 +738,7 @@ impl CriService {
         Ok(TaskRpcResult::Empty)
     }
 
-    pub fn list_containers(
-        &self,
-        filter: Option<CriContainerFilter>,
-    ) -> Result<TaskRpcResult> {
+    pub fn list_containers(&self, filter: Option<CriContainerFilter>) -> Result<TaskRpcResult> {
         let ids: Vec<String> = {
             let st = self.state.lock().unwrap();
             st.containers.keys().cloned().collect()
@@ -780,11 +791,7 @@ impl CriService {
         }))
     }
 
-    pub fn container_status(
-        &self,
-        container_id: &str,
-        verbose: bool,
-    ) -> Result<TaskRpcResult> {
+    pub fn container_status(&self, container_id: &str, verbose: bool) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         let live = self.runtime.state(container_id, "").ok();
         let mut st = self.state.lock().unwrap();
@@ -935,9 +942,11 @@ impl CriService {
         auth: Option<CriAuthConfig>,
         sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<TaskRpcResult> {
-        Ok(TaskRpcResult::CriPullImage(
-            self.images.pull(image, auth, sandbox_config)?,
-        ))
+        Ok(TaskRpcResult::CriPullImage(self.images.pull(
+            image,
+            auth,
+            sandbox_config,
+        )?))
     }
 
     pub fn remove_image(&self, image: CriImageSpec) -> Result<TaskRpcResult> {
@@ -1066,11 +1075,7 @@ fi
             digest_cache_path: None,
             ..Default::default()
         }));
-        let cni = CniManager::new(
-            tmp.path().join("no-cni"),
-            vec![],
-            tmp.path().join("netns"),
-        );
+        let cni = CniManager::new(tmp.path().join("no-cni"), vec![], tmp.path().join("netns"));
         let svc = CriService::with_cni(rt, tmp.path().to_path_buf(), cni);
 
         let sb_res = svc
@@ -1096,7 +1101,11 @@ fi
             TaskRpcResult::CriRunPodSandbox(r) => r.pod_sandbox_id,
             other => panic!("unexpected result: {other:?}"),
         };
-        let expected_resolv = tmp.path().join("cri/bundles").join(&sb_id).join("resolv.conf");
+        let expected_resolv = tmp
+            .path()
+            .join("cri/bundles")
+            .join(&sb_id)
+            .join("resolv.conf");
         assert_eq!(
             std::fs::read_to_string(&expected_resolv).unwrap(),
             "search hanzo.svc.cluster.local cluster.local\nnameserver 10.43.0.10\nnameserver 1.1.1.1\noptions ndots:5\n"
@@ -1142,7 +1151,10 @@ fi
             .iter()
             .find(|m| m.container_path == "/etc/resolv.conf")
             .expect("expected injected /etc/resolv.conf mount");
-        assert_eq!(resolv_mount.host_path, expected_resolv.display().to_string());
+        assert_eq!(
+            resolv_mount.host_path,
+            expected_resolv.display().to_string()
+        );
         assert!(resolv_mount.readonly);
 
         // Explicit /etc/resolv.conf mount must not be duplicated or overridden.

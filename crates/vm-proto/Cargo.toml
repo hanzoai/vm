@@ -2,10 +2,11 @@
 name = "vm-proto"
 version = "2.2.22"
 edition = "2021"
-description = "Shared wire protocol for Hanzo VM host/guest communication"
+description = "Shared binary protocol for Hanzo VM host/guest communication"
 license = "Apache-2.0"
 repository = "https://github.com/hanzoai/vm"
 
 [dependencies]
 crc32fast = "1"
 serde = { version = "1", features = ["derive"] }
+zap = { git = "https://factory.hanzo.ai/hanzoai/zap.git", rev = "46a536e80ac02e2519341b4138689e354c17eede", default-features = false }

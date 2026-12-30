@@ -252,6 +252,7 @@ impl VirtualMachine {
                 std::io::Error::last_os_error()
             )));
         }
+        Self::tune_vsock_buffers(sock);
 
         // Use non-blocking connect + poll to implement the timeout.
         // SO_SNDTIMEO doesn't work for AF_VSOCK on some kernels.
@@ -344,6 +345,7 @@ impl VirtualMachine {
                 std::io::Error::last_os_error()
             )));
         }
+        Self::tune_vsock_buffers(sock);
 
         let addr = libc::sockaddr_vm {
             svm_family: layout::AF_VSOCK as libc::sa_family_t,
@@ -416,6 +418,7 @@ impl VirtualMachine {
                         unsafe { libc::close(client_fd) };
                         continue;
                     }
+                    Self::tune_vsock_buffers(client_fd);
                     let stream = unsafe { TcpStream::from_raw_fd(client_fd) };
                     if tx.send(stream).is_err() {
                         break;
@@ -433,6 +436,31 @@ impl VirtualMachine {
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// Raise AF_VSOCK ring buffer window to 2 MiB to eliminate 64–256 KiB
+    /// credit-update VM-exit ping-pong on continuous streaming workloads.
+    #[inline]
+    fn tune_vsock_buffers(sock: libc::c_int) {
+        const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+        const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+        let target: u64 = 2 * 1024 * 1024;
+        unsafe {
+            let _ = libc::setsockopt(
+                sock,
+                layout::AF_VSOCK,
+                SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+                (&raw const target).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                sock,
+                layout::AF_VSOCK,
+                SO_VM_SOCKETS_BUFFER_SIZE,
+                (&raw const target).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            );
+        }
     }
 
     pub fn state(&self) -> VmState {

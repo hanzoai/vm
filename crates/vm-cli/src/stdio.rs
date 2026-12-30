@@ -418,6 +418,14 @@ fn serve_stdio_loop(
     // discovering the difference.
     sandbox.wait_ready()?;
 
+    #[cfg(unix)]
+    let _zap_control = crate::zap_control::ZapControlServer::start_from_env(
+        sandbox.clone(),
+        secret_env.clone(),
+        prepared.map(|p| p.work_rootfs.clone()),
+        line_tx.clone(),
+    )?;
+
     // Send ready notification
     send_json_shared(
         &out,

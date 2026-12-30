@@ -8,6 +8,8 @@ mod resize;
 mod signal;
 mod stamp;
 mod stdio;
+#[cfg(unix)]
+mod zap_control;
 mod zt;
 
 use std::process;
@@ -90,7 +92,10 @@ fn main() -> Result<()> {
                 println!("Hypervisor:           {}", cap.hypervisor);
                 println!("GPU backend:          {}", cap.backend);
                 if !cap.available_backends.is_empty() {
-                    println!("Available backends:   {}", cap.available_backends.join(", "));
+                    println!(
+                        "Available backends:   {}",
+                        cap.available_backends.join(", ")
+                    );
                 }
                 println!("Bridge mode:          {}", cap.bridge_mode);
                 println!("Host bridge endpoint: {}", cap.default_host_endpoint);
@@ -98,7 +103,10 @@ fn main() -> Result<()> {
                 if cap.vfio_devices.is_empty() {
                     println!("VFIO-PCI available:   no");
                 } else {
-                    println!("VFIO-PCI available:   yes ({})", cap.vfio_devices.join(", "));
+                    println!(
+                        "VFIO-PCI available:   yes ({})",
+                        cap.vfio_devices.join(", ")
+                    );
                 }
             }
         }

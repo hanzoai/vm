@@ -14,6 +14,11 @@ pub const KILL: u8 = 0x07;
 
 // Exec handshake
 pub const EXEC_REQ: u8 = 0x10;
+/// `EXEC_REQ` flag: caller sends no `STDIN` frames (`stdin` is `/dev/null`) and
+/// requests that the guest keep the vsock connection open after `EXIT`.
+pub const EXEC_FLAG_NO_STDIN: u16 = 0x0001;
+/// `EXIT` flag: guest kept the vsock connection open in its request loop.
+pub const EXIT_FLAG_KEEPALIVE: u16 = 0x0001;
 
 // Mount handshake
 pub const MOUNT_REQ: u8 = 0x11;
@@ -89,7 +94,12 @@ pub fn compute_frame_crc(hdr: &[u8], payload: &[u8]) -> u32 {
 }
 
 /// Encode a 20-byte CRC-protected ZAP1 header for `payload`.
-pub fn encode_header(msg_type: u8, flags: u16, req_id: u32, payload: &[u8]) -> [u8; ZAP_HEADER_SIZE] {
+pub fn encode_header(
+    msg_type: u8,
+    flags: u16,
+    req_id: u32,
+    payload: &[u8],
+) -> [u8; ZAP_HEADER_SIZE] {
     let mut hdr = [0u8; ZAP_HEADER_SIZE];
     hdr[0..4].copy_from_slice(&ZAP_MAGIC);
     hdr[4] = ZAP_VERSION;
@@ -180,15 +190,16 @@ fn write_all_vectored(w: &mut impl Write, mut hdr: &[u8], mut payload: &[u8]) ->
     Ok(())
 }
 
-/// Write a ZAP1 binary frame with explicit flags and request ID with zero heap allocations.
-pub fn write_zap_frame(
+/// Write a ZAP1 binary frame with an explicit `max_len` payload ceiling and zero heap allocations.
+pub fn write_zap_frame_max(
     w: &mut impl Write,
     msg_type: u8,
     flags: u16,
     req_id: u32,
     payload: &[u8],
+    max_len: usize,
 ) -> io::Result<()> {
-    if payload.len() > MAX_FRAME {
+    if payload.len() > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("zap: frame payload exceeds limit: {}", payload.len()),
@@ -213,6 +224,17 @@ pub fn write_zap_frame(
         write_all_vectored(w, &hdr, payload)?;
     }
     w.flush()
+}
+
+/// Write a ZAP1 binary frame with explicit flags and request ID with zero heap allocations.
+pub fn write_zap_frame(
+    w: &mut impl Write,
+    msg_type: u8,
+    flags: u16,
+    req_id: u32,
+    payload: &[u8],
+) -> io::Result<()> {
+    write_zap_frame_max(w, msg_type, flags, req_id, payload, MAX_FRAME)
 }
 
 /// Read a single CRC-verified ZAP1 frame into a caller-owned reusable `payload` buffer.
@@ -279,22 +301,47 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
 }
 
 /// Encode `msg` with the deterministic binary codec and send it as a ZAP1 frame
-/// in a single contiguous buffer + single write syscall.
-pub fn send_bin<T: BinCodec>(w: &mut impl Write, msg_type: u8, msg: &T) -> io::Result<()> {
+/// with explicit `flags`, `req_id`, and `max_len` in a single contiguous buffer.
+pub fn send_bin_max<T: BinCodec>(
+    w: &mut impl Write,
+    msg_type: u8,
+    flags: u16,
+    req_id: u32,
+    msg: &T,
+    max_len: usize,
+) -> io::Result<()> {
     let mut writer = BinWriter::with_capacity(ZAP_HEADER_SIZE + 64);
     writer.buf.resize(ZAP_HEADER_SIZE, 0);
     msg.encode_bin(&mut writer);
     let plen = writer.buf.len() - ZAP_HEADER_SIZE;
-    if plen > MAX_FRAME {
+    if plen > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("zap: frame payload exceeds limit: {plen}"),
         ));
     }
-    let hdr = encode_header(msg_type, 0, 0, &writer.buf[ZAP_HEADER_SIZE..]);
+    let hdr = encode_header(msg_type, flags, req_id, &writer.buf[ZAP_HEADER_SIZE..]);
     writer.buf[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
     w.write_all(&writer.buf)?;
     w.flush()
+}
+
+/// Encode `msg` with the deterministic binary codec and send it as a ZAP1 frame
+/// with explicit `flags` and `req_id`.
+pub fn send_bin_with_flags<T: BinCodec>(
+    w: &mut impl Write,
+    msg_type: u8,
+    flags: u16,
+    req_id: u32,
+    msg: &T,
+) -> io::Result<()> {
+    send_bin_max(w, msg_type, flags, req_id, msg, MAX_FRAME)
+}
+
+/// Encode `msg` with the deterministic binary codec and send it as a ZAP1 frame
+/// in a single contiguous buffer + single write syscall.
+pub fn send_bin<T: BinCodec>(w: &mut impl Write, msg_type: u8, msg: &T) -> io::Result<()> {
+    send_bin_with_flags(w, msg_type, 0, 0, msg)
 }
 
 /// Try to parse a complete, CRC-verified ZAP1 frame from the front of `buf`.
@@ -720,7 +767,10 @@ mod tests {
         assert_eq!(flags, 0x0102);
         assert_eq!(req_id, 0x0304_0506);
         assert_eq!(got, payload);
-        assert_eq!(try_parse(&wire), Some((EXEC_REQ, ZAP_HEADER_SIZE, wire.len())));
+        assert_eq!(
+            try_parse(&wire),
+            Some((EXEC_REQ, ZAP_HEADER_SIZE, wire.len()))
+        );
     }
 
     #[test]
