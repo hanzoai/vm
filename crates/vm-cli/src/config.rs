@@ -20,6 +20,7 @@ pub(crate) struct Config {
     pub allow_host_writes: Option<bool>,
     pub ports: Option<Vec<String>>,
     pub mounts: Option<Vec<String>>,
+    pub shares: Option<Vec<String>>,
     pub command: Option<Vec<String>>,
     pub secrets: Option<HashMap<String, SecretEntry>>,
     pub network: Option<NetworkEntry>,

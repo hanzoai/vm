@@ -24,6 +24,11 @@ pub mod owner;
 /// A share served by a hanzoai/vfs Volume: `vfs+unix:<socket>`.
 pub mod volume;
 
+/// Workload-aware virtio-fs cache modes (`Direct` vs `Writeback`) and share specs.
+pub mod vfs;
+
+pub use vfs::{VirtioFsCacheMode, VirtioFsShareSpec, MAX_VIRTIO_FS_TAG_LEN};
+
 /// OS-native GPU acceleration modes, host capabilities, and bridge protocol constants.
 pub mod gpu;
 

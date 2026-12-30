@@ -79,8 +79,8 @@ pub struct VmCreateConfig {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
-    /// Virtio-fs mounts: (tag, host_path, read_only, direct_io).
-    pub mounts: Vec<(String, String, bool, bool)>,
+    /// Virtio-fs mounts: (tag, host_path, read_only, cache_mode).
+    pub mounts: Vec<(String, String, bool, virtio_fs::VirtioFsCacheMode)>,
     /// Expose hardware virtualization (VMX/SVM) to the guest. x86_64 only.
     #[allow(dead_code)]
     pub nested_virt: bool,
@@ -178,7 +178,7 @@ impl KvmVm {
             mounts: snap_cfg
                 .fs
                 .into_iter()
-                .map(|m| (m.tag, m.host_path, m.read_only, m.direct_io))
+                .map(|m| (m.tag, m.host_path, m.read_only, m.cache_mode))
                 .collect(),
             nested_virt: snap_cfg.nested_virt,
             balloon: snap_cfg.balloon,
@@ -213,11 +213,11 @@ impl KvmVm {
                 .config
                 .mounts
                 .iter()
-                .map(|(tag, host_path, read_only, direct_io)| snapshot::SnapshotMount {
+                .map(|(tag, host_path, read_only, cache_mode)| snapshot::SnapshotMount {
                     tag: tag.clone(),
                     host_path: host_path.clone(),
                     read_only: *read_only,
-                    direct_io: *direct_io,
+                    cache_mode: *cache_mode,
                 })
                 .collect(),
             has_vsock: self.config.has_vsock,
@@ -370,9 +370,9 @@ impl KvmVm {
         // VM are mapped to the guest's default owner.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let owner = vm_proto::owner::Owner::of(uid, gid).unwrap_or_default();
-        for (tag, host_path, read_only, direct_io) in &config.mounts {
+        for (tag, host_path, read_only, cache_mode) in &config.mounts {
             let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only, owner)
-                .map(|fs| fs.with_direct_io(*direct_io))
+                .map(|fs| fs.with_cache_mode(*cache_mode))
                 .map_err(|e| {
                     VzError::new(format!(
                         "failed to set up virtio-fs for tag '{}': {}",

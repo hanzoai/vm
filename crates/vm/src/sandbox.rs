@@ -124,15 +124,19 @@ fn build_rootfs_command_line(
 
 // --- Mount, Disk, Balloon, and TAP types ---
 
+pub use vm_proto::VirtioFsCacheMode;
+
 /// Per-mount virtio-fs cache policy.
 ///
-/// Default is `None` (`Auto`),
-/// preserving commit `3efeaf2`: `never` forces `FOPEN_DIRECT_IO` which
-/// breaks `MAP_SHARED` mmap (`ENODEV`) for guest databases (zapdb/Badger/SQLite).
-/// Mounts that do not require `MAP_SHARED` mmap can opt into `Never` (`:nocache`
-/// / `:cache=never`) to eliminate duplicate host/guest page-cache RSS.
+/// Defaults to `Direct` (`FOPEN_DIRECT_IO` + `FUSE_DIRECT_IO_ALLOW_MMAP`) so
+/// host-shared and stateful DB mounts (`sql`, `kv`, `datastore`, `s3`) never
+/// double-cache host page-cache pages in guest RAM. CI runners, sandboxes, and
+/// read-only shared caches opt into `Writeback` (`FUSE_WRITEBACK_CACHE` +
+/// `FOPEN_KEEP_CACHE`) for accelerated directory walks and buffered writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountCacheMode {
+    Direct,
+    Writeback,
     Auto,
     Never,
     Always,
@@ -141,9 +145,27 @@ pub enum MountCacheMode {
 impl MountCacheMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Direct => "direct",
+            Self::Writeback => "writeback",
             Self::Auto => "auto",
             Self::Never => "never",
             Self::Always => "always",
+        }
+    }
+
+    pub fn to_virtio_fs_cache_mode(self) -> VirtioFsCacheMode {
+        match self {
+            Self::Writeback | Self::Always => VirtioFsCacheMode::Writeback,
+            Self::Direct | Self::Never | Self::Auto => VirtioFsCacheMode::Direct,
+        }
+    }
+}
+
+impl From<VirtioFsCacheMode> for MountCacheMode {
+    fn from(mode: VirtioFsCacheMode) -> Self {
+        match mode {
+            VirtioFsCacheMode::Direct => Self::Direct,
+            VirtioFsCacheMode::Writeback => Self::Writeback,
         }
     }
 }
@@ -154,6 +176,16 @@ pub struct MountConfig {
     pub guest_path: String,
     pub read_only: bool,
     pub cache_mode: Option<MountCacheMode>,
+}
+
+/// Named virtio-fs share (`--share tag:host_path[:ro|:rw][:direct|:writeback]`)
+/// exposed directly as a virtio-fs device with tag `tag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareConfig {
+    pub tag: String,
+    pub host_path: String,
+    pub read_only: bool,
+    pub cache_mode: VirtioFsCacheMode,
 }
 
 /// Host page-cache policy for a secondary `virtio-blk` disk.
@@ -231,6 +263,7 @@ pub struct VmConfigBuilder {
     guest_cidr: Option<String>,
     nbd_uri: Option<String>,
     mounts: Vec<MountConfig>,
+    shares: Vec<ShareConfig>,
     sync_disk: bool,
     gpu_mode: GpuMode,
     gpu_bridge_port: Option<u16>,
@@ -259,6 +292,7 @@ impl VmConfigBuilder {
             guest_cidr: None,
             nbd_uri: None,
             mounts: Vec::new(),
+            shares: Vec::new(),
             sync_disk: true,
             gpu_mode: GpuMode::None,
             gpu_bridge_port: None,
@@ -396,6 +430,12 @@ impl VmConfigBuilder {
     /// Add a host directory mount (virtio-fs).
     pub fn mount(mut self, config: MountConfig) -> Self {
         self.mounts.push(config);
+        self
+    }
+
+    /// Expose a named host directory share over virtio-fs (`--share`).
+    pub fn share(mut self, config: ShareConfig) -> Self {
+        self.shares.push(config);
         self
     }
 
@@ -615,6 +655,16 @@ impl VmConfigBuilder {
                 guest_path: m.guest_path.clone(),
                 read_only: m.read_only,
             });
+        }
+
+        for s in &self.shares {
+            #[cfg(not(target_os = "linux"))]
+            if vm_proto::volume::socket(&s.host_path).is_some() {
+                bail!("vfs+unix: shares require the native KVM backend");
+            }
+            let shared_dir = SharedDirectory::new(&s.host_path, s.read_only)
+                .with_cache_mode(s.cache_mode.as_str());
+            fs_devices.push(VirtioFileSystemDevice::new(&s.tag, &shared_dir));
         }
 
         if !fs_devices.is_empty() {
@@ -1877,9 +1927,35 @@ mod tests {
 
     #[test]
     fn mount_cache_mode_strings_roundtrip() {
+        assert_eq!(MountCacheMode::Direct.as_str(), "direct");
+        assert_eq!(MountCacheMode::Writeback.as_str(), "writeback");
         assert_eq!(MountCacheMode::Auto.as_str(), "auto");
         assert_eq!(MountCacheMode::Never.as_str(), "never");
         assert_eq!(MountCacheMode::Always.as_str(), "always");
+        assert_eq!(
+            MountCacheMode::Direct.to_virtio_fs_cache_mode(),
+            VirtioFsCacheMode::Direct
+        );
+        assert_eq!(
+            MountCacheMode::Writeback.to_virtio_fs_cache_mode(),
+            VirtioFsCacheMode::Writeback
+        );
+        assert_eq!(
+            MountCacheMode::Never.to_virtio_fs_cache_mode(),
+            VirtioFsCacheMode::Direct
+        );
+        assert_eq!(
+            MountCacheMode::Always.to_virtio_fs_cache_mode(),
+            VirtioFsCacheMode::Writeback
+        );
+        assert_eq!(
+            MountCacheMode::from(VirtioFsCacheMode::Direct),
+            MountCacheMode::Direct
+        );
+        assert_eq!(
+            MountCacheMode::from(VirtioFsCacheMode::Writeback),
+            MountCacheMode::Writeback
+        );
     }
 
     #[test]

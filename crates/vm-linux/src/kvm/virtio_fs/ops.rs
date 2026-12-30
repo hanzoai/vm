@@ -10,7 +10,10 @@ use vm_proto::owner::Owner;
 
 use super::inodes::{at, check, handle_path, os, own, reopen, InodeTable};
 use super::wire::*;
-use super::{Dir, RequestReader, ResponseWriter};
+use super::{Dir, RequestReader, ResponseWriter, VirtioFsCacheMode};
+
+/// Entry and attribute cache TTL (seconds) for [`VirtioFsCacheMode::Writeback`] mounts.
+const WRITEBACK_CACHE_TTL_SECS: u64 = 60;
 
 /// Permission bitmask preserving sticky + rwx bits while stripping `S_ISUID | S_ISGID` (`0o6000`).
 const SAFE_MODE_MASK: u32 = 0o1777;
@@ -69,8 +72,16 @@ fn attr(meta: &Metadata, owner: Owner) -> FuseAttr {
     }
 }
 
-fn entry(nodeid: u64, meta: &Metadata, owner: Owner, direct_io: bool) -> FuseEntryOut {
-    let valid = if direct_io { 0 } else { 1 };
+fn entry(
+    nodeid: u64,
+    meta: &Metadata,
+    owner: Owner,
+    cache_mode: VirtioFsCacheMode,
+) -> FuseEntryOut {
+    let valid = match cache_mode {
+        VirtioFsCacheMode::Direct => 0,
+        VirtioFsCacheMode::Writeback => WRITEBACK_CACHE_TTL_SECS,
+    };
     FuseEntryOut {
         nodeid,
         generation: 0,
@@ -82,23 +93,27 @@ fn entry(nodeid: u64, meta: &Metadata, owner: Owner, direct_io: bool) -> FuseEnt
     }
 }
 
-fn attr_out(meta: &Metadata, owner: Owner, direct_io: bool) -> FuseAttrOut {
+fn attr_out(meta: &Metadata, owner: Owner, cache_mode: VirtioFsCacheMode) -> FuseAttrOut {
+    let valid = match cache_mode {
+        VirtioFsCacheMode::Direct => 0,
+        VirtioFsCacheMode::Writeback => WRITEBACK_CACHE_TTL_SECS,
+    };
     FuseAttrOut {
-        attr_valid: if direct_io { 0 } else { 1 },
+        attr_valid: valid,
         attr_valid_nsec: 0,
         dummy: 0,
         attr: attr(meta, owner),
     }
 }
 
-fn open_out(fh: u64, direct_io: bool) -> FuseOpenOut {
+fn open_out(fh: u64, cache_mode: VirtioFsCacheMode) -> FuseOpenOut {
+    let open_flags = match cache_mode {
+        VirtioFsCacheMode::Direct => FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES,
+        VirtioFsCacheMode::Writeback => FOPEN_KEEP_CACHE,
+    };
     FuseOpenOut {
         fh,
-        open_flags: if direct_io {
-            FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES
-        } else {
-            0
-        },
+        open_flags,
         padding: 0,
     }
 }
@@ -111,12 +126,12 @@ fn give_entry(
     name: &CStr,
     writer: &mut ResponseWriter,
     owner: Owner,
-    direct_io: bool,
+    cache_mode: VirtioFsCacheMode,
 ) -> Result<u32> {
     let meta = at(dir, name)?.metadata()?;
     let id = inodes.intern(parent, name, &meta)?;
     inodes.reclaim_if_over_cap();
-    give(writer, &entry(id, &meta, owner, direct_io)).inspect_err(|_| inodes.forget(id, 1))
+    give(writer, &entry(id, &meta, owner, cache_mode)).inspect_err(|_| inodes.forget(id, 1))
 }
 
 /// Open the regular file behind an `O_PATH` handle. The guest opens pipes, sockets and
@@ -156,15 +171,32 @@ impl Dir {
         } else {
             None
         };
-        // Only advertise what we support. FUSE_INIT_EXT + FUSE_DIRECT_IO_ALLOW_MMAP
-        // let Linux 6.6+ guests use MAP_SHARED mmap() on FOPEN_DIRECT_IO (:nocache)
-        // mounts without falling back to double-cached read/write I/O.
-        let mut allowed = FUSE_ASYNC_READ
-            | FUSE_BIG_WRITES
-            | FUSE_DONT_MASK
-            | FUSE_DO_READDIRPLUS
-            | FUSE_READDIRPLUS_AUTO
-            | FUSE_ASYNC_DIO;
+        // Workload-aware FUSE capability negotiation:
+        // - Direct: zero guest double page-cache (FOPEN_DIRECT_IO + FUSE_DIRECT_IO_ALLOW_MMAP
+        //   for Linux 6.6+ MAP_SHARED mmap on stateful DB mounts).
+        // - Writeback: guest writeback page-cache + READDIRPLUS acceleration for git/CI/sandbox
+        //   directory walks, stat storms, and build writes.
+        let mut allowed = match self.cache_mode {
+            VirtioFsCacheMode::Direct => {
+                FUSE_PARALLEL_DIROPS
+                    | FUSE_ASYNC_READ
+                    | FUSE_MAX_PAGES
+                    | FUSE_BIG_WRITES
+                    | FUSE_DONT_MASK
+                    | FUSE_ASYNC_DIO
+            }
+            VirtioFsCacheMode::Writeback => {
+                FUSE_WRITEBACK_CACHE
+                    | FUSE_PARALLEL_DIROPS
+                    | FUSE_ASYNC_READ
+                    | FUSE_MAX_PAGES
+                    | FUSE_BIG_WRITES
+                    | FUSE_DO_READDIRPLUS
+                    | FUSE_READDIRPLUS_AUTO
+                    | FUSE_DONT_MASK
+                    | FUSE_ASYNC_DIO
+            }
+        };
         let flags2 = match req_flags2 {
             Some(f2) => {
                 allowed |= FUSE_INIT_EXT;
@@ -226,7 +258,7 @@ impl Dir {
             &name,
             writer,
             self.owner,
-            self.direct_io,
+            self.cache_mode,
         )
     }
 
@@ -241,14 +273,14 @@ impl Dir {
             if let Ok(file) = self.file_for_fh(req.fh) {
                 return give(
                     writer,
-                    &attr_out(&file.metadata()?, self.owner, self.direct_io),
+                    &attr_out(&file.metadata()?, self.owner, self.cache_mode),
                 );
             }
         }
         let node = self.inodes.lock().unwrap().node(nodeid)?;
         give(
             writer,
-            &attr_out(&node.metadata()?, self.owner, self.direct_io),
+            &attr_out(&node.metadata()?, self.owner, self.cache_mode),
         )
     }
 
@@ -338,7 +370,7 @@ impl Dir {
         }
         give(
             writer,
-            &attr_out(&node.metadata()?, self.owner, self.direct_io),
+            &attr_out(&node.metadata()?, self.owner, self.cache_mode),
         )
     }
 
@@ -452,7 +484,7 @@ impl Dir {
             name,
             writer,
             self.owner,
-            self.direct_io,
+            self.cache_mode,
         )
     }
 
@@ -498,7 +530,14 @@ impl Dir {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY;
         let dir = reopen(&node, flags)?;
         let fh = fhs.insert(nodeid, flags, true, dir);
-        give(writer, &open_out(fh, false))
+        give(
+            writer,
+            &FuseOpenOut {
+                fh,
+                open_flags: 0,
+                padding: 0,
+            },
+        )
     }
 
     /// One buffer of entries. An offset is the host filesystem's own position after an
@@ -571,7 +610,7 @@ impl Dir {
                     let out = if let Some(meta) = found {
                         let id = inodes.intern(nodeid, name, &meta)?;
                         interned = Some(id);
-                        entry(id, &meta, self.owner, self.direct_io)
+                        entry(id, &meta, self.owner, self.cache_mode)
                     } else {
                         FuseEntryOut::default()
                     };
@@ -621,7 +660,7 @@ impl Dir {
         let node = inodes.node(nodeid)?;
         let file = open_regular(&node, req.flags)?;
         let fh = fhs.insert(nodeid, req.flags as i32 & !GUEST_ONLY, false, file);
-        give(writer, &open_out(fh, self.direct_io))
+        give(writer, &open_out(fh, self.cache_mode))
     }
 
     pub(super) fn op_create(
@@ -659,8 +698,8 @@ impl Dir {
         inodes.reclaim_if_over_cap();
         let fh = fhs.insert(id, req.flags as i32 & !GUEST_ONLY, false, file);
         Ok(
-            give(writer, &entry(id, &meta, self.owner, self.direct_io))?
-                + give(writer, &open_out(fh, self.direct_io))?,
+            give(writer, &entry(id, &meta, self.owner, self.cache_mode))?
+                + give(writer, &open_out(fh, self.cache_mode))?,
         )
     }
 

@@ -86,12 +86,19 @@ pub(crate) struct VmArgs {
     #[arg(short = 'p', long = "port", value_name = "HOST:GUEST")]
     pub port: Vec<String>,
 
-    /// Mount a host directory or VFS socket into the VM (HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always] or vfs+unix:SOCKET:GUEST[:ro|:rw])
+    /// Mount a host directory or VFS socket into the VM (HOST:GUEST[:ro|:rw][:direct|:writeback|:nocache|:cache=...] or vfs+unix:SOCKET:GUEST[:ro|:rw])
     #[arg(
         long = "mount",
-        value_name = "HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]"
+        value_name = "HOST:GUEST[:ro|:rw][:direct|:writeback]"
     )]
     pub mount: Vec<String>,
+
+    /// Expose a named host directory over virtio-fs (TAG:HOST_PATH[:ro|:rw][:direct|:writeback], repeatable)
+    #[arg(
+        long = "share",
+        value_name = "TAG:HOST_PATH[:ro|:rw][:direct|:writeback]"
+    )]
+    pub share: Vec<String>,
 
     /// Inject a secret via proxy (NAME=ENV_VAR@host1,host2)
     #[arg(long = "secret", value_name = "NAME=ENV@HOSTS")]
@@ -598,14 +605,25 @@ mod tests {
             "run",
             "--mount",
             "./logs:/var/log/app:rw:nocache",
+            "--share",
+            "workspace:./repo:rw:writeback",
+            "--share",
+            "cache:/var/cache/hanzo-vfs:ro:writeback",
             "--disk",
             "/var/lib/hanzo/sql.raw:rw:direct:discard",
             "true",
         ])
-        .expect("mount cache and disk options parse");
+        .expect("mount cache, share, and disk options parse");
         match parsed.command {
             Commands::Run { vm, .. } => {
                 assert_eq!(vm.mount, vec!["./logs:/var/log/app:rw:nocache".to_string()]);
+                assert_eq!(
+                    vm.share,
+                    vec![
+                        "workspace:./repo:rw:writeback".to_string(),
+                        "cache:/var/cache/hanzo-vfs:ro:writeback".to_string(),
+                    ]
+                );
                 assert_eq!(
                     vm.disk,
                     vec!["/var/lib/hanzo/sql.raw:rw:direct:discard".to_string()]

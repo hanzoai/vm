@@ -1,10 +1,12 @@
-/// Stores host directory path and read-only flag for virtiofs sharing.
-/// On Linux arm64 KVM (`vm-linux`), virtio-fs is served in-process by
-/// `kvm::virtio_fs`; this type holds config and is consumed by VirtualMachine.
+pub use vm_proto::{VirtioFsCacheMode, VirtioFsShareSpec};
+
+/// Stores host directory path, read-only flag, and cache mode for virtiofs sharing.
+/// On Linux KVM (`vm-linux`), virtio-fs is served in-process by `kvm::virtio_fs`;
+/// this type holds config and is consumed by VirtualMachine.
 pub struct SharedDirectory {
     pub(crate) path: String,
     pub(crate) read_only: bool,
-    pub(crate) direct_io: bool,
+    pub(crate) cache_mode: VirtioFsCacheMode,
 }
 
 impl SharedDirectory {
@@ -12,14 +14,21 @@ impl SharedDirectory {
         SharedDirectory {
             path: path.to_string(),
             read_only,
-            direct_io: false,
+            cache_mode: VirtioFsCacheMode::default(),
         }
     }
 
-    /// Configure per-mount cache mode (`"auto"`, `"never"`, `"always"`).
-    /// `"never"` enables `FOPEN_DIRECT_IO` and zero entry/attr cache TTLs.
+    /// Configure per-mount cache mode (`"direct"`/`"never"`/`"nocache"` -> `Direct`,
+    /// `"writeback"`/`"always"` -> `Writeback`). Defaults to `Direct` so host-shared
+    /// and stateful database mounts never double-cache host page-cache pages in guest RAM.
     pub fn with_cache_mode(mut self, mode: &str) -> Self {
-        self.direct_io = mode.eq_ignore_ascii_case("never");
+        self.cache_mode = VirtioFsCacheMode::parse(mode).unwrap_or(VirtioFsCacheMode::Direct);
+        self
+    }
+
+    /// Set an explicit [`VirtioFsCacheMode`] without string parsing.
+    pub fn with_virtio_cache_mode(mut self, mode: VirtioFsCacheMode) -> Self {
+        self.cache_mode = mode;
         self
     }
 }
@@ -28,7 +37,7 @@ pub struct VirtioFileSystemDevice {
     pub(crate) tag: String,
     pub(crate) host_path: String,
     pub(crate) read_only: bool,
-    pub(crate) direct_io: bool,
+    pub(crate) cache_mode: VirtioFsCacheMode,
 }
 
 impl VirtioFileSystemDevice {
@@ -37,7 +46,7 @@ impl VirtioFileSystemDevice {
             tag: tag.to_string(),
             host_path: directory.path.clone(),
             read_only: directory.read_only,
-            direct_io: directory.direct_io,
+            cache_mode: directory.cache_mode,
         }
     }
 }

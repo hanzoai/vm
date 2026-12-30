@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use kvm_ioctls::VmFd;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vm_proto::owner::Owner;
+pub use vm_proto::VirtioFsCacheMode;
 
 use super::devices::{
     avail_idx, avail_ring_entry, write_used, IrqState, VirtioBackend, VirtioQueueState,
@@ -458,7 +459,7 @@ struct Dir {
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
     read_only: bool,
-    direct_io: bool,
+    cache_mode: VirtioFsCacheMode,
     /// Guest ids to host ids and back.
     owner: Owner,
 }
@@ -511,7 +512,7 @@ impl VirtioFsBackend {
                     inodes: Arc::new(Mutex::new(inodes)),
                     fhs: Arc::new(Mutex::new(FhTable::new(limits.max_open_fds))),
                     read_only,
-                    direct_io: false,
+                    cache_mode: VirtioFsCacheMode::default(),
                     owner,
                 })
             }
@@ -522,13 +523,12 @@ impl VirtioFsBackend {
         })
     }
 
-    /// When `true` (`MountCacheMode::Never`), replies set `FOPEN_DIRECT_IO` on
-    /// `FUSE_OPEN`/`FUSE_CREATE` and `entry_valid = 0` / `attr_valid = 0` so the
-    /// guest kernel does not duplicate host page-cache RSS.
-    pub fn with_direct_io(mut self, direct_io: bool) -> Self {
+    /// Configure the per-mount guest caching mode (`Direct` vs `Writeback`).
+    /// Defaults to [`VirtioFsCacheMode::Direct`].
+    pub fn with_cache_mode(mut self, mode: VirtioFsCacheMode) -> Self {
         match &mut self.files {
-            Files::Dir(dir) => dir.direct_io = direct_io,
-            Files::Volume(peer) => peer.direct_io = direct_io,
+            Files::Dir(dir) => dir.cache_mode = mode,
+            Files::Volume(peer) => peer.cache_mode = mode,
         }
         self
     }

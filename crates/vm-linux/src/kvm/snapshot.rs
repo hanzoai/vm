@@ -41,8 +41,8 @@ pub struct SnapshotMount {
     pub tag: String,
     pub host_path: String,
     pub read_only: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub direct_io: bool,
+    #[serde(default)]
+    pub cache_mode: super::virtio_fs::VirtioFsCacheMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

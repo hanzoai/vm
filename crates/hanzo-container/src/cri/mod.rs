@@ -543,7 +543,15 @@ impl CriService {
             "pod_sandbox_id must not be empty"
         );
         let active = self.runtime.admit()?;
-        let (sb_uid, sb_log_dir, sb_resolv_conf, sb_netns_path, workload) = {
+        let (
+            sb_uid,
+            sb_namespace,
+            sb_annotations,
+            sb_log_dir,
+            sb_resolv_conf,
+            sb_netns_path,
+            workload,
+        ) = {
             let st = self.state.lock().unwrap();
             let sb = st
                 .sandboxes
@@ -562,6 +570,8 @@ impl CriService {
                 .map(|a| a.netns.path.display().to_string());
             (
                 sb.metadata.uid.clone(),
+                sb.metadata.namespace.clone(),
+                sb.annotations.clone(),
                 sb.log_directory.clone(),
                 sb.resolv_conf_path.clone(),
                 netns_path,
@@ -630,7 +640,7 @@ impl CriService {
         let container_id = self.next_id("ctr", &format!("{pod_sandbox_id}/{cname}"));
         let bundle_dir = self.cri_dir.join("bundles").join(&container_id);
         let has_cni = sb_netns_path.is_some();
-        let spec = build_container_oci_spec(
+        let mut spec = build_container_oci_spec(
             &pod_sandbox_id,
             (!effective_uid.is_empty()).then_some(effective_uid),
             &cname,
@@ -638,6 +648,27 @@ impl CriService {
             image_cfg.as_ref(),
             sb_netns_path,
         );
+        let effective_namespace = sandbox_config
+            .as_ref()
+            .map(|sc| sc.metadata.namespace.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sb_namespace.as_str());
+        if !effective_namespace.is_empty() {
+            spec.annotations
+                .entry(crate::oci::CRI_SANDBOX_NAMESPACE.into())
+                .or_insert_with(|| effective_namespace.to_string());
+        }
+        for key in [crate::oci::VFS_CACHE, crate::oci::VFS_SHARED_CACHE] {
+            if !spec.annotations.contains_key(key) {
+                if let Some(val) = sandbox_config
+                    .as_ref()
+                    .and_then(|sc| sc.annotations.get(key))
+                    .or_else(|| sb_annotations.get(key))
+                {
+                    spec.annotations.insert(key.into(), val.clone());
+                }
+            }
+        }
         if let Some(process) = &spec.process {
             crate::checks::check_sandbox(
                 &process.args, &sb_uid, effective_uid, has_cni, &sb_log_dir, effective_log_dir, &config.log_path,

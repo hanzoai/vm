@@ -26,7 +26,7 @@ pub(crate) use vm::clone_file;
 
 use vm::{
     BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,
-    PortMapping, Sandbox, TapConfig,
+    PortMapping, Sandbox, ShareConfig, TapConfig,
 };
 
 use crate::assets;
@@ -76,6 +76,7 @@ pub(crate) struct Plan {
     pub verbose: bool,
     pub forwards: Vec<PortMapping>,
     pub mounts: Vec<MountConfig>,
+    pub shares: Vec<ShareConfig>,
 }
 
 /// A plan plus the working copy it will write to.
@@ -252,6 +253,22 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         validate_mounts(&mounts, allow_host_writes, allow_absolute_mounts)?;
     }
 
+    // Merge named virtio-fs shares (--share tag:host_path[:ro|:rw][:direct|:writeback])
+    let mut share_strs: Vec<&str> = vm.share.iter().map(|s| s.as_str()).collect();
+    if let Some(ref cfg_shares) = cfg.shares {
+        for s in cfg_shares {
+            share_strs.push(s.as_str());
+        }
+    }
+    let mut shares = Vec::with_capacity(share_strs.len());
+    for s in &share_strs {
+        let sc = parse_share_spec(s).with_context(|| format!("invalid --share spec: '{s}'"))?;
+        shares.push(sc);
+    }
+    if !shares.is_empty() {
+        validate_shares(&shares, allow_host_writes, allow_absolute_mounts)?;
+    }
+
     let data_dir = vm::default_data_dir();
 
     // Auto-download assets when using default paths
@@ -367,6 +384,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         verbose,
         forwards,
         mounts,
+        shares,
     })
 }
 
@@ -762,6 +780,10 @@ pub(crate) fn build_sandbox(
         builder = builder.mount(m.clone());
     }
 
+    for s in &prepared.shares {
+        builder = builder.share(s.clone());
+    }
+
     builder = builder.gpu_plan(prepared.gpu_plan.clone());
 
     builder.build()
@@ -1109,6 +1131,22 @@ fn parse_mount_parts(host: &str, guest: &str, opts: Option<&str>) -> Result<Moun
                     }
                     read_only = Some(false);
                 }
+                "direct" | "cache=direct" => {
+                    if let Some(prev) = cache_mode {
+                        if prev != MountCacheMode::Direct {
+                            bail!("conflicting mount cache options");
+                        }
+                    }
+                    cache_mode = Some(MountCacheMode::Direct);
+                }
+                "writeback" | "cache=writeback" => {
+                    if let Some(prev) = cache_mode {
+                        if prev != MountCacheMode::Writeback {
+                            bail!("conflicting mount cache options");
+                        }
+                    }
+                    cache_mode = Some(MountCacheMode::Writeback);
+                }
                 "nocache" | "cache=never" => {
                     if let Some(prev) = cache_mode {
                         if prev != MountCacheMode::Never {
@@ -1135,7 +1173,7 @@ fn parse_mount_parts(host: &str, guest: &str, opts: Option<&str>) -> Result<Moun
                 }
                 other => {
                     bail!(
-                        "invalid mount option '{}': expected 'ro', 'rw', 'nocache', or 'cache=never|auto|always'",
+                        "invalid mount option '{}': expected 'ro', 'rw', 'direct', 'writeback', 'nocache', or 'cache=direct|writeback|never|auto|always'",
                         other
                     );
                 }
@@ -1184,6 +1222,51 @@ fn parse_mount_spec(s: &str) -> Result<MountConfig> {
     let opts = parts.get(2).copied();
 
     parse_mount_parts(&host_path, guest, opts)
+}
+
+fn parse_share_spec(s: &str) -> Result<ShareConfig> {
+    let parsed = vm_proto::VirtioFsShareSpec::parse(s).map_err(|e| anyhow::anyhow!(e))?;
+    let host_path = if let Some(sock) = vm_proto::volume::socket(&parsed.host_path) {
+        let canon = std::fs::canonicalize(sock)
+            .with_context(|| format!("vfs socket does not exist: '{sock}'"))?
+            .to_string_lossy()
+            .to_string();
+        format!("{}{}", vm_proto::volume::SCHEME, canon)
+    } else {
+        std::fs::canonicalize(&parsed.host_path)
+            .with_context(|| format!("share host path does not exist: '{}'", parsed.host_path))?
+            .to_string_lossy()
+            .to_string()
+    };
+    Ok(ShareConfig {
+        tag: parsed.tag,
+        host_path,
+        read_only: parsed.read_only,
+        cache_mode: parsed.cache_mode,
+    })
+}
+
+fn validate_shares(
+    shares: &[ShareConfig],
+    allow_host_writes: bool,
+    allow_absolute_mounts: bool,
+) -> Result<()> {
+    let mut seen_tags = std::collections::HashSet::with_capacity(shares.len());
+    for sc in shares {
+        if !seen_tags.insert(sc.tag.as_str()) {
+            bail!("duplicate --share tag '{}'", sc.tag);
+        }
+    }
+    let as_mounts: Vec<MountConfig> = shares
+        .iter()
+        .map(|sc| MountConfig {
+            host_path: sc.host_path.clone(),
+            guest_path: format!("/{}", sc.tag),
+            read_only: sc.read_only,
+            cache_mode: Some(MountCacheMode::from(sc.cache_mode)),
+        })
+        .collect();
+    validate_mounts(&as_mounts, allow_host_writes, allow_absolute_mounts)
 }
 
 fn validate_mounts(
@@ -1551,11 +1634,45 @@ mod tests {
         assert!(!m6.read_only);
         assert_eq!(m6.cache_mode, Some(MountCacheMode::Never));
 
+        // Direct and Writeback workload-aware mount options
+        let m7 = parse_mount_parts("/host/db", "/var/lib/sql", Some("rw:direct")).unwrap();
+        assert!(!m7.read_only);
+        assert_eq!(m7.cache_mode, Some(MountCacheMode::Direct));
+
+        let m8 = parse_mount_parts("/host/ws", "/workspace", Some("rw:writeback")).unwrap();
+        assert!(!m8.read_only);
+        assert_eq!(m8.cache_mode, Some(MountCacheMode::Writeback));
+
         // Reject conflicts and invalid tokens
         assert!(parse_mount_parts("/host", "/guest", Some("ro:rw")).is_err());
         assert!(parse_mount_parts("/host", "/guest", Some("nocache:cache=auto")).is_err());
+        assert!(parse_mount_parts("/host", "/guest", Some("direct:writeback")).is_err());
         assert!(parse_mount_parts("/host", "/guest", Some("cache=bogus")).is_err());
         assert!(parse_mount_parts("/host", "/guest", Some("ro:")).is_err());
+    }
+
+    #[test]
+    fn share_spec_parses_canonical_path_and_enforces_unique_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+
+        let s_default = parse_share_spec(&format!("db:{}", ws.display())).unwrap();
+        assert_eq!(s_default.tag, "db");
+        assert_eq!(s_default.host_path, canonical_ws.to_string_lossy());
+        assert!(s_default.read_only);
+        assert_eq!(s_default.cache_mode, vm::VirtioFsCacheMode::Direct);
+
+        let s_wb = parse_share_spec(&format!("ws:{}:rw:writeback", ws.display())).unwrap();
+        assert_eq!(s_wb.tag, "ws");
+        assert!(!s_wb.read_only);
+        assert_eq!(s_wb.cache_mode, vm::VirtioFsCacheMode::Writeback);
+
+        // Duplicate share tags rejected
+        let dup = vec![s_wb.clone(), s_wb.clone()];
+        assert!(validate_shares(&dup, true, true).is_err());
+        assert!(validate_shares(&[s_default, s_wb], true, true).is_ok());
     }
 
     #[test]

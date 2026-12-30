@@ -15,7 +15,9 @@ mod vm;
 
 pub use bootloader::LinuxBootLoader;
 pub use configuration::VirtualMachineConfiguration;
-pub use directory_sharing::{SharedDirectory, VirtioFileSystemDevice};
+pub use directory_sharing::{
+    SharedDirectory, VirtioFileSystemDevice, VirtioFsCacheMode, VirtioFsShareSpec,
+};
 pub use entropy::VirtioEntropyDevice;
 pub use error::{Result, VzError};
 pub use memory_balloon::VirtioMemoryBalloonDevice;

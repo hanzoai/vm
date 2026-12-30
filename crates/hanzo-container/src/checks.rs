@@ -313,6 +313,7 @@ mod tests {
                     guest_path: dst.to_owned(),
                     read_only,
                     source_kind: SharedMountKind::BindToVirtioFs,
+                    cache_mode: vm::VirtioFsCacheMode::Direct,
                 })
                 .collect(),
         }

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::os::fd::RawFd;
 
 use crate::bootloader::LinuxBootLoader;
-use crate::directory_sharing::VirtioFileSystemDevice;
+use crate::directory_sharing::{VirtioFileSystemDevice, VirtioFsCacheMode};
 use crate::entropy::VirtioEntropyDevice;
 use crate::error::{Result, VzError};
 use crate::memory_balloon::VirtioMemoryBalloonDevice;
@@ -31,7 +31,7 @@ pub(crate) struct ConfigData {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
-    pub mounts: Vec<(String, String, bool, bool)>, // (tag, host_path, read_only, direct_io)
+    pub mounts: Vec<(String, String, bool, VirtioFsCacheMode)>, // (tag, host_path, read_only, cache_mode)
     pub nested_virt: bool,
     pub balloon: Option<VirtioMemoryBalloonDevice>,
     pub pin_cpus: bool,
@@ -150,7 +150,7 @@ impl VirtualMachineConfiguration {
                 dev.tag.clone(),
                 dev.host_path.clone(),
                 dev.read_only,
-                dev.direct_io,
+                dev.cache_mode,
             ));
         }
     }
@@ -185,32 +185,35 @@ mod tests {
     use crate::storage::{DiskImageAttachment, VirtioBlockDevice};
 
     #[test]
-    fn records_directory_sharing_direct_io_cache_mode() {
+    fn records_directory_sharing_cache_modes() {
         use crate::directory_sharing::{SharedDirectory, VirtioFileSystemDevice};
 
         let bl = LinuxBootLoader::new_with_kernel("/boot/Image");
         let cfg = VirtualMachineConfiguration::new(&bl, 2, 1024 * 1024 * 1024);
 
         let d_default = SharedDirectory::new("/tmp/a", true);
-        let d_never = SharedDirectory::new("/tmp/b", false).with_cache_mode("never");
-        let d_auto = SharedDirectory::new("/tmp/c", true).with_cache_mode("auto");
-        let d_always = SharedDirectory::new("/tmp/d", true).with_cache_mode("always");
+        let d_direct = SharedDirectory::new("/tmp/b", false).with_cache_mode("direct");
+        let d_never = SharedDirectory::new("/tmp/c", false).with_cache_mode("never");
+        let d_writeback = SharedDirectory::new("/tmp/d", false).with_cache_mode("writeback");
+        let d_always = SharedDirectory::new("/tmp/e", true).with_cache_mode("always");
 
         cfg.set_directory_sharing_devices(&[
             VirtioFileSystemDevice::new("mount0", &d_default),
-            VirtioFileSystemDevice::new("mount1", &d_never),
-            VirtioFileSystemDevice::new("mount2", &d_auto),
-            VirtioFileSystemDevice::new("mount3", &d_always),
+            VirtioFileSystemDevice::new("mount1", &d_direct),
+            VirtioFileSystemDevice::new("mount2", &d_never),
+            VirtioFileSystemDevice::new("mount3", &d_writeback),
+            VirtioFileSystemDevice::new("mount4", &d_always),
         ]);
 
         let inner = cfg.inner.borrow();
         assert_eq!(
             inner.mounts,
             vec![
-                ("mount0".into(), "/tmp/a".into(), true, false),
-                ("mount1".into(), "/tmp/b".into(), false, true),
-                ("mount2".into(), "/tmp/c".into(), true, false),
-                ("mount3".into(), "/tmp/d".into(), true, false),
+                ("mount0".into(), "/tmp/a".into(), true, VirtioFsCacheMode::Direct),
+                ("mount1".into(), "/tmp/b".into(), false, VirtioFsCacheMode::Direct),
+                ("mount2".into(), "/tmp/c".into(), false, VirtioFsCacheMode::Direct),
+                ("mount3".into(), "/tmp/d".into(), false, VirtioFsCacheMode::Writeback),
+                ("mount4".into(), "/tmp/e".into(), true, VirtioFsCacheMode::Writeback),
             ]
         );
     }

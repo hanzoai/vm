@@ -27,7 +27,7 @@ use vm_memory::GuestMemoryMmap;
 use vm_proto::owner::Owner;
 
 use super::wire::*;
-use super::{DescSpan, RequestReader, ResponseWriter};
+use super::{DescSpan, RequestReader, ResponseWriter, VirtioFsCacheMode};
 
 /// The largest frame either side sends: a WRITE or a READ of `vfs serve`'s 1 MiB
 /// max_write, and its header, with room.
@@ -41,7 +41,7 @@ const OUT: usize = size_of::<FuseOutHeader>();
 pub(super) struct Peer {
     path: PathBuf,
     read_only: bool,
-    pub(super) direct_io: bool,
+    pub(super) cache_mode: VirtioFsCacheMode,
     owner: Owner,
     conn: Mutex<Option<UnixStream>>,
 }
@@ -55,7 +55,7 @@ impl Peer {
         Ok(Peer {
             path: path.into(),
             read_only,
-            direct_io: false,
+            cache_mode: VirtioFsCacheMode::default(),
             owner,
             conn: Mutex::new(Some(conn)),
         })
@@ -173,6 +173,7 @@ impl Peer {
             return;
         }
         let entry = OUT + offset_of!(FuseEntryOut, attr);
+        let direct = self.cache_mode == VirtioFsCacheMode::Direct;
         match opcode {
             FUSE_INIT if reply.len() >= OUT + size_of::<FuseInitOut>() => {
                 map(reply, OUT + offset_of!(FuseInitOut, max_write), |n| {
@@ -181,30 +182,43 @@ impl Peer {
                 let at = OUT + offset_of!(FuseInitOut, max_pages);
                 let pages = u16::from_ne_bytes(reply[at..at + 2].try_into().unwrap());
                 reply[at..at + 2].copy_from_slice(&pages.min(MAX_PAGES).to_ne_bytes());
-            }
-            FUSE_OPEN => {
-                if self.direct_io {
-                    map(reply, OUT + offset_of!(FuseOpenOut, open_flags), |f| {
-                        f | FOPEN_DIRECT_IO
+                if direct {
+                    map(reply, OUT + offset_of!(FuseInitOut, flags), |f| {
+                        f & !(FUSE_WRITEBACK_CACHE | FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO)
                     });
                 }
             }
+            FUSE_OPEN => {
+                map(reply, OUT + offset_of!(FuseOpenOut, open_flags), |f| {
+                    if direct {
+                        (f & !FOPEN_KEEP_CACHE) | FOPEN_DIRECT_IO
+                    } else {
+                        (f & !FOPEN_DIRECT_IO) | FOPEN_KEEP_CACHE
+                    }
+                });
+            }
             FUSE_LOOKUP | FUSE_MKDIR | FUSE_MKNOD | FUSE_SYMLINK | FUSE_LINK | FUSE_CREATE => {
-                if self.direct_io {
+                if direct {
                     set_u64(reply, OUT + offset_of!(FuseEntryOut, entry_valid), 0);
                     set_u64(reply, OUT + offset_of!(FuseEntryOut, attr_valid), 0);
-                    if opcode == FUSE_CREATE {
-                        map(
-                            reply,
-                            OUT + size_of::<FuseEntryOut>() + offset_of!(FuseOpenOut, open_flags),
-                            |f| f | FOPEN_DIRECT_IO,
-                        );
-                    }
+                }
+                if opcode == FUSE_CREATE {
+                    map(
+                        reply,
+                        OUT + size_of::<FuseEntryOut>() + offset_of!(FuseOpenOut, open_flags),
+                        |f| {
+                            if direct {
+                                (f & !FOPEN_KEEP_CACHE) | FOPEN_DIRECT_IO
+                            } else {
+                                (f & !FOPEN_DIRECT_IO) | FOPEN_KEEP_CACHE
+                            }
+                        },
+                    );
                 }
                 self.attr_to_guest(reply, entry)
             }
             FUSE_GETATTR | FUSE_SETATTR => {
-                if self.direct_io {
+                if direct {
                     set_u64(reply, OUT + offset_of!(FuseAttrOut, attr_valid), 0);
                 }
                 self.attr_to_guest(reply, OUT + offset_of!(FuseAttrOut, attr))
@@ -216,7 +230,7 @@ impl Peer {
                 while at + head <= reply.len() {
                     let nodeid = u64::from_ne_bytes(reply[at..at + 8].try_into().unwrap());
                     if nodeid != 0 {
-                        if self.direct_io {
+                        if direct {
                             set_u64(reply, at + offset_of!(FuseEntryOut, entry_valid), 0);
                             set_u64(reply, at + offset_of!(FuseEntryOut, attr_valid), 0);
                         }

@@ -59,6 +59,9 @@ pub(super) const FUSE_DONT_MASK: u32 = 1 << 6;
 pub(super) const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
 pub(super) const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
 pub(super) const FUSE_ASYNC_DIO: u32 = 1 << 15;
+pub(super) const FUSE_WRITEBACK_CACHE: u32 = 1 << 16;
+pub(super) const FUSE_PARALLEL_DIROPS: u32 = 1 << 18;
+pub(super) const FUSE_MAX_PAGES: u32 = 1 << 22;
 pub(super) const FUSE_INIT_EXT: u32 = 1 << 30;
 // flags2 bits (64-bit init flags bits 32..63 shifted right by 32):
 // FUSE_DIRECT_IO_ALLOW_MMAP = 1ULL << 36 -> 1u32 << 4 in flags2.
@@ -66,6 +69,7 @@ pub(super) const FUSE_DIRECT_IO_ALLOW_MMAP_F2: u32 = 1 << 4;
 
 // Open reply flags
 pub(super) const FOPEN_DIRECT_IO: u32 = 1 << 0;
+pub(super) const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 pub(super) const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
 
 pub(super) const MAX_WRITE: u32 = 128 * 1024;

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use vm::{MountConfig, Sandbox, VmConfigBuilder};
+use vm::{MountCacheMode, MountConfig, Sandbox, VirtioFsCacheMode, VmConfigBuilder};
 use vm_measure::{Cache, Log, Measurement};
 
 use crate::capabilities::VmmBackend;
@@ -29,6 +29,18 @@ pub const KERNEL_OWN: &str = "own";
 /// Confidential computing annotations selecting hardware attestation requirements.
 pub const CONFIDENTIAL_WORKLOAD: &str = "hanzo.ai/confidential";
 pub const ATTESTATION_PLATFORM: &str = "hanzo.ai/attestation-platform";
+
+/// Workload-aware virtio-fs cache policy annotation (`"direct"` | `"writeback"`).
+pub const VFS_CACHE: &str = "hanzo.ai/vfs-cache";
+
+/// Shared `hanzo-vfs` read-only cache mount injection annotation (`"true"` | `"false"`).
+pub const VFS_SHARED_CACHE: &str = "hanzo.ai/vfs-shared-cache";
+
+/// Canonical host and guest mount path for the shared read-only `hanzo-vfs` cache.
+pub const HANZO_VFS_CACHE_PATH: &str = "/var/cache/hanzo-vfs";
+
+/// Namespaces whose build workspaces and shared caches default to `VirtioFsCacheMode::Writeback`.
+pub const WRITEBACK_DEFAULT_NAMESPACES: &[&str] = &["hanzo-ci", "hanzo-sandboxes"];
 
 /// Alternative CRI-O annotation keys accepted for compatibility.
 const CRIO_CONTAINER_TYPE: &str = "io.kubernetes.cri-o.ContainerType";
@@ -374,6 +386,14 @@ pub struct SecurityPolicy {
     /// Require active PCIe/NVLink TDISP IO-TEE isolation for NVIDIA CC workloads.
     #[serde(default)]
     pub require_io_tee: bool,
+    /// Host path for the unified read-only `hanzo-vfs` shared cache injected into
+    /// `hanzo-ci` / `hanzo-sandboxes` pods or pods annotated `hanzo.ai/vfs-shared-cache: "true"`.
+    #[serde(default = "default_vfs_shared_cache_host_path")]
+    pub vfs_shared_cache_host_path: PathBuf,
+}
+
+fn default_vfs_shared_cache_host_path() -> PathBuf {
+    PathBuf::from(HANZO_VFS_CACHE_PATH)
 }
 
 impl Default for SecurityPolicy {
@@ -399,6 +419,7 @@ impl SecurityPolicy {
             require_hardware_attestation: false,
             allowed_attestation_platforms: Vec::new(),
             require_io_tee: false,
+            vfs_shared_cache_host_path: default_vfs_shared_cache_host_path(),
         }
     }
 }
@@ -434,6 +455,8 @@ pub struct SharedMount {
     pub guest_path: String,
     pub read_only: bool,
     pub source_kind: SharedMountKind,
+    #[serde(default)]
+    pub cache_mode: VirtioFsCacheMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,7 +472,7 @@ impl From<&SharedMount> for MountConfig {
             host_path: m.host_path.clone(),
             guest_path: m.guest_path.clone(),
             read_only: m.read_only,
-            cache_mode: None,
+            cache_mode: Some(MountCacheMode::from(m.cache_mode)),
         }
     }
 }
@@ -662,19 +685,27 @@ impl VmPlan {
 
         // 6. Classify & validate mounts (rootfs, virtio-fs, tmpfs, guest virtual, reject forbidden).
         let sandbox_uid = annotations.get(CRI_SANDBOX_UID).map(String::as_str);
+        let sandbox_namespace = annotations.get(CRI_SANDBOX_NAMESPACE).cloned();
+        let vfs_cache_override = parse_vfs_cache_annotation(&annotations)?;
+        let wants_shared_cache =
+            wants_vfs_shared_cache(&annotations, sandbox_namespace.as_deref())?;
         let mut mounts = translate_mounts(
             bundle_dir,
             spec.root.as_ref(),
             &spec.mounts,
             sandbox_uid,
             Some(&sandbox_id),
+            sandbox_namespace.as_deref(),
+            vfs_cache_override,
             policy,
         )?;
+        let mut is_private_checks = false;
         if role == ContainerRole::Workload {
             process.rootfs = Some(mounts.rootfs.path.clone());
             process.readonly_rootfs = mounts.rootfs.readonly;
             process.mounts = mounts.virtio_fs.clone();
             if crate::checks::requested(&process) {
+                is_private_checks = true;
                 crate::checks::validate(&process, sandbox_uid, &sandbox_id)?;
                 mounts.rootfs.readonly = true;
                 for m in &mut mounts.virtio_fs {
@@ -684,6 +715,17 @@ impl VmPlan {
                 }
                 process.mounts.clone_from(&mounts.virtio_fs);
                 process.readonly_rootfs = true;
+            }
+        }
+        if !is_private_checks && wants_shared_cache {
+            maybe_inject_vfs_shared_cache(
+                &mut mounts.virtio_fs,
+                &policy.vfs_shared_cache_host_path,
+                vfs_cache_override,
+                policy.enforce_forbidden_mounts,
+            )?;
+            if role == ContainerRole::Workload {
+                process.mounts.clone_from(&mounts.virtio_fs);
             }
         }
 
@@ -712,7 +754,7 @@ impl VmPlan {
             role,
             sandbox_id,
             sandbox_name: annotations.get(CRI_SANDBOX_NAME).cloned(),
-            sandbox_namespace: annotations.get(CRI_SANDBOX_NAMESPACE).cloned(),
+            sandbox_namespace,
             container_name: annotations.get(CRI_CONTAINER_NAME).cloned(),
             image_name: annotations.get(CRI_IMAGE_NAME).cloned(),
             hostname: spec.hostname.clone(),
@@ -1035,12 +1077,137 @@ fn translate_process(
     })
 }
 
+/// Parse the `hanzo.ai/vfs-cache` pod annotation (`"direct"` | `"writeback"`).
+pub fn parse_vfs_cache_annotation(
+    annotations: &BTreeMap<String, String>,
+) -> Result<Option<VirtioFsCacheMode>> {
+    let Some(raw) = annotations.get(VFS_CACHE) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("direct") {
+        Ok(Some(VirtioFsCacheMode::Direct))
+    } else if trimmed.eq_ignore_ascii_case("writeback") {
+        Ok(Some(VirtioFsCacheMode::Writeback))
+    } else {
+        bail!(
+            "invalid '{}' annotation '{}': expected 'direct' or 'writeback'",
+            VFS_CACHE,
+            raw
+        );
+    }
+}
+
+/// Whether the pod belongs to a namespace whose build workspaces and shared caches
+/// default to [`VirtioFsCacheMode::Writeback`].
+pub fn is_writeback_namespace(namespace: Option<&str>) -> bool {
+    namespace.is_some_and(|ns| WRITEBACK_DEFAULT_NAMESPACES.contains(&ns))
+}
+
+/// Whether a path points at the shared `hanzo-vfs` dependency cache tree.
+pub fn is_hanzo_vfs_cache_path(path: &str) -> bool {
+    path == HANZO_VFS_CACHE_PATH
+        || path
+            .strip_prefix(HANZO_VFS_CACHE_PATH)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether this pod should receive the read-only host `/var/cache/hanzo-vfs` mount
+/// over native virtio-fs.
+pub fn wants_vfs_shared_cache(
+    annotations: &BTreeMap<String, String>,
+    namespace: Option<&str>,
+) -> Result<bool> {
+    if let Some(raw) = annotations.get(VFS_SHARED_CACHE) {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            return Ok(true);
+        }
+        if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+            return Ok(false);
+        }
+        bail!(
+            "invalid '{}' annotation '{}': expected 'true' or 'false'",
+            VFS_SHARED_CACHE,
+            raw
+        );
+    }
+    Ok(is_writeback_namespace(namespace))
+}
+
+fn is_kubelet_system_mount(guest_path: &str) -> bool {
+    matches!(
+        guest_path,
+        "/etc/resolv.conf" | "/etc/hosts" | "/etc/hostname" | "/dev/termination-log"
+    ) || guest_path.starts_with("/var/run/secrets/")
+}
+
+/// Choose the per-mount [`VirtioFsCacheMode`] for a validated virtio-fs mount:
+/// - Explicit `hanzo.ai/vfs-cache` pod annotation takes precedence.
+/// - Read-only `/var/cache/hanzo-vfs` mounts default to `Writeback`.
+/// - Read-write build workspaces in `hanzo-ci` / `hanzo-sandboxes` default to `Writeback`.
+/// - All other mounts (including stateful DB PVCs) default to `Direct`.
+pub fn resolve_mount_cache_mode(
+    explicit_override: Option<VirtioFsCacheMode>,
+    namespace: Option<&str>,
+    host_path: &str,
+    guest_path: &str,
+    read_only: bool,
+) -> VirtioFsCacheMode {
+    if let Some(mode) = explicit_override {
+        return mode;
+    }
+    if read_only && (is_hanzo_vfs_cache_path(host_path) || is_hanzo_vfs_cache_path(guest_path)) {
+        return VirtioFsCacheMode::Writeback;
+    }
+    if !read_only && is_writeback_namespace(namespace) && !is_kubelet_system_mount(guest_path) {
+        return VirtioFsCacheMode::Writeback;
+    }
+    VirtioFsCacheMode::Direct
+}
+
+/// Inject the read-only host `hanzo-vfs` shared cache directory over native virtio-fs
+/// when the host directory exists and the pod has not already mounted `/var/cache/hanzo-vfs`.
+fn maybe_inject_vfs_shared_cache(
+    virtio_fs: &mut Vec<SharedMount>,
+    host_cache_dir: &Path,
+    explicit_override: Option<VirtioFsCacheMode>,
+    enforce_forbidden_mounts: bool,
+) -> Result<()> {
+    if virtio_fs
+        .iter()
+        .any(|m| m.guest_path == HANZO_VFS_CACHE_PATH)
+    {
+        return Ok(());
+    }
+    if !host_cache_dir.is_dir() {
+        return Ok(());
+    }
+    let normalized = normalize_absolute_path(&host_cache_dir.to_string_lossy())?;
+    if enforce_forbidden_mounts {
+        check_forbidden_path(&normalized)?;
+        if let Ok(canon) = std::fs::canonicalize(&normalized) {
+            check_forbidden_path(&canon.to_string_lossy())?;
+        }
+    }
+    virtio_fs.push(SharedMount {
+        host_path: normalized,
+        guest_path: HANZO_VFS_CACHE_PATH.to_string(),
+        read_only: true,
+        source_kind: SharedMountKind::VirtioFs,
+        cache_mode: explicit_override.unwrap_or(VirtioFsCacheMode::Writeback),
+    });
+    Ok(())
+}
+
 fn translate_mounts(
     bundle_dir: &Path,
     root: Option<&OciRoot>,
     mounts: &[OciMount],
     sandbox_uid: Option<&str>,
     sandbox_id: Option<&str>,
+    sandbox_namespace: Option<&str>,
+    vfs_cache_override: Option<VirtioFsCacheMode>,
     policy: &SecurityPolicy,
 ) -> Result<TranslatedMounts> {
     let rootfs = match root {
@@ -1109,8 +1276,16 @@ fn translate_mounts(
             }
             // HIP-1146 §R3: mount read-only by default unless `rw` explicitly requested.
             let read_only = is_mount_readonly(&m.options, true);
+            let host_path = normalize_absolute_path(&m.source)?;
+            let cache_mode = resolve_mount_cache_mode(
+                vfs_cache_override,
+                sandbox_namespace,
+                &host_path,
+                &m.destination,
+                read_only,
+            );
             virtio_fs.push(SharedMount {
-                host_path: normalize_absolute_path(&m.source)?,
+                host_path,
                 guest_path: m.destination.clone(),
                 read_only,
                 source_kind: if is_virtiofs {
@@ -1118,6 +1293,7 @@ fn translate_mounts(
                 } else {
                     SharedMountKind::BindToVirtioFs
                 },
+                cache_mode,
             });
             continue;
         }
@@ -2004,5 +2180,273 @@ mod tests {
         assert!(plan
             .verify_hardware_attestation(&unattested, &launch, &policy)
             .is_err());
+    }
+
+    #[test]
+    fn vfs_cache_annotation_parsing_and_workload_aware_selection() {
+        let mut ann = BTreeMap::new();
+        assert_eq!(parse_vfs_cache_annotation(&ann).unwrap(), None);
+
+        ann.insert(VFS_CACHE.into(), "direct".into());
+        assert_eq!(
+            parse_vfs_cache_annotation(&ann).unwrap(),
+            Some(VirtioFsCacheMode::Direct)
+        );
+        ann.insert(VFS_CACHE.into(), "Writeback".into());
+        assert_eq!(
+            parse_vfs_cache_annotation(&ann).unwrap(),
+            Some(VirtioFsCacheMode::Writeback)
+        );
+        ann.insert(VFS_CACHE.into(), "invalid".into());
+        assert!(parse_vfs_cache_annotation(&ann).is_err());
+
+        // Stateful data services (`sql`, `kv`, `datastore`, `s3`) default to Direct.
+        assert_eq!(
+            resolve_mount_cache_mode(
+                None,
+                Some("hanzo"),
+                "/var/lib/hanzo/disks/pvc-sql",
+                "/var/lib/postgresql/data",
+                false
+            ),
+            VirtioFsCacheMode::Direct
+        );
+        assert_eq!(
+            resolve_mount_cache_mode(
+                None,
+                Some("default"),
+                "/var/lib/hanzo/disks/pvc-kv",
+                "/data",
+                false
+            ),
+            VirtioFsCacheMode::Direct
+        );
+
+        // hanzo-ci and hanzo-sandboxes rw build workspaces default to Writeback.
+        for ns in ["hanzo-ci", "hanzo-sandboxes"] {
+            assert_eq!(
+                resolve_mount_cache_mode(
+                    None,
+                    Some(ns),
+                    "/var/lib/hanzo/workspaces/job-1",
+                    "/workspace",
+                    false
+                ),
+                VirtioFsCacheMode::Writeback
+            );
+            // System mounts remain Direct even in writeback namespaces.
+            assert_eq!(
+                resolve_mount_cache_mode(
+                    None,
+                    Some(ns),
+                    "/var/lib/kubelet/pods/u/etc-hosts",
+                    "/etc/hosts",
+                    true
+                ),
+                VirtioFsCacheMode::Direct
+            );
+            assert_eq!(
+                resolve_mount_cache_mode(
+                    None,
+                    Some(ns),
+                    "/var/lib/kubelet/pods/u/containers/c/termination-log",
+                    "/dev/termination-log",
+                    false
+                ),
+                VirtioFsCacheMode::Direct
+            );
+        }
+
+        // Read-only /var/cache/hanzo-vfs mounts default to Writeback in every namespace.
+        assert_eq!(
+            resolve_mount_cache_mode(
+                None,
+                Some("default"),
+                HANZO_VFS_CACHE_PATH,
+                HANZO_VFS_CACHE_PATH,
+                true
+            ),
+            VirtioFsCacheMode::Writeback
+        );
+        // Writable /var/cache/hanzo-vfs outside writeback namespaces stays Direct.
+        assert_eq!(
+            resolve_mount_cache_mode(
+                None,
+                Some("default"),
+                HANZO_VFS_CACHE_PATH,
+                HANZO_VFS_CACHE_PATH,
+                false
+            ),
+            VirtioFsCacheMode::Direct
+        );
+
+        // Explicit pod annotation overrides automatic selection in either direction.
+        assert_eq!(
+            resolve_mount_cache_mode(
+                Some(VirtioFsCacheMode::Direct),
+                Some("hanzo-ci"),
+                "/var/lib/hanzo/workspaces/job-1",
+                "/workspace",
+                false
+            ),
+            VirtioFsCacheMode::Direct
+        );
+        assert_eq!(
+            resolve_mount_cache_mode(
+                Some(VirtioFsCacheMode::Writeback),
+                Some("hanzo"),
+                "/var/lib/hanzo/disks/pvc-build",
+                "/build",
+                false
+            ),
+            VirtioFsCacheMode::Writeback
+        );
+    }
+
+    #[test]
+    fn hanzo_vfs_shared_cache_mount_planning_and_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_cache = tmp.path().join("hanzo-vfs");
+        std::fs::create_dir_all(&host_cache).unwrap();
+
+        let mut policy = SecurityPolicy::hip1146_strict();
+        policy.vfs_shared_cache_host_path = host_cache.clone();
+
+        // 1. Default tenant namespace does NOT inject shared cache, and rw mounts stay Direct.
+        let spec_default = sample_sandbox_spec();
+        let raw_default = serde_json::to_vec(&spec_default).unwrap();
+        let plan_default =
+            VmPlan::from_oci_spec("sb-db", tmp.path(), &spec_default, &raw_default, &policy)
+                .unwrap();
+        assert_eq!(plan_default.mounts.virtio_fs.len(), 2);
+        assert!(plan_default
+            .mounts
+            .virtio_fs
+            .iter()
+            .all(|m| m.cache_mode == VirtioFsCacheMode::Direct));
+        assert!(!plan_default
+            .mounts
+            .virtio_fs
+            .iter()
+            .any(|m| m.guest_path == HANZO_VFS_CACHE_PATH));
+
+        // 2. hanzo-ci namespace auto-injects read-only /var/cache/hanzo-vfs (Writeback)
+        //    and sets rw workspace mount to Writeback.
+        let mut spec_ci = sample_sandbox_spec();
+        spec_ci
+            .annotations
+            .insert(CRI_SANDBOX_NAMESPACE.into(), "hanzo-ci".into());
+        let raw_ci = serde_json::to_vec(&spec_ci).unwrap();
+        let plan_ci =
+            VmPlan::from_oci_spec("sb-ci", tmp.path(), &spec_ci, &raw_ci, &policy).unwrap();
+        let ws = plan_ci
+            .mounts
+            .virtio_fs
+            .iter()
+            .find(|m| m.guest_path == "/workspace")
+            .expect("workspace mount");
+        assert_eq!(ws.cache_mode, VirtioFsCacheMode::Writeback);
+        let injected = plan_ci
+            .mounts
+            .virtio_fs
+            .iter()
+            .find(|m| m.guest_path == HANZO_VFS_CACHE_PATH)
+            .expect("shared hanzo-vfs cache should be injected for hanzo-ci");
+        assert!(injected.read_only);
+        assert_eq!(injected.source_kind, SharedMountKind::VirtioFs);
+        assert_eq!(injected.cache_mode, VirtioFsCacheMode::Writeback);
+        assert_eq!(MountConfig::from(injected).cache_mode, Some(MountCacheMode::Writeback));
+
+        // 3. Explicit hanzo.ai/vfs-shared-cache: "true" injects cache in non-CI namespace,
+        //    while keeping existing rw mounts Direct.
+        let mut spec_optin = sample_sandbox_spec();
+        spec_optin
+            .annotations
+            .insert(VFS_SHARED_CACHE.into(), "true".into());
+        let raw_optin = serde_json::to_vec(&spec_optin).unwrap();
+        let plan_optin =
+            VmPlan::from_oci_spec("sb-optin", tmp.path(), &spec_optin, &raw_optin, &policy)
+                .unwrap();
+        let optin_ws = plan_optin
+            .mounts
+            .virtio_fs
+            .iter()
+            .find(|m| m.guest_path == "/workspace")
+            .unwrap();
+        assert_eq!(optin_ws.cache_mode, VirtioFsCacheMode::Direct);
+        let optin_cache = plan_optin
+            .mounts
+            .virtio_fs
+            .iter()
+            .find(|m| m.guest_path == HANZO_VFS_CACHE_PATH)
+            .expect("opt-in shared cache should be injected");
+        assert!(optin_cache.read_only);
+        assert_eq!(optin_cache.cache_mode, VirtioFsCacheMode::Writeback);
+
+        // 4. Explicit hanzo.ai/vfs-shared-cache: "false" disables injection in hanzo-sandboxes,
+        //    and explicit hanzo.ai/vfs-cache: "direct" forces Direct on workspace.
+        let mut spec_optout = sample_sandbox_spec();
+        spec_optout
+            .annotations
+            .insert(CRI_SANDBOX_NAMESPACE.into(), "hanzo-sandboxes".into());
+        spec_optout
+            .annotations
+            .insert(VFS_SHARED_CACHE.into(), "false".into());
+        spec_optout
+            .annotations
+            .insert(VFS_CACHE.into(), "direct".into());
+        let raw_optout = serde_json::to_vec(&spec_optout).unwrap();
+        let plan_optout =
+            VmPlan::from_oci_spec("sb-optout", tmp.path(), &spec_optout, &raw_optout, &policy)
+                .unwrap();
+        assert!(!plan_optout
+            .mounts
+            .virtio_fs
+            .iter()
+            .any(|m| m.guest_path == HANZO_VFS_CACHE_PATH));
+        assert!(plan_optout
+            .mounts
+            .virtio_fs
+            .iter()
+            .all(|m| m.cache_mode == VirtioFsCacheMode::Direct));
+
+        // 5. Missing host /var/cache/hanzo-vfs directory is gracefully skipped.
+        let mut missing_policy = SecurityPolicy::hip1146_strict();
+        missing_policy.vfs_shared_cache_host_path = tmp.path().join("does-not-exist");
+        let plan_missing =
+            VmPlan::from_oci_spec("sb-missing", tmp.path(), &spec_ci, &raw_ci, &missing_policy)
+                .unwrap();
+        assert!(!plan_missing
+            .mounts
+            .virtio_fs
+            .iter()
+            .any(|m| m.guest_path == HANZO_VFS_CACHE_PATH));
+
+        // 6. Invalid annotation values fail closed.
+        let mut spec_bad_cache = sample_sandbox_spec();
+        spec_bad_cache
+            .annotations
+            .insert(VFS_CACHE.into(), "turbo".into());
+        assert!(VmPlan::from_oci_spec(
+            "sb-bad1",
+            tmp.path(),
+            &spec_bad_cache,
+            &serde_json::to_vec(&spec_bad_cache).unwrap(),
+            &policy
+        )
+        .is_err());
+
+        let mut spec_bad_shared = sample_sandbox_spec();
+        spec_bad_shared
+            .annotations
+            .insert(VFS_SHARED_CACHE.into(), "maybe".into());
+        assert!(VmPlan::from_oci_spec(
+            "sb-bad2",
+            tmp.path(),
+            &spec_bad_shared,
+            &serde_json::to_vec(&spec_bad_shared).unwrap(),
+            &policy
+        )
+        .is_err());
     }
 }

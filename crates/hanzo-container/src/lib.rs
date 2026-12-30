@@ -40,9 +40,11 @@ pub use cri::{
 };
 pub use netns::{NetworkAttachmentPlan, NetworkPolicy, NetworkTeardownPlan, TapConfig};
 pub use oci::{
-    ContainerRole, OciSpec, ProcessPlan, SeccompMode, SecurityPolicy, SharedMount,
-    TranslatedMounts, VmAssets, VmPlan,
+    parse_vfs_cache_annotation, resolve_mount_cache_mode, wants_vfs_shared_cache, ContainerRole,
+    OciSpec, ProcessPlan, SeccompMode, SecurityPolicy, SharedMount, TranslatedMounts, VmAssets,
+    VmPlan, HANZO_VFS_CACHE_PATH, VFS_CACHE, VFS_SHARED_CACHE, WRITEBACK_DEFAULT_NAMESPACES,
 };
+pub use vm::VirtioFsCacheMode;
 pub use protocol::{
     bind_tcp_socket, bind_unix_socket, decode_zap_payload, derive_abstract_socket_name,
     derive_socket_path, encode_zap_payload, format_zap_tcp_address, format_zap_unix_address,
