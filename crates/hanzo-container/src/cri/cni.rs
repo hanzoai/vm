@@ -8,13 +8,14 @@
 //! Each attachment is recorded beside host-local's leases, and its record stays
 //! locked while the owning process lives. An unlocked record belongs to a process
 //! that is gone: the next start releases it (CNI spec 1.0, `DEL` is idempotent).
+//! A plugin that outlives its time limit is killed and its call fails.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -43,6 +44,8 @@ pub const DEFAULT_NETNS_DIR: &str = "/var/run/netns";
 /// Attachment records. Beside host-local's leases (`/var/lib/cni/networks`), so
 /// a record lasts exactly as long as the address it stands for.
 pub const DEFAULT_CNI_RECORD_DIR: &str = "/var/lib/cni/hanzo";
+/// How long one plugin call may run.
+const PLUGIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default container network interface name.
 pub const DEFAULT_CNI_IFNAME: &str = "eth0";
 
@@ -97,6 +100,7 @@ pub struct CniManager {
     preferred_netns_dir: PathBuf,
     fallback_netns_dir: PathBuf,
     records: PathBuf,
+    timeout: Duration,
 }
 
 impl CniManager {
@@ -144,6 +148,7 @@ impl CniManager {
             preferred_netns_dir: PathBuf::from(DEFAULT_NETNS_DIR),
             fallback_netns_dir: state_dir.join("netns"),
             records: PathBuf::from(DEFAULT_CNI_RECORD_DIR),
+            timeout: PLUGIN_TIMEOUT,
         }
     }
 
@@ -160,6 +165,7 @@ impl CniManager {
             preferred_netns_dir: netns_dir.clone(),
             fallback_netns_dir: netns_dir,
             records,
+            timeout: PLUGIN_TIMEOUT,
         }
     }
 
@@ -493,12 +499,28 @@ impl CniManager {
             .spawn()
             .with_context(|| format!("spawning CNI plugin {}", bin.display()))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_json)?;
-        }
-        let output = child
-            .wait_with_output()
-            .with_context(|| format!("waiting for CNI plugin {}", bin.display()))?;
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let payload = stdin_json.to_vec();
+        let (done, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            let wrote = stdin.map_or(Ok(()), |mut pipe| pipe.write_all(&payload));
+            let _ = done.send(child.wait_with_output().and_then(|out| wrote.map(|()| out)));
+        });
+        let output = match wait.recv_timeout(self.timeout) {
+            Ok(output) => {
+                output.with_context(|| format!("waiting for CNI plugin {}", bin.display()))?
+            }
+            Err(_) => {
+                send_posix_signal(pid, 9);
+                // Wait for the reap. A process that escaped the kill can hold the pipes.
+                let _ = wait.recv_timeout(self.timeout);
+                bail!(
+                    "CNI plugin '{plugin_type}' ({command}) killed after {:?}",
+                    self.timeout
+                );
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -968,6 +990,7 @@ if [ "$CNI_COMMAND" = ADD ]; then
     ls records/"$CNI_CONTAINERID".json >/dev/null
     echo >"held-$CNI_CONTAINERID"
 else
+    if [ -e "hang-$CNI_CONTAINERID" ]; then sleep 600; fi
     test ! -e "fail-$CNI_CONTAINERID"
     rm -f "held-$CNI_CONTAINERID"
 fi
@@ -989,12 +1012,54 @@ fi
     }
 
     #[cfg(unix)]
-    fn start(dir: &Path) -> crate::cri::CriService {
+    fn start(dir: &Path, cni: CniManager) -> crate::cri::CriService {
         let runtime = crate::runtime::RuntimeManager::simulated(crate::runtime::RuntimeConfig {
             digest_cache_path: None,
             ..Default::default()
         });
-        crate::cri::CriService::with_cni(Arc::new(runtime), dir.into(), leasing(dir))
+        crate::cri::CriService::with_cni(Arc::new(runtime), dir.into(), cni)
+    }
+
+    /// Start a runtime and see its reclaim through.
+    #[cfg(unix)]
+    fn restart(dir: &Path) {
+        start(dir, leasing(dir)).reclaim().join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_plugin_does_not_stop_startup_and_the_record_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        drop(
+            leasing(dir)
+                .setup_sandbox("sb-1", "web", "ns", false)
+                .unwrap(),
+        );
+        fs::write(dir.join("hang-sb-1"), "").unwrap();
+        let mut cni = leasing(dir);
+        cni.timeout = Duration::from_secs(2);
+
+        let began = std::time::Instant::now();
+        let service = start(dir, cni.clone());
+        let reclaim = service.reclaim();
+        let new = cni.setup_sandbox("sb-2", "web", "ns", false).unwrap();
+        assert!(began.elapsed() < cni.timeout, "startup waited on a plugin");
+        assert!(new.is_some());
+
+        reclaim.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(30));
+        assert!(dir.join("held-sb-1").exists());
+        assert!(dir.join("records/sb-1.json").exists());
+        assert!(
+            dir.join("held-sb-2").exists(),
+            "a live owner keeps its address"
+        );
+
+        fs::remove_file(dir.join("hang-sb-1")).unwrap();
+        restart(dir);
+        assert!(!dir.join("held-sb-1").exists());
+        assert!(!dir.join("records/sb-1.json").exists());
     }
 
     #[cfg(unix)]
@@ -1006,14 +1071,14 @@ fi
             .setup_sandbox("sb-1", "web", "ns", false)
             .unwrap();
 
-        drop(start(dir));
+        restart(dir);
         assert!(
             dir.join("held-sb-1").exists(),
             "a live owner keeps its address"
         );
 
         drop(att);
-        drop(start(dir));
+        restart(dir);
         assert!(!dir.join("held-sb-1").exists());
         assert!(!dir.join("records/sb-1.json").exists());
     }
@@ -1030,14 +1095,14 @@ fi
         fs::write(dir.join("fail-sb-1"), "").unwrap();
         fs::write(dir.join("records/bad.json"), "{").unwrap();
 
-        drop(start(dir));
+        restart(dir);
         assert!(dir.join("held-sb-1").exists());
         assert!(dir.join("records/sb-1.json").exists());
         assert!(!dir.join("held-sb-2").exists());
         assert!(!dir.join("records/sb-2.json").exists());
 
         fs::remove_file(dir.join("fail-sb-1")).unwrap();
-        drop(start(dir));
+        restart(dir);
         assert!(!dir.join("held-sb-1").exists());
         assert!(!dir.join("records/sb-1.json").exists());
     }
