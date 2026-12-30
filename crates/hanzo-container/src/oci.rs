@@ -21,6 +21,11 @@ pub const CRI_SANDBOX_UID: &str = "io.kubernetes.cri.sandbox-uid";
 pub const CRI_CONTAINER_NAME: &str = "io.kubernetes.cri.container-name";
 pub const CRI_IMAGE_NAME: &str = "io.kubernetes.cri.image-name";
 
+/// A pod annotated `hanzo.ai/kernel: own` runs in a microVM or not at all. It
+/// only narrows where the pod may run, so any pod may set it.
+pub const KERNEL: &str = "hanzo.ai/kernel";
+pub const KERNEL_OWN: &str = "own";
+
 /// Alternative CRI-O annotation keys accepted for compatibility.
 const CRIO_CONTAINER_TYPE: &str = "io.kubernetes.cri-o.ContainerType";
 const CRIO_SANDBOX_ID: &str = "io.kubernetes.cri-o.SandboxID";
@@ -514,6 +519,11 @@ pub struct VmPlan {
 }
 
 impl VmPlan {
+    /// Whether the pod asked for a kernel of its own.
+    pub fn own_kernel(&self) -> bool {
+        self.annotations.get(KERNEL).is_some_and(|v| v == KERNEL_OWN)
+    }
+
     /// Parse an OCI `config.json` (or `spec.json`) inside `bundle_dir` and translate it.
     pub fn from_bundle_dir(
         container_id: &str,
