@@ -9,6 +9,8 @@ mod nbd;
 pub mod portable;
 pub mod quasar;
 mod s3;
+#[cfg(test)]
+mod s3_tests;
 
 pub use backend::FlatFileBackend;
 pub use cache::{CacheStats, CachingChunkStore, VerifiedChunkCache, DEFAULT_CACHE_BYTES};
