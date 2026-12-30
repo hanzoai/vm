@@ -593,7 +593,7 @@ impl VmPlan {
 
         // 6. Classify & validate mounts (rootfs, virtio-fs, tmpfs, guest virtual, reject forbidden).
         let sandbox_uid = annotations.get(CRI_SANDBOX_UID).map(String::as_str);
-        let mounts = translate_mounts(
+        let mut mounts = translate_mounts(
             bundle_dir,
             spec.root.as_ref(),
             &spec.mounts,
@@ -605,6 +605,17 @@ impl VmPlan {
             process.rootfs = Some(mounts.rootfs.path.clone());
             process.readonly_rootfs = mounts.rootfs.readonly;
             process.mounts = mounts.virtio_fs.clone();
+            if crate::checks::requested(&process) {
+                crate::checks::validate(&process, sandbox_uid, &sandbox_id)?;
+                mounts.rootfs.readonly = true;
+                for m in &mut mounts.virtio_fs {
+                    if crate::checks::force_readonly(&process, &m.guest_path) {
+                        m.read_only = true;
+                    }
+                }
+                process.mounts.clone_from(&mounts.virtio_fs);
+                process.readonly_rootfs = true;
+            }
         }
 
         // 7. Build CNI network attachment plan for Pod sandboxes.
@@ -1136,7 +1147,7 @@ fn validate_host_mount_source_for_sandbox(
     Ok(())
 }
 
-fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> bool {
+pub(crate) fn is_pod_scoped_kubelet_mount(normalized: &str, sandbox_uid: Option<&str>) -> bool {
     let Some(uid) = sandbox_uid else {
         return false;
     };
@@ -1210,7 +1221,7 @@ fn is_ptp_clock_device(normalized: &str) -> bool {
     !suffix.is_empty() && suffix.len() <= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_sandbox_scoped_cri_mount(normalized: &str, sandbox_id: Option<&str>) -> bool {
+pub(crate) fn is_sandbox_scoped_cri_mount(normalized: &str, sandbox_id: Option<&str>) -> bool {
     let Some(sid) = sandbox_id else {
         return false;
     };

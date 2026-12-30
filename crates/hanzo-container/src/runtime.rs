@@ -458,6 +458,7 @@ impl MicroVmInstance for NativeVmInstance {
         process: &ProcessPlan,
         stdio: &StdioSpec,
     ) -> Result<Arc<dyn GuestProcessHandle>> {
+        ensure!(!crate::checks::requested(process), "this adapter cannot enforce private checks mounts");
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let stream = if process.terminal || stdio.terminal {
             self.sandbox.open_shell_with_cwd(
@@ -764,6 +765,7 @@ impl MicroVmInstance for SimulatedVmInstance {
             "cannot spawn process when sandbox VM is in state {:?}",
             st
         );
+        ensure!(!crate::checks::requested(process), "this adapter cannot enforce private checks mounts");
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         if !stdio.stdout.is_empty() {
             let _ = std::fs::OpenOptions::new()
@@ -1637,6 +1639,7 @@ impl RuntimeManager {
             params.container_id
         );
 
+        ensure!(!crate::checks::requested(&ctr.main_process.plan), "exec disabled for private checks");
         let mut exec_plan = ctr.main_process.plan.clone();
         exec_plan.args = params.args;
         for (k, v) in params.env {
@@ -2383,6 +2386,18 @@ mod tests {
         }
         write_bundle(dir, &spec);
         VmPlan::from_bundle_dir("sb", dir, &SecurityPolicy::hip1146_strict()).unwrap()
+    }
+
+    #[test]
+    fn simulation_cannot_run_private_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = plan_with_kernel(dir.path(), None);
+        let vm = SimulatedHypervisor::default()
+            .create_vm_for_pod(&plan, &VmAssets::default_from_data_dir(), None, None).unwrap();
+        vm.start().unwrap();
+        plan.process.args = vec!["/checks-init".into(), "key".into(), "abc".into()];
+        let err = vm.spawn_process(&plan.process, &StdioSpec::default()).err().unwrap();
+        assert!(err.to_string().contains("cannot enforce private checks"));
     }
 
     #[test]

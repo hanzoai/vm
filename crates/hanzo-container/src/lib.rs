@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 pub mod capabilities;
+pub mod checks;
 pub mod cri;
 #[cfg(target_os = "linux")]
 mod linux_cgroup;

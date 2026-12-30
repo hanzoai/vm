@@ -556,6 +556,7 @@ impl CriService {
         };
         let container_id = self.next_id("ctr", &format!("{pod_sandbox_id}/{cname}"));
         let bundle_dir = self.cri_dir.join("bundles").join(&container_id);
+        let has_cni = sb_netns_path.is_some();
         let spec = build_container_oci_spec(
             &pod_sandbox_id,
             (!effective_uid.is_empty()).then_some(effective_uid),
@@ -564,6 +565,11 @@ impl CriService {
             image_cfg.as_ref(),
             sb_netns_path,
         );
+        if let Some(process) = &spec.process {
+            crate::checks::check_sandbox(
+                &process.args, &sb_uid, effective_uid, has_cni, &sb_log_dir, effective_log_dir, &config.log_path,
+            )?;
+        }
         write_oci_bundle(&bundle_dir, &spec)?;
 
         let overlay_dir = if let Some(src_rootfs) = image_rootfs {

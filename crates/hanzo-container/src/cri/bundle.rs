@@ -376,4 +376,49 @@ mod tests {
             .expect("workload container should inherit sandbox network namespace");
         assert_eq!(net_ns.path.as_deref(), Some("/var/run/netns/hanzo-sb"));
     }
+
+    #[test]
+    fn private_worker_requires_read_only_pod_source_from_cri() {
+        use crate::cri::types::CriMount;
+        use crate::oci::{SecurityPolicy, VmPlan};
+        let dir = tempfile::tempdir().unwrap();
+        let volume = |name: &str, dst: &str, readonly| CriMount {
+            host_path: format!("/var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir/{name}"),
+            container_path: dst.into(),
+            readonly,
+        };
+        let mut cfg = CriContainerConfig {
+            command: ["/usr/local/bin/runner", "checks-source", "hanzoai/git", "abc", "12", "1", "3"]
+                .into_iter().map(String::from).collect(),
+            envs: vec![CriKeyValue {
+                key: "HANZO_FACTORY_CHECKS_WORKER".into(),
+                value: "source-v1".into(),
+            }],
+            mounts: vec![
+                volume("source", "/run/hanzo-checks", true),
+                volume("scratch", "/tmp", false),
+            ],
+            linux: Some(CriLinuxContainerConfig {
+                resources: None,
+                security_context: Some(Box::new(CriLinuxContainerSecurityContext {
+                    run_as_user: Some(1000),
+                    run_as_group: Some(1000),
+                    supplemental_groups: vec![1000],
+                })),
+            }),
+            ..Default::default()
+        };
+        let plan = |cfg: &CriContainerConfig| {
+            let spec = build_container_oci_spec(
+                "sb", Some("uid"), "runner", cfg, None, Some("/var/run/netns/hanzo-sb".into()),
+            );
+            write_oci_bundle(dir.path(), &spec).unwrap();
+            VmPlan::from_bundle_dir("worker", dir.path(), &SecurityPolicy::hip1146_strict())
+        };
+        let p = plan(&cfg).unwrap();
+        assert!(p.process.readonly_rootfs && p.mounts.rootfs.readonly);
+        assert!(p.process.mounts[0].read_only);
+        cfg.mounts[0].readonly = false;
+        assert!(plan(&cfg).is_err());
+    }
 }

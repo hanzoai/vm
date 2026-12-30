@@ -125,6 +125,12 @@ GID_VAL="$5"
 EXTRA_GIDS="$6"
 HC_BIN="$7"
 READONLY_ROOTFS="$8"
+CHECKS=0
+if [ "$READONLY_ROOTFS" = checks ]; then
+  CHECKS=1
+  READONLY_ROOTFS=1
+  [ -x "$HC_BIN" ] || exit 1
+fi
 NMOUNTS="$9"
 shift 9
 IMAGE_HOME="$1"
@@ -190,10 +196,18 @@ if [ "$READONLY_ROOTFS" != "1" ] && [ "$UID_VAL" != "0" ]; then
   fi
 fi
 
-mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
-mount -t sysfs -o ro,nosuid,noexec,nodev sysfs "$ROOTFS/sys" 2>/dev/null || true
+if [ "$CHECKS" = 1 ]; then
+  mount --bind "$ROOTFS" "$ROOTFS" || exit 1
+fi
+mount -t proc proc "$ROOTFS/proc" 2>/dev/null || [ "$CHECKS" != 1 ]
+if [ "$CHECKS" = 1 ]; then
+  mount -o remount,ro,nosuid,nodev,noexec "$ROOTFS/proc" || exit 1
+else
+  mount -t sysfs -o ro,nosuid,noexec,nodev sysfs "$ROOTFS/sys" 2>/dev/null || true
+fi
 
 for dev in null zero random urandom full tty; do
+  if [ "$CHECKS" = 1 ] && [ "$dev" = tty ]; then continue; fi
   if [ -e "/dev/$dev" ]; then
     [ -e "$ROOTFS/dev/$dev" ] || : > "$ROOTFS/dev/$dev"
     mount --bind "/dev/$dev" "$ROOTFS/dev/$dev" 2>/dev/null || true
@@ -204,7 +218,7 @@ ln -sf /proc/self/fd/0 "$ROOTFS/dev/stdin" 2>/dev/null || true
 ln -sf /proc/self/fd/1 "$ROOTFS/dev/stdout" 2>/dev/null || true
 ln -sf /proc/self/fd/2 "$ROOTFS/dev/stderr" 2>/dev/null || true
 
-if [ -f /etc/resolv.conf ] && [ ! -s "$ROOTFS/etc/resolv.conf" ]; then
+if [ "$CHECKS" != 1 ] && [ -f /etc/resolv.conf ] && [ ! -s "$ROOTFS/etc/resolv.conf" ]; then
   cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
   chmod 0644 "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
 fi
@@ -238,12 +252,21 @@ while [ "$i" -lt "$NMOUNTS" ]; do
     echo "hanzo-container: bind mount source missing: $SRC -> $DST" >&2
     exit 1
   fi
-  if [ "$RO" = "1" ] && [ -e "$TARGET" ]; then
+  if [ "$CHECKS" = 1 ] && [ "$RO" = "1" ]; then
+    mount -o remount,bind,ro,nosuid,nodev "$TARGET" || exit 1
+  elif [ "$CHECKS" = 1 ]; then
+    mount -o remount,bind,rw,nosuid,nodev "$TARGET" || exit 1
+  elif [ "$RO" = "1" ] && [ -e "$TARGET" ]; then
     mount -o remount,bind,ro "$TARGET" 2>/dev/null || true
   fi
   i=$((i + 1))
 done
 
+if [ "$CHECKS" = 1 ]; then
+  mount -o remount,bind,ro,nosuid,nodev "$ROOTFS" || exit 1
+  export PATH="$CTR_PATH"
+  exec "$HC_BIN" __chroot-exec "$ROOTFS" "$CWD" "$UID_VAL" "$GID_VAL" "$EXTRA_GIDS" -- "$@"
+fi
 UNSHARE_BIN="$(command -v unshare)"
 CHROOT_BIN="$(command -v chroot || true)"
 export PATH="$CTR_PATH"
@@ -741,6 +764,19 @@ impl LinuxSandboxInstance {
             .ok_or_else(|| anyhow::anyhow!("sh binary not found in {HOST_SAFE_PATH}"))?;
 
         let use_netns = self.netns_path.as_ref().filter(|p| p.exists());
+        let checks = crate::checks::requested(process);
+        if checks {
+            ensure!(!_exec && process.readonly_rootfs, "private checks require isolated bootstrap");
+            #[cfg(target_os = "linux")]
+            crate::checks::isolated_net(use_netns.map(PathBuf::as_path))?;
+            #[cfg(not(target_os = "linux"))]
+            bail!("private checks require Linux mount enforcement");
+            for m in &process.mounts {
+                let (_, resolved) = resolve_path_in_rootfs(rootfs, &m.guest_path)?;
+                ensure!(resolved == m.guest_path && fs::canonicalize(&m.host_path)? == Path::new(&m.host_path),
+                    "private checks mount path is not canonical");
+            }
+        }
         let mut cmd = if let Some(netns) = use_netns {
             let nsenter_bin = find_host_binary("nsenter")
                 .ok_or_else(|| anyhow::anyhow!("nsenter binary not found in {HOST_SAFE_PATH}"))?;
@@ -758,6 +794,10 @@ impl LinuxSandboxInstance {
             std::env::current_exe().ok(),
             std::env::var_os("HANZO_CONTAINER_BIN").map(PathBuf::from),
         );
+        if checks {
+            ensure!(std::env::current_exe()? == hc_bin && hc_bin.is_file(),
+                "private checks require the running hanzo-container helper");
+        }
         let resolved_cwd = if process.cwd.is_empty() {
             "/".to_string()
         } else {
@@ -772,6 +812,11 @@ impl LinuxSandboxInstance {
         if deadline.is_some() {
             // Keep namespace init tied to unshare even on launcher failure.
             cmd.arg("--kill-child=KILL");
+        }
+        if checks && crate::checks::offline(process)? {
+            // The receiver alone joins Pod networking. The source worker and
+            // key creator get a fresh network namespace with no interfaces but lo.
+            cmd.arg("--net");
         }
         cmd.args([
             "--mount",
@@ -791,7 +836,7 @@ impl LinuxSandboxInstance {
         .arg(gid_arg)
         .arg(groups_arg)
         .arg(&hc_bin)
-        .arg(if process.readonly_rootfs { "1" } else { "0" })
+        .arg(if checks { "checks" } else if process.readonly_rootfs { "1" } else { "0" })
         .arg(process.mounts.len().to_string())
         .arg(image_home(rootfs, &home));
 
@@ -803,8 +848,12 @@ impl LinuxSandboxInstance {
         // Isolate container environment: clear host env and pass only container env.
         cmd.env_clear()
             .env("PATH", HOST_SAFE_PATH)
-            .env("HOME", home)
-            .envs(&process.env);
+            .env("HOME", if checks { String::from("/tmp") } else { home });
+        if checks {
+            cmd.envs(crate::checks::environment(process)?);
+        } else {
+            cmd.envs(&process.env);
+        }
 
         if !stdio.stdin.is_empty() {
             if let Ok(in_file) = OpenOptions::new().read(true).open(&stdio.stdin) {
@@ -1438,5 +1487,35 @@ mod tests {
             rootfs.join("run/systemd/resolve/stub-resolv.conf")
         );
         assert!(resolve_in_rootfs(&rootfs, "/loop/file").is_err());
+    }
+}
+
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn private_checks_no_exec_on_bind_or_remount_failure() {
+    // Exercise the actual script with a shell function in place of mount.
+    // The helper only prints its arguments. No privileges or real mounts.
+    let begin = CONTAINER_BOOTSTRAP_SH.find("i=0\nwhile").unwrap();
+    let end = CONTAINER_BOOTSTRAP_SH.find("UNSHARE_BIN=").unwrap();
+    let script = format!(r#"
+        ROOTFS="$1"; fail="$2"; shift 2
+        CHECKS=1; NMOUNTS=1; HC_BIN=/bin/echo; CTR_PATH=/bin
+        CWD=/; UID_VAL=1000; GID_VAL=1000; EXTRA_GIDS=-
+        mkdir_0755() {{ :; }}
+        mount() {{
+            if [ "$1" = --bind ]; then [ "$fail" != bind ]
+            elif [ "$2" != remount,bind,ro,nosuid,nodev ]; then return 1
+            elif [ "$3" = "$ROOTFS" ]; then [ "$fail" != root ]
+            else [ "$fail" != volume ]; fi
+        }}
+        {}
+    "#, &CONTAINER_BOOTSTRAP_SH[begin..end]);
+    let dir=tempfile::tempdir().unwrap();
+    for failure in ["bind","volume","root","none"] {
+        let out=Command::new("sh").args(["-eu","-c",&script,"--"])
+            .arg(dir.path()).arg(failure).arg(dir.path())
+            .args(["/run/hanzo-checks","1","worker"]).output().unwrap();
+        assert_eq!(out.status.success(),failure=="none","{failure}");
+        assert_eq!(out.stdout.starts_with(b"__chroot-exec"),failure=="none");
     }
 }

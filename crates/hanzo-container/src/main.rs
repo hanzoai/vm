@@ -277,6 +277,8 @@ fn cmd_chroot_exec(
         use std::os::unix::process::CommandExt;
 
         let program = argv.first().context("__chroot-exec requires argv")?;
+        #[cfg(target_os = "linux")]
+        hanzo_container::checks::before_chroot(rootfs, argv, uid, gid)?;
         chroot(rootfs).with_context(|| format!("chroot {}", rootfs.display()))?;
         let target_cwd = if cwd.is_empty() { "/" } else { cwd };
         std::env::set_current_dir(target_cwd)
