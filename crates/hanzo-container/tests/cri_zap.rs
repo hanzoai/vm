@@ -716,6 +716,7 @@ fn zap_cri_real_oci_pull_whiteout_defaults_and_mounts_e2e() {
             tmp.path().join("no-cni"),
             Vec::new(),
             tmp.path().join("netns"),
+            tmp.path().join("records"),
         ),
     );
 
@@ -923,7 +924,12 @@ fn zap_cri_cni_add_del_plugin_chain_and_pod_ip_e2e() {
     let cri = CriService::with_cni(
         simulated_runtime(tmp.path()),
         tmp.path().to_path_buf(),
-        CniManager::new(conf_dir, vec![bin_dir], netns_dir),
+        CniManager::new(
+            conf_dir,
+            vec![bin_dir],
+            netns_dir,
+            tmp.path().join("records"),
+        ),
     );
 
     let sb_id = match cri

@@ -108,6 +108,9 @@ impl CriService {
     pub fn with_cni(runtime: Arc<RuntimeManager>, state_dir: PathBuf, cni: CniManager) -> Self {
         let cri_dir = state_dir.join("cri");
         let images = ImageStore::open(cri_dir.join("images"));
+        // No sandbox is tracked yet: release what gone processes left attached
+        // before the first request can ask for an address.
+        cni.reclaim();
         Self {
             runtime,
             cri_dir,
@@ -1058,7 +1061,12 @@ fi
             digest_cache_path: None,
             ..Default::default()
         }));
-        let cni = CniManager::new(dir.into(), vec![dir.into()], dir.join("netns"));
+        let cni = CniManager::new(
+            dir.into(),
+            vec![dir.into()],
+            dir.join("netns"),
+            dir.join("records"),
+        );
         let svc = CriService::with_cni(rt, dir.into(), cni);
         let result = svc
             .run_pod_sandbox(CriPodSandboxConfig::default(), "hanzo-vm".into())
@@ -1081,7 +1089,12 @@ fi
             digest_cache_path: None,
             ..Default::default()
         }));
-        let cni = CniManager::new(tmp.path().join("no-cni"), vec![], tmp.path().join("netns"));
+        let cni = CniManager::new(
+            tmp.path().join("no-cni"),
+            vec![],
+            tmp.path().join("netns"),
+            tmp.path().join("records"),
+        );
         let svc = CriService::with_cni(rt, tmp.path().to_path_buf(), cni);
 
         let sb_res = svc
