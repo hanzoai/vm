@@ -25,10 +25,11 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::oci::{ProcessPlan, SharedMount, VmAssets, VmPlan};
 use crate::runtime::{
-    GuestProcessHandle, MicroVmInstance, SandboxHypervisor, SandboxState, StdioSpec,
+    GuestExit, GuestProcessHandle, MicroVmInstance, SandboxHypervisor, SandboxState,
+    SharedExitState, StdioSpec,
 };
 
-type SharedExitState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
+type PauseState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
 // Both stream pumps serialize whole records and rotation on the same lock.
 // Keep the directory pinned so a later path substitution cannot redirect a
 // reopen. The RPC supplies only a container ID, never a path.
@@ -588,7 +589,7 @@ struct LinuxSandboxInstance {
 /// Lightweight pause handle representing the Pod Sandbox itself when running inside a KVM guest.
 struct SandboxPauseHandle {
     pid: u32,
-    exit_state: SharedExitState,
+    exit_state: PauseState,
 }
 
 impl GuestProcessHandle for SandboxPauseHandle {
@@ -658,6 +659,13 @@ impl GuestProcessHandle for LinuxProcessHandle {
     }
 
     fn send_signal(&self, signal: u32) -> Result<()> {
+        // Stop and Remove may both target a completed task. Its PID may
+        // already belong to a different process.
+        match *self.exit_state.0.lock().unwrap() {
+            GuestExit::Exited(..) => return Ok(()),
+            GuestExit::Lost => bail!("process exit unconfirmed"),
+            GuestExit::Running => {}
+        }
         // Only the reaper can safely cancel a timed-out exec. It owns
         // the unreaped child even if CRI's wait for cleanup expires.
         ensure!(
@@ -677,24 +685,25 @@ impl GuestProcessHandle for LinuxProcessHandle {
     }
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
-        *self.exit_state.0.lock().unwrap()
+        self.exit_state.0.lock().unwrap().status()
+    }
+
+    fn exit_lost(&self) -> bool {
+        matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Lost)
     }
 
     fn wait_exit(&self) -> Option<(u32, u64)> {
         let (lock, cvar) = &*self.exit_state;
         let guard = lock.lock().unwrap();
-        if let Some(st) = *guard {
-            return Some(st);
-        }
         // The command deadline is enforced by the reaper. Allow one
         // additional second to reap and confirm both pipes have drained.
         let budget = self.exec_deadline.map_or(Duration::from_secs(60), |end| {
             end.saturating_duration_since(std::time::Instant::now()) + Duration::from_secs(1)
         });
         let (guard, _) = cvar
-            .wait_timeout_while(guard, budget, |st| st.is_none())
+            .wait_timeout_while(guard, budget, |st| matches!(st, GuestExit::Running))
             .unwrap();
-        *guard
+        guard.status()
     }
 }
 
@@ -963,7 +972,7 @@ impl LinuxSandboxInstance {
         let child_stdout = process_child.stdout.take();
         let child_stderr = process_child.stderr.take();
 
-        let exit_state: SharedExitState = Arc::new((Mutex::new(None), Condvar::new()));
+        let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
 
         let stdout_handle = if let Some(out) = child_stdout {
@@ -1021,28 +1030,23 @@ impl LinuxSandboxInstance {
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-                let code = match child.wait() {
-                    Ok(status) => status.code().map(|c| c as u32).unwrap_or_else(|| {
+                let exit = match child.wait() {
+                    Ok(status) => {
+                        let code = status.code().map(|c| c as u32);
                         #[cfg(unix)]
-                        {
+                        let code = {
                             use std::os::unix::process::ExitStatusExt;
-                            status.signal().map(|s| 128 + s as u32).unwrap_or(1)
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            1
-                        }
-                    }),
-                    Err(_) => 1,
+                            code.or_else(|| status.signal().map(|s| 128 + s as u32))
+                        };
+                        GuestExit::Exited(code.unwrap_or(1), now_unix_ns())
+                    }
+                    Err(_) => GuestExit::Lost,
                 };
                 #[cfg(target_os = "linux")]
                 drop(scope);
                 let (lock, cvar) = &*exit_state_bg;
-                let mut st = lock.lock().unwrap();
-                if st.is_none() {
-                    *st = Some((code, now_unix_ns()));
-                    cvar.notify_all();
-                }
+                *lock.lock().unwrap() = exit;
+                cvar.notify_all();
             })?;
 
         Ok(Arc::new(LinuxProcessHandle {
@@ -1258,7 +1262,7 @@ mod tests {
             started: None,
             exec_deadline: None,
             pid: 0,
-            exit_state: Arc::new((Mutex::new(None), Condvar::new())),
+            exit_state: Arc::new((Mutex::new(GuestExit::Running), Condvar::new())),
             rotation: Some(rotation),
         };
         for i in 0..3 {
@@ -1279,7 +1283,10 @@ mod tests {
         fs::remove_file(&path).unwrap();
         process.reopen_container_log().unwrap();
         assert!(path.is_file());
-        *process.exit_state.0.lock().unwrap() = Some((0, 1));
+        *process.exit_state.0.lock().unwrap() = GuestExit::Lost;
+        assert!(process.exit_lost());
+        assert_eq!(process.wait_exit(), None);
+        *process.exit_state.0.lock().unwrap() = GuestExit::Exited(0, 1);
         assert!(process.reopen_container_log().is_err());
     }
 

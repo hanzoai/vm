@@ -261,6 +261,9 @@ pub trait GuestProcessHandle: Send + Sync {
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()>;
     fn close_stdin(&self) -> Result<()>;
     fn try_exit_status(&self) -> Option<(u32, u64)>;
+    fn exit_lost(&self) -> bool {
+        false
+    }
     /// Wait for the guest process to exit (blocking for real microVM processes;
     /// non-blocking default for simulated processes).
     fn wait_exit(&self) -> Option<(u32, u64)> {
@@ -381,7 +384,32 @@ fn build_guest_exec_request(process: &ProcessPlan, stdio: &StdioSpec) -> vm_prot
     }
 }
 
-type SharedExitState = Arc<(Mutex<Option<(u32, u64)>>, Condvar)>;
+#[derive(Clone, Copy)]
+pub(crate) enum GuestExit {
+    Running,
+    Lost,
+    Exited(u32, u64),
+}
+
+impl GuestExit {
+    pub(crate) fn status(self) -> Option<(u32, u64)> {
+        match self {
+            Self::Exited(code, at) => Some((code, at)),
+            Self::Running | Self::Lost => None,
+        }
+    }
+
+    fn reported(payload: &[u8]) -> Self {
+        match frame::parse_exit_code(payload) {
+            Some(code) if payload.len() == 4 && code >= 0 => {
+                Self::Exited(code as u32, now_unix_ns())
+            }
+            _ => Self::Lost,
+        }
+    }
+}
+
+pub(crate) type SharedExitState = Arc<(Mutex<GuestExit>, Condvar)>;
 
 struct NativeGuestProcess {
     pid: u32,
@@ -396,20 +424,15 @@ impl GuestProcessHandle for NativeGuestProcess {
 
     fn send_signal(&self, signal: u32) -> Result<()> {
         let mut guard = self.writer.lock().unwrap();
-        if let Some(ref mut stream) = *guard {
-            let payload = signal.to_be_bytes();
-            let _ = frame::write_frame(stream, frame::KILL, &payload);
+        match *self.exit_state.0.lock().unwrap() {
+            GuestExit::Exited(..) => return Ok(()),
+            GuestExit::Lost => bail!("guest process exit unconfirmed"),
+            GuestExit::Running => {}
         }
-        // If SIGKILL (9), record immediate exit if the guest does not reply first.
-        if signal == 9 {
-            let (lock, cvar) = &*self.exit_state;
-            let mut st = lock.lock().unwrap();
-            if st.is_none() {
-                *st = Some((128 + signal, now_unix_ns()));
-                cvar.notify_all();
-            }
-        }
-        Ok(())
+        let stream = guard.as_mut().context("guest control channel closed")?;
+        // A delivered signal is not an acknowledgment of process exit.
+        frame::write_frame(stream, frame::KILL, &signal.to_be_bytes())
+            .context("sending signal over vsock")
     }
 
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()> {
@@ -431,19 +454,22 @@ impl GuestProcessHandle for NativeGuestProcess {
     }
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
-        *self.exit_state.0.lock().unwrap()
+        self.exit_state.0.lock().unwrap().status()
+    }
+
+    fn exit_lost(&self) -> bool {
+        matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Lost)
     }
 
     fn wait_exit(&self) -> Option<(u32, u64)> {
         let (lock, cvar) = &*self.exit_state;
         let guard = lock.lock().unwrap();
-        if let Some(st) = *guard {
-            return Some(st);
-        }
         let (guard, _) = cvar
-            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |st| st.is_none())
+            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |st| {
+                matches!(st, GuestExit::Running)
+            })
             .unwrap();
-        *guard
+        guard.status()
     }
 }
 
@@ -495,7 +521,7 @@ impl MicroVmInstance for NativeVmInstance {
 
         let writer = stream.try_clone().context("cloning vsock writer stream")?;
         let mut reader = BufReader::with_capacity(16 * 1024, stream);
-        let exit_state = Arc::new((Mutex::new(None), Condvar::new()));
+        let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
         let stdout_path = stdio.stdout.clone();
         let stderr_path = stdio.stderr.clone();
@@ -524,9 +550,8 @@ impl MicroVmInstance for NativeVmInstance {
                     None
                 };
 
-                let mut code: u32 = 0;
                 let mut frame_buf = Vec::with_capacity(4096);
-                loop {
+                let exit = loop {
                     match frame::read_zap_frame_into(&mut reader, frame::MAX_FRAME, &mut frame_buf)
                     {
                         Ok(Some((frame::STDOUT, _, _))) => {
@@ -540,29 +565,23 @@ impl MicroVmInstance for NativeVmInstance {
                             }
                         }
                         Ok(Some((frame::EXIT, _, _))) => {
-                            let signed = frame::parse_exit_code(&frame_buf).unwrap_or(0);
-                            code = signed.max(0) as u32;
-                            break;
+                            break GuestExit::reported(&frame_buf);
                         }
                         Ok(Some((frame::ERROR, _, _))) => {
                             if let Some(ref mut f) = stderr_file {
                                 let _ = f.write_all(&frame_buf);
                             }
-                            code = 1;
-                            break;
+                            break GuestExit::Lost;
                         }
                         Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => break,
+                        Ok(None) | Err(_) => break GuestExit::Lost,
                     }
-                }
+                };
                 drop(stdout_file);
                 drop(stderr_file);
                 let (lock, cvar) = &*exit_state_bg;
-                let mut st = lock.lock().unwrap();
-                if st.is_none() {
-                    *st = Some((code, now_unix_ns()));
-                    cvar.notify_all();
-                }
+                *lock.lock().unwrap() = exit;
+                cvar.notify_all();
             })?;
 
         Ok(Arc::new(NativeGuestProcess {
@@ -932,6 +951,38 @@ struct RuntimeInner {
     starting: HashSet<(String, String)>,
     checkpointing: HashSet<String>,
     shutdown_requested: bool,
+    interrupted_tasks: bool,
+    // One reference per admitted operation or retained CRI record. Admission
+    // and shutdown share this lock. Releasing a reference never takes it.
+    active: Arc<()>,
+}
+
+impl RuntimeInner {
+    fn admit(&self) -> Result<Arc<()>> {
+        ensure!(!self.shutdown_requested, "runtime is shutting down");
+        Ok(Arc::clone(&self.active))
+    }
+
+    fn ensure_stopped(&mut self, id: &str) -> Result<()> {
+        let ctr = self
+            .containers
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
+        for proc in std::iter::once(&mut ctr.main_process).chain(ctr.execs.values_mut()) {
+            proc.refresh_exit();
+            ensure!(
+                matches!(proc.status, TaskStatus::Created | TaskStatus::Stopped)
+                    && !self
+                        .starting
+                        .contains(&(id.to_owned(), proc.exec_id.clone())),
+                "cannot delete container '{}' with active process '{}' ({:?})",
+                id,
+                proc.exec_id,
+                proc.status
+            );
+        }
+        Ok(())
+    }
 }
 
 struct StartGuard<'a> {
@@ -999,6 +1050,8 @@ impl RuntimeManager {
                 starting: HashSet::new(),
                 checkpointing: HashSet::new(),
                 shutdown_requested: false,
+                interrupted_tasks: false,
+                active: Arc::new(()),
             }),
             state_notify: Condvar::new(),
             shutdown: AtomicBool::new(false),
@@ -1036,6 +1089,23 @@ impl RuntimeManager {
         self.shutdown.load(Ordering::Acquire)
     }
 
+    pub(crate) fn admit(&self) -> Result<Arc<()>> {
+        self.inner.lock().unwrap().admit()
+    }
+
+    /// Cleanup that cannot be retried through a retained CRI record requires
+    /// reconciliation even if the task table is now empty.
+    pub(crate) fn cleanup_failed(&self) {
+        self.inner.lock().unwrap().interrupted_tasks = true;
+    }
+
+    /// Clearing the task table on forced shutdown does not prove that orphan
+    /// processes, mounts, or network attachments have gone away.
+    pub(crate) fn clean_shutdown(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.shutdown_requested && !inner.interrupted_tasks
+    }
+
     /// Register a one-shot callback invoked immediately when [`Self::shutdown`] completes.
     /// Used by blocking ZAP listeners to wake up cleanly with zero idle polling.
     pub(crate) fn on_shutdown(&self, waker: impl FnOnce() + Send + 'static) {
@@ -1059,9 +1129,10 @@ impl RuntimeManager {
 
         match plan.role {
             ContainerRole::Sandbox => {
-                // Fast pre-check before heavy measurement / VM creation outside the lock.
-                {
+                // Retain ownership through measurement and out-of-lock VM creation.
+                let _creating = {
                     let inner = self.inner.lock().unwrap();
+                    let active = inner.admit()?;
                     ensure!(
                         !inner.containers.contains_key(&params.id),
                         "container '{}' already exists",
@@ -1072,7 +1143,8 @@ impl RuntimeManager {
                         "sandbox '{}' already exists",
                         plan.sandbox_id
                     );
-                }
+                    active
+                };
 
                 // Verify sealed checkpoint outside the runtime mutex if requested on create.
                 let mut effective_snap_dir = params.restore_snapshot_dir.clone();
@@ -1130,13 +1202,23 @@ impl RuntimeManager {
                 let process_plan = plan.process.clone();
 
                 let mut inner = self.inner.lock().unwrap();
-                if inner.containers.contains_key(&params.id) {
-                    let _ = vm_instance.stop();
-                    bail!("container '{}' already exists", params.id);
-                }
-                if inner.sandboxes.contains_key(&sandbox_id) {
-                    let _ = vm_instance.stop();
-                    bail!("sandbox '{}' already exists", sandbox_id);
+                // Shutdown can release the listener while the VM is being built.
+                if inner.shutdown_requested
+                    || inner.containers.contains_key(&params.id)
+                    || inner.sandboxes.contains_key(&sandbox_id)
+                {
+                    let stopping = inner.shutdown_requested;
+                    drop(inner);
+                    if let Err(err) = vm_instance.stop() {
+                        self.cleanup_failed();
+                        return Err(err.context("stopping unregistered VM"));
+                    }
+                    ensure!(!stopping, "runtime is shutting down");
+                    bail!(
+                        "container '{}' or sandbox '{}' already exists",
+                        params.id,
+                        sandbox_id
+                    );
                 }
 
                 inner.sandboxes.insert(
@@ -1630,11 +1712,9 @@ impl RuntimeManager {
             }
         };
 
-        if let Some(ref handle) = primary_handle {
-            handle.send_signal(signal)?;
-        }
-        for handle in &extra_handles {
-            let _ = handle.send_signal(signal);
+        let mut delivered = Ok(());
+        for handle in primary_handle.iter().chain(&extra_handles) {
+            delivered = delivered.and(handle.send_signal(signal));
         }
 
         let mut inner = self.inner.lock().unwrap();
@@ -1653,7 +1733,7 @@ impl RuntimeManager {
             }
         }
         self.state_notify.notify_all();
-        Ok(())
+        delivered
     }
 
     /// Register a new exec process inside an existing container (started via `start(id, exec_id)`).
@@ -1818,6 +1898,7 @@ impl RuntimeManager {
 
         if let Some(handle) = handle_to_wait {
             let _ = handle.wait_exit();
+            ensure!(!handle.exit_lost(), "process exit unconfirmed");
         }
 
         let mut inner = self.inner.lock().unwrap();
@@ -1891,6 +1972,7 @@ impl RuntimeManager {
                 if handle.wait_exit().is_some() {
                     continue;
                 }
+                ensure!(!handle.exit_lost(), "process exit unconfirmed");
                 // `SimulatedHypervisor::wait_exit` returns `None` immediately when running;
                 // yield briefly on `state_notify` so kill/delete/shutdown wakes us without spinning.
                 let inner = self.inner.lock().unwrap();
@@ -2197,12 +2279,35 @@ impl RuntimeManager {
         Ok(manifest)
     }
 
+    /// CRI removal may be retried after a failed DEL. Never free networking
+    /// or mounts until both the task and its execs have actually exited.
+    pub(crate) fn stop_cri(&self, id: &str, remove: bool) -> Result<()> {
+        if !self.inner.lock().unwrap().containers.contains_key(id) {
+            return Ok(());
+        }
+        self.kill(id, "", 9, true)?;
+        if remove {
+            self.delete(id, "")?;
+        } else {
+            self.inner.lock().unwrap().ensure_stopped(id)?;
+        }
+        Ok(())
+    }
+
     /// Delete a stopped workload container, exec process, or Pod Sandbox (reclaiming VM & netns).
     pub fn delete(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
-        let (outcome, removed_sb) = {
+        let (outcome, removed_sb, _teardown) = {
             let mut inner = self.inner.lock().unwrap();
 
             if !exec_id.is_empty() {
+                ensure!(
+                    !inner
+                        .starting
+                        .contains(&(id.to_owned(), exec_id.to_owned())),
+                    "cannot delete starting exec '{}' in '{}'",
+                    exec_id,
+                    id
+                );
                 let ctr = inner
                     .containers
                     .get_mut(id)
@@ -2227,23 +2332,9 @@ impl RuntimeManager {
                 });
             }
 
-            let (role, sandbox_id) = {
-                let ctr = inner
-                    .containers
-                    .get_mut(id)
-                    .ok_or_else(|| anyhow::anyhow!("container '{}' not found", id))?;
-                ctr.main_process.refresh_exit();
-                ensure!(
-                    matches!(
-                        ctr.main_process.status,
-                        TaskStatus::Created | TaskStatus::Stopped
-                    ),
-                    "cannot delete container '{}' in state {:?} (kill it first)",
-                    id,
-                    ctr.main_process.status
-                );
-                (ctr.role, ctr.sandbox_id.clone())
-            };
+            inner.ensure_stopped(id)?;
+            let ctr = &inner.containers[id];
+            let (role, sandbox_id) = (ctr.role, ctr.sandbox_id.clone());
 
             let removed_sb = if role == ContainerRole::Sandbox {
                 // Ensure no workload containers remain attached to this sandbox.
@@ -2274,12 +2365,16 @@ impl RuntimeManager {
                     exited_at_unix_ns: ctr.main_process.exited_at_unix_ns,
                 },
                 removed_sb,
+                Arc::clone(&inner.active),
             )
         };
 
         if let Some(sb) = removed_sb {
-            let _ = sb.vm.stop();
-            let _teardown = sb.network_teardown;
+            if let Err(err) = sb.vm.stop() {
+                self.cleanup_failed();
+                return Err(err.context("stopping deleted sandbox"));
+            }
+            let _network = sb.network_teardown;
         }
         Ok(outcome)
     }
@@ -2288,12 +2383,14 @@ impl RuntimeManager {
     pub fn shutdown(&self, now: bool) -> Result<()> {
         let vms_to_stop: Vec<Arc<dyn MicroVmInstance>> = {
             let mut inner = self.inner.lock().unwrap();
-            if !now && !inner.containers.is_empty() {
-                bail!(
-                    "cannot shutdown runtime with {} active container(s); pass now=true to force",
-                    inner.containers.len()
-                );
+            let busy = !inner.containers.is_empty()
+                || !inner.starting.is_empty()
+                || !inner.checkpointing.is_empty()
+                || Arc::strong_count(&inner.active) != 1;
+            if !now && (busy || inner.interrupted_tasks) {
+                bail!("cannot shutdown runtime with active tasks or unfinished cleanup");
             }
+            inner.interrupted_tasks |= busy;
             let vms = if now {
                 let drained: Vec<_> = inner
                     .sandboxes
@@ -2577,6 +2674,61 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_accounts_for_work_before_registration_and_after_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = RuntimeManager::simulated(test_runtime_config(tmp.path()));
+        let active = rt.admit().unwrap();
+        assert!(rt.shutdown(false).is_err());
+        assert!(!rt.is_shutdown());
+        drop(active);
+        rt.shutdown(false).unwrap();
+        assert!(rt.clean_shutdown());
+        assert!(rt.admit().is_err());
+
+        let forced = RuntimeManager::simulated(test_runtime_config(tmp.path()));
+        let active = forced.admit().unwrap();
+        forced.shutdown(true).unwrap();
+        drop(active);
+        assert!(!forced.clean_shutdown());
+    }
+
+    #[test]
+    fn native_signal_requires_a_confirmed_exit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        let process = NativeGuestProcess {
+            pid: 100,
+            writer: Mutex::new(Some(writer)),
+            exit_state: Arc::new((Mutex::new(GuestExit::Running), Condvar::new())),
+        };
+        process.send_signal(9).unwrap();
+        let (kind, payload) = frame::read_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(kind, frame::KILL);
+        assert_eq!(payload, 9u32.to_be_bytes());
+        assert_eq!(process.try_exit_status(), None);
+        process
+            .writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        assert!(process.send_signal(9).is_err());
+        assert_eq!(process.try_exit_status(), None);
+        assert!(GuestExit::reported(&frame::exit_payload(-1))
+            .status()
+            .is_none());
+        *process.exit_state.0.lock().unwrap() = GuestExit::reported(&[]);
+        assert!(process.exit_lost());
+        assert_eq!(process.wait_exit(), None);
+        assert!(process.send_signal(9).is_err());
+        *process.exit_state.0.lock().unwrap() = GuestExit::reported(&frame::exit_payload(143));
+        assert_eq!(process.wait_exit().unwrap().0, 143);
+    }
+
+    #[test]
     fn full_pod_sandbox_and_multi_container_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
         let sb_dir = tmp.path().join("sb-1");
@@ -2677,13 +2829,20 @@ mod tests {
         // Deleting sandbox while workloads attached must fail
         assert!(rt.delete("sb-1", "").is_err());
 
+        // The main process can exit while a Linux exec still owns its pipes.
+        rt.kill("app-1", "", 15, false).unwrap();
+        assert_eq!(rt.wait("app-1", "").unwrap().exit_status, 143);
+        let error = rt.delete("app-1", "").unwrap_err();
+        assert!(error.to_string().contains("debug-sh"));
+        assert_eq!(
+            rt.state("app-1", "debug-sh").unwrap().status,
+            TaskStatus::Running
+        );
         rt.kill("app-1", "debug-sh", 9, false).unwrap();
         let exec_wait = rt.wait("app-1", "debug-sh").unwrap();
         assert_eq!(exec_wait.exit_status, 137);
         rt.delete("app-1", "debug-sh").unwrap();
 
-        rt.kill("app-1", "", 15, true).unwrap();
-        assert_eq!(rt.wait("app-1", "").unwrap().exit_status, 143);
         rt.delete("app-1", "").unwrap();
 
         rt.kill("sidecar-1", "", 9, true).unwrap();
@@ -2692,7 +2851,18 @@ mod tests {
         rt.kill("sb-1", "", 15, true).unwrap();
         rt.delete("sb-1", "").unwrap();
         rt.shutdown(false).unwrap();
-        assert!(rt.is_shutdown());
+        assert!(rt.clean_shutdown());
+        let err = rt
+            .create(CreateParams {
+                id: "sb-1".into(),
+                bundle: tmp.path().join("sb-1"),
+                stdio: StdioSpec::default(),
+                restore_snapshot_dir: None,
+                restore_checkpoint_path: None,
+                sealing_key: None,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("shutting down"));
     }
 
     #[test]
@@ -2900,6 +3070,8 @@ mod tests {
 
         // Wait until `sb-slow` is blocked inside `wait_ready()` before running `sb-fast`.
         barrier.wait();
+        assert!(rt.delete("sb-slow", "").is_err());
+        assert!(rt.shutdown(false).is_err());
 
         rt.create(CreateParams {
             id: "sb-fast".into(),

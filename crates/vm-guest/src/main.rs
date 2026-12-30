@@ -2,7 +2,7 @@
 mod guest {
     use std::io::{Read, Write};
     use std::os::unix::io::FromRawFd;
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
 
     use vm_proto::auth;
@@ -674,7 +674,11 @@ mod guest {
 
     fn reap_zombies() {
         loop {
-            let ret = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            // PID 1 owns adopted orphans. Never reap an exec thread's child
+            // before that thread can acquire its pidfd or collect its status.
+            let ret = unsafe {
+                libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WNOTHREAD)
+            };
             if ret <= 0 {
                 break;
             }
@@ -870,12 +874,12 @@ mod guest {
                     }
 
                     if req.tty.unwrap_or(false) {
-                        // TTY mode: hand off the raw fd
-                        let raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(&writer);
-                        // Prevent TcpStream from closing the fd on drop
-                        std::mem::forget(writer);
-                        std::mem::forget(reader);
-                        handle_tty_exec(raw_fd, &req);
+                        // Preserve frames coalesced with EXEC_REQ, including an
+                        // immediate signal sent before the PTY is ready.
+                        let pending = reader.buffer().to_vec();
+                        drop(reader);
+                        let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(writer);
+                        handle_tty_exec(raw_fd, &req, pending);
                         return;
                     }
 
@@ -1836,13 +1840,77 @@ mod guest {
 
         drop(child_stdout);
         drop(child_stderr);
-        let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let exit_code = exit_code(child.wait());
         write_all_frame_fd(
             vsock_fd,
             frame::EXIT,
             frame::EXIT_FLAG_KEEPALIVE,
             &frame::exit_payload(exit_code),
         )
+    }
+
+    fn exit_code(wait: std::io::Result<std::process::ExitStatus>) -> i32 {
+        let Ok(status) = wait else { return -1 };
+        status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(-1)
+    }
+
+    // Called by the spawning thread before its first wait. The input reader
+    // can outlive wait(), so it may only signal through this kernel handle.
+    fn child_handle(pid: libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd> {
+        if pid <= 1 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let target = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+        // pidfd_open alone also accepts unrelated processes. Check that this
+        // thread owns the child without consuming an already available exit.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                fd as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG | libc::__WNOTHREAD,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(target)
+    }
+
+    fn signal_child(child: &std::os::fd::OwnedFd, payload: &[u8]) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let signal = match payload {
+            // The CLI sends an empty terminate frame. Native task requests
+            // carry exactly one big-endian signal number.
+            [] => libc::SIGTERM,
+            [a, b, c, d] => i32::from_be_bytes([*a, *b, *c, *d]),
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        if !(1..=libc::SIGRTMAX()).contains(&signal) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                child.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn handle_piped_exec<R: Read + Send + 'static>(
@@ -1873,8 +1941,7 @@ mod guest {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        // Put the child in its own process group so we can kill the
-        // entire group (sh + any children) with a single signal.
+        // Isolate the child from the guest init process group.
         unsafe {
             cmd.pre_exec(move || {
                 libc::setpgid(0, 0);
@@ -1884,7 +1951,18 @@ mod guest {
 
         match cmd.spawn() {
             Ok(mut child) => {
-                let child_pid = child.id() as i32;
+                let target = match child_handle(child.id() as i32) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        if e.raw_os_error() != Some(libc::ECHILD) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        let mut w = vsock_writer;
+                        let _ = frame::write_frame(&mut w, frame::ERROR, e.to_string().as_bytes());
+                        return;
+                    }
+                };
 
                 // Channel serializes all frame writes to prevent interleaving
                 let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
@@ -1897,6 +1975,8 @@ mod guest {
                             break;
                         }
                     }
+                    // Release the control reader even if the host keeps its writer.
+                    let _ = frame_writer.shutdown(std::net::Shutdown::Read);
                 });
 
                 // Thread: child stdout -> STDOUT frames (64 KiB chunks)
@@ -1938,20 +2018,22 @@ mod guest {
                 // Thread: vsock STDIN/KILL frames -> child stdin
                 let child_stdin = child.stdin.take().unwrap();
                 let input_thread = std::thread::spawn(move || {
-                    let mut stdin = child_stdin;
+                    let mut stdin = Some(child_stdin);
                     let mut reader = vsock_reader;
                     loop {
                         match frame::read_frame(&mut reader) {
                             Ok(Some((frame::STDIN, data))) => {
-                                if stdin.write_all(&data).is_err() {
-                                    break;
+                                // Closing stdin does not close the signal channel.
+                                if data.is_empty()
+                                    || stdin.as_mut().is_some_and(|s| s.write_all(&data).is_err())
+                                {
+                                    stdin = None;
                                 }
-                                let _ = stdin.flush();
                             }
-                            Ok(Some((frame::KILL, _))) => {
-                                // Kill entire process group (negative pid)
-                                unsafe { libc::kill(-child_pid, libc::SIGTERM) };
-                                break;
+                            Ok(Some((frame::KILL, payload))) => {
+                                if let Err(e) = signal_child(&target, &payload) {
+                                    eprintln!("vm-guest: signal rejected: {e}");
+                                }
                             }
                             _ => break,
                         }
@@ -1961,8 +2043,7 @@ mod guest {
                 // Wait for output to drain, then wait for child
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
-                let status = child.wait().expect("failed to wait on child");
-                let exit_code = status.code().unwrap_or(-1);
+                let exit_code = exit_code(child.wait());
 
                 let _ = tx.send((frame::EXIT, frame::exit_payload(exit_code).to_vec()));
                 drop(tx);
@@ -2109,7 +2190,7 @@ mod guest {
         }
     }
 
-    fn handle_tty_exec(vsock_fd: i32, req: &ExecRequest) {
+    fn handle_tty_exec(vsock_fd: i32, req: &ExecRequest, pending: Vec<u8>) {
         use std::ffi::CString;
 
         let isolation = match PreparedExecIsolation::from_request(req) {
@@ -2243,14 +2324,68 @@ mod guest {
 
             // === PARENT ===
             libc::close(slave);
-            pty_poll_loop(vsock_fd, master, pid);
+            pty_poll_loop(vsock_fd, master, pid, pending);
             libc::close(master);
             libc::close(vsock_fd);
         }
     }
 
-    fn pty_poll_loop(vsock_fd: i32, master_fd: i32, child_pid: libc::pid_t) {
-        let mut vsock_buf: Vec<u8> = Vec::new();
+    fn pty_poll_loop(
+        vsock_fd: i32,
+        master_fd: i32,
+        child_pid: libc::pid_t,
+        mut vsock_buf: Vec<u8>,
+    ) {
+        let target = match child_handle(child_pid) {
+            Ok(target) => target,
+            Err(e) => {
+                if e.raw_os_error() != Some(libc::ECHILD) {
+                    // Only the spawning thread can reap this fresh fork.
+                    unsafe {
+                        libc::kill(child_pid, libc::SIGKILL);
+                        libc::waitpid(child_pid, std::ptr::null_mut(), 0);
+                    }
+                }
+                write_frame_fd(vsock_fd, frame::ERROR, e.to_string().as_bytes());
+                return;
+            }
+        };
+        let drain = |vsock_buf: &mut Vec<u8>| {
+            // Process complete binary frames
+            while let Some((msg_type, payload_start, total_len)) = frame::try_parse(vsock_buf) {
+                let payload = &vsock_buf[payload_start..total_len];
+                match msg_type {
+                    frame::STDIN => unsafe {
+                        libc::write(
+                            master_fd,
+                            payload.as_ptr() as *const libc::c_void,
+                            payload.len(),
+                        );
+                    },
+                    frame::RESIZE => {
+                        if let Some((rows, cols)) = frame::parse_resize(payload) {
+                            unsafe {
+                                let ws = libc::winsize {
+                                    ws_row: rows,
+                                    ws_col: cols,
+                                    ws_xpixel: 0,
+                                    ws_ypixel: 0,
+                                };
+                                libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+                            }
+                        }
+                    }
+                    frame::KILL => {
+                        if let Err(e) = signal_child(&target, payload) {
+                            eprintln!("vm-guest: signal rejected: {e}");
+                        }
+                    }
+                    _ => {}
+                }
+                vsock_buf.drain(..total_len);
+            }
+        };
+        drain(&mut vsock_buf);
         let mut read_buf = [0u8; 65536];
 
         loop {
@@ -2267,7 +2402,7 @@ mod guest {
                 },
             ];
 
-            let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, 200) };
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
             if ret < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -2276,7 +2411,7 @@ mod guest {
                 break;
             }
 
-            // Check vsock for binary frames (stdin, resize)
+            // Check vsock for stdin, resize and signal frames.
             if fds[0].revents & libc::POLLIN != 0 {
                 let n = unsafe {
                     libc::read(
@@ -2287,48 +2422,16 @@ mod guest {
                 };
                 if n <= 0 {
                     // Host disconnected — signal child and exit
-                    unsafe {
-                        libc::kill(child_pid, libc::SIGHUP);
-                    }
+                    let _ = signal_child(&target, &libc::SIGHUP.to_be_bytes());
                     break;
                 }
                 vsock_buf.extend_from_slice(&read_buf[..n as usize]);
 
-                // Process complete binary frames
-                while let Some((msg_type, payload_start, total_len)) = frame::try_parse(&vsock_buf)
-                {
-                    let payload = &vsock_buf[payload_start..total_len];
-                    match msg_type {
-                        frame::STDIN => unsafe {
-                            libc::write(
-                                master_fd,
-                                payload.as_ptr() as *const libc::c_void,
-                                payload.len(),
-                            );
-                        },
-                        frame::RESIZE => {
-                            if let Some((rows, cols)) = frame::parse_resize(payload) {
-                                unsafe {
-                                    let ws = libc::winsize {
-                                        ws_row: rows,
-                                        ws_col: cols,
-                                        ws_xpixel: 0,
-                                        ws_ypixel: 0,
-                                    };
-                                    libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    vsock_buf.drain(..total_len);
-                }
+                drain(&mut vsock_buf);
             }
 
             if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                unsafe {
-                    libc::kill(child_pid, libc::SIGHUP);
-                }
+                let _ = signal_child(&target, &libc::SIGHUP.to_be_bytes());
                 break;
             }
 
@@ -2367,16 +2470,13 @@ mod guest {
 
         // Wait for child and send exit code
         let mut status: libc::c_int = 0;
-        unsafe {
-            libc::waitpid(child_pid, &mut status, 0);
-        }
-
-        let exit_code = if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status)
-        } else if libc::WIFSIGNALED(status) {
-            128 + libc::WTERMSIG(status)
-        } else {
-            1
+        let exit_code = loop {
+            if unsafe { libc::waitpid(child_pid, &mut status, 0) } == child_pid {
+                break exit_code(Ok(std::process::ExitStatus::from_raw(status)));
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break -1;
+            }
         };
 
         write_frame_fd(vsock_fd, frame::EXIT, &frame::exit_payload(exit_code));
@@ -2463,8 +2563,15 @@ mod guest {
         // Noop — actual reaping happens in the main loop
     }
 
-    extern "C" fn sigterm_handler(_: libc::c_int) {
+    extern "C" fn sigterm_handler(signal: libc::c_int) {
         unsafe {
+            // A PTY child can receive a queued signal between fork and exec.
+            // Never let the inherited init handler power off its entire VM.
+            if libc::getpid() != 1 {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+                return;
+            }
             libc::sync();
             libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
         }
@@ -2748,6 +2855,61 @@ mod guest {
             let mut other = SockaddrVm::new(5000, auth::HOST_CID);
             other.svm_family = libc::AF_INET as libc::sa_family_t;
             assert!(!other.is_host(FULL));
+        }
+
+        #[test]
+        fn signals_target_only_the_unreaped_child() {
+            assert!(child_handle(0).is_err());
+            assert!(child_handle(1).is_err());
+            assert!(child_handle(std::process::id() as i32).is_err());
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take().unwrap();
+            let target = child_handle(child.id() as i32).unwrap();
+            for payload in [&[9][..], &[0; 4], &[0xff; 4], &[0; 5]] {
+                assert_eq!(
+                    signal_child(&target, payload).unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidInput
+                );
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            signal_child(&target, &9u32.to_be_bytes()).unwrap();
+            assert_eq!(exit_code(child.wait()), 137);
+            // A detached reader still holding this fd cannot signal a new PID.
+            assert_eq!(
+                signal_child(&target, &[]).unwrap_err().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            drop(input);
+        }
+
+        #[test]
+        fn orphan_reaper_leaves_other_threads_exit_status_intact() {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "exit 23"])
+                .spawn()
+                .unwrap();
+            // Block until the child is waitable, leaving the status unconsumed.
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            assert_eq!(
+                unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child.id(),
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                },
+                0
+            );
+            std::thread::spawn(reap_zombies).join().unwrap();
+            assert_eq!(exit_code(child.wait()), 23);
+            assert_eq!(
+                exit_code(Err(std::io::Error::from_raw_os_error(libc::ECHILD))),
+                -1
+            );
         }
 
         #[test]

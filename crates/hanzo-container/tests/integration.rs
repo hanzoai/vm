@@ -288,22 +288,127 @@ fn cli_start_daemon_serves_multi_container_pod_and_delete_cleans_up() {
         }
     }
 
-    // 3. Delete via containerd v2 `delete` subcommand tears down & removes socket
-    let del_out = Command::new(bin())
-        .args([
-            "--namespace",
-            "k8s.io",
-            "--id",
-            "pod-live-1",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "delete",
-        ])
+    // An attached workload must block sandbox deletion without forcing shutdown.
+    let delete = || delete_runtime(&state_dir, "pod-live-1");
+    let refused = delete();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Delete"));
+    assert!(sock_path.with_extension("sock.owner").exists());
+    let mut client = ZapUnixClient::connect(&sock_path).unwrap();
+    for request in [
+        TaskRpcRequest::Kill {
+            id: "app-1".into(),
+            exec_id: String::new(),
+            signal: 9,
+            all: true,
+        },
+        TaskRpcRequest::Wait {
+            id: "app-1".into(),
+            exec_id: String::new(),
+        },
+        TaskRpcRequest::Delete {
+            id: "app-1".into(),
+            exec_id: String::new(),
+        },
+    ] {
+        assert_eq!(client.call(&request).unwrap().code, RpcCode::Ok);
+    }
+    drop(client);
+
+    let del_out = delete();
+    assert!(del_out.status.success());
+    let exit: serde_json::Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(exit["exit_status"], 137);
+    assert!(!sock_path.exists());
+    assert!(!sock_path.with_extension("sock.owner").exists());
+    assert!(delete().status.success());
+}
+
+fn delete_runtime(state: &Path, id: &str) -> std::process::Output {
+    Command::new(bin())
+        .args(["--id", id, "--state-dir"])
+        .arg(state)
+        .arg("delete")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_delete_reports_refused_shutdown_and_unresolved_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = derive_socket_path(dir.path(), "k8s.io", "owner");
+    let start = Command::new(bin())
+        .args(["--id", "owner", "--state-dir"])
+        .arg(dir.path())
+        .args(["--simulate", "start"])
         .output()
         .unwrap();
-    assert!(del_out.status.success());
-    let _exit: serde_json::Value = serde_json::from_slice(&del_out.stdout).unwrap();
-    assert!(!sock_path.exists());
+    assert!(start.status.success());
+    let mut client = ZapUnixClient::connect(&path).unwrap();
+    for id in ["owner", "other"] {
+        let bundle = dir.path().join(id);
+        write_bundle(&bundle, &valid_sandbox_spec());
+        let create = TaskRpcRequest::Create(CreateParams {
+            id: id.into(),
+            bundle,
+            stdio: StdioSpec::default(),
+            restore_snapshot_dir: None,
+            restore_checkpoint_path: None,
+            sealing_key: None,
+        });
+        assert_eq!(client.call(&create).unwrap().code, RpcCode::Ok);
+    }
+
+    // Deleting the unstarted owner is valid, shutting down the other pod is not.
+    let refused = delete_runtime(dir.path(), "owner");
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Shutdown"));
+    let other = TaskRpcRequest::State {
+        id: "other".into(),
+        exec_id: String::new(),
+    };
+    assert_eq!(client.call(&other).unwrap().code, RpcCode::Ok);
+    let force = TaskRpcRequest::Shutdown {
+        id: "other".into(),
+        now: true,
+    };
+    assert_eq!(client.call(&force).unwrap().code, RpcCode::Ok);
+    assert!(!path.exists());
+    let unresolved = delete_runtime(dir.path(), "owner");
+    assert!(!unresolved.status.success());
+    assert!(unresolved.stdout.is_empty());
+    assert!(path.with_extension("sock.owner").exists());
+}
+
+#[test]
+fn cli_start_acknowledges_only_its_own_listener_and_allows_clean_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        Command::new(bin())
+            .args(["--id", "owner", "--state-dir"])
+            .arg(dir.path())
+            .args(["--simulate", "start"])
+            .output()
+            .unwrap()
+    };
+    let path = derive_socket_path(dir.path(), "k8s.io", "owner");
+    for _ in 0..2 {
+        assert!(start().status.success());
+        let duplicate = start();
+        assert!(!duplicate.status.success());
+        assert!(duplicate.stdout.is_empty());
+        let mut client = ZapUnixClient::connect(&path).unwrap();
+        let response = client
+            .call(&TaskRpcRequest::Shutdown {
+                id: "owner".into(),
+                now: false,
+            })
+            .unwrap();
+        assert_eq!(response.code, RpcCode::Ok);
+        assert!(!path.exists());
+    }
 }
 
 #[test]

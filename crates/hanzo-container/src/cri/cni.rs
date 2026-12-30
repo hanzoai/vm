@@ -281,7 +281,7 @@ impl CniManager {
         };
         // Recorded before the first ADD, so no address is ever held unrecorded.
         if let Err(err) = self.record(&mut attachment) {
-            remove_netns(&attachment.netns);
+            remove_netns(&attachment.netns)?;
             return Err(err);
         }
 
@@ -360,7 +360,7 @@ impl CniManager {
                 Err(err) => errors.push(err.to_string()),
             }
         }
-        remove_netns(&attachment.netns);
+        remove_netns(&attachment.netns)?;
         if !errors.is_empty() {
             bail!("CNI DEL errors: {}", errors.join("; "));
         }
@@ -414,6 +414,16 @@ impl CniManager {
         let attachment: CniAttachment = serde_json::from_slice(&raw)?;
         evict(&attachment.netns)?;
         self.teardown_sandbox(&attachment)
+    }
+
+    /// Only this failed ADD's paths matter. Other runtimes share the CNI directory.
+    pub(super) fn pending(&self, sandbox_id: &str) -> bool {
+        self.record_path(sandbox_id).try_exists().unwrap_or(true)
+            || self
+                .preferred_netns_dir
+                .join(sanitize_netns_name(sandbox_id))
+                .try_exists()
+                .unwrap_or(true)
     }
 
     fn record_path(&self, sandbox_id: &str) -> PathBuf {
@@ -785,18 +795,26 @@ fn evict(netns: &ManagedNetns) -> Result<()> {
     bail!("processes remain in netns '{}'", netns.name)
 }
 
-fn remove_netns(netns: &ManagedNetns) {
+fn remove_netns(netns: &ManagedNetns) -> Result<()> {
+    if !netns.path.try_exists()? {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if netns.managed_by_ip {
-        let _ = Command::new("ip")
+        let status = Command::new("ip")
             .args(["netns", "del", &netns.name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()?;
+        ensure!(
+            status.success(),
+            "failed to remove network namespace {}",
+            netns.name
+        );
+        return Ok(());
     }
-    if netns.path.exists() {
-        let _ = fs::remove_file(&netns.path);
-    }
+    fs::remove_file(&netns.path)?;
+    Ok(())
 }
 
 #[cfg(test)]

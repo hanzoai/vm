@@ -45,6 +45,7 @@ fn now_unix_ns() -> i64 {
 }
 
 struct CriSandboxRecord {
+    _active: Arc<()>,
     id: String,
     metadata: CriPodSandboxMetadata,
     state: CriPodSandboxState,
@@ -60,6 +61,7 @@ struct CriSandboxRecord {
 }
 
 struct CriContainerRecord {
+    _active: Arc<()>,
     id: String,
     pod_sandbox_id: String,
     metadata: CriContainerMetadata,
@@ -123,7 +125,12 @@ impl CriService {
     /// leased until its `DEL`, and a live sandbox's record is locked.
     pub fn reclaim(&self) -> std::thread::JoinHandle<()> {
         let cni = self.cni.clone();
-        std::thread::spawn(move || cni.reclaim())
+        let admission = self.runtime.admit();
+        std::thread::spawn(move || {
+            if let Ok(_active) = admission {
+                cni.reclaim();
+            }
+        })
     }
 
     /// Borrow the underlying persistent OCI [`ImageStore`].
@@ -222,10 +229,26 @@ impl CriService {
         let sandbox_id = self.next_id("sb", &format!("{ns}/{name}/{}", config.metadata.uid));
         let bundle_dir = self.cri_dir.join("bundles").join(&sandbox_id);
 
+        // Acquire before ADD, keep until Remove has released the namespace,
+        // including the window after the last task has left RuntimeManager.
+        let active = self.runtime.admit()?;
         let host_network = is_host_network(&config);
         let cni_attachment = self
             .cni
-            .setup_sandbox(&sandbox_id, &name, &ns, host_network)?;
+            .setup_sandbox(&sandbox_id, &name, &ns, host_network)
+            .inspect_err(|_| {
+                if self.cni.pending(&sandbox_id) {
+                    self.runtime.cleanup_failed();
+                }
+            })?;
+        let rollback = || -> Result<()> {
+            if let Some(ref att) = cni_attachment {
+                self.cni
+                    .teardown_sandbox(att)
+                    .inspect_err(|_| self.runtime.cleanup_failed())?;
+            }
+            Ok(())
+        };
         let network = cni_attachment
             .as_ref()
             .map(|a| a.network.clone())
@@ -237,9 +260,7 @@ impl CriService {
 
         let spec = build_sandbox_oci_spec(&name, &ns, &config, netns_override);
         if let Err(err) = write_oci_bundle(&bundle_dir, &spec) {
-            if let Some(ref att) = cni_attachment {
-                let _ = self.cni.teardown_sandbox(att);
-            }
+            rollback()?;
             return Err(err);
         }
 
@@ -248,9 +269,7 @@ impl CriService {
                 let p = bundle_dir.join("resolv.conf");
                 if let Err(err) = std::fs::write(&p, content) {
                     let _ = std::fs::remove_dir_all(&bundle_dir);
-                    if let Some(ref att) = cni_attachment {
-                        let _ = self.cni.teardown_sandbox(att);
-                    }
+                    rollback()?;
                     return Err(err.into());
                 }
                 crate::cri::layers::set_file_0644(&p);
@@ -279,12 +298,11 @@ impl CriService {
             )
             .and_then(|_| self.runtime.start(&sandbox_id, ""))
         {
-            let _ = self.runtime.kill(&sandbox_id, "", 9, true);
-            let _ = self.runtime.delete(&sandbox_id, "");
+            self.runtime
+                .stop_cri(&sandbox_id, true)
+                .inspect_err(|_| self.runtime.cleanup_failed())?;
             let _ = std::fs::remove_dir_all(&bundle_dir);
-            if let Some(ref att) = cni_attachment {
-                let _ = self.cni.teardown_sandbox(att);
-            }
+            rollback()?;
             return Err(err);
         }
 
@@ -294,6 +312,7 @@ impl CriService {
             runtime_handler
         };
         let record = CriSandboxRecord {
+            _active: active,
             id: sandbox_id.clone(),
             metadata: config.metadata,
             state: CriPodSandboxState::SandboxReady,
@@ -334,11 +353,13 @@ impl CriService {
             !pod_sandbox_id.is_empty(),
             "pod_sandbox_id must not be empty"
         );
+        let _stopping = self.runtime.admit()?;
         let child_ids: Vec<String> = {
-            let st = self.state.lock().unwrap();
-            if !st.sandboxes.contains_key(pod_sandbox_id) {
+            let mut st = self.state.lock().unwrap();
+            let Some(sb) = st.sandboxes.get_mut(pod_sandbox_id) else {
                 bail!("sandbox '{pod_sandbox_id}' not found");
-            }
+            };
+            sb.state = CriPodSandboxState::SandboxNotready;
             st.containers
                 .values()
                 .filter(|c| c.pod_sandbox_id == pod_sandbox_id)
@@ -347,9 +368,9 @@ impl CriService {
         };
 
         for cid in &child_ids {
-            let _ = self.runtime.kill(cid, "", 9, true);
+            self.runtime.stop_cri(cid, false)?;
         }
-        let _ = self.runtime.kill(pod_sandbox_id, "", 9, true);
+        self.runtime.stop_cri(pod_sandbox_id, false)?;
 
         let now = now_unix_ns();
         let cni_to_teardown = {
@@ -363,10 +384,9 @@ impl CriService {
                     }
                 }
             }
-            st.sandboxes.get_mut(pod_sandbox_id).map(|sb| {
-                sb.state = CriPodSandboxState::SandboxNotready;
-                Arc::clone(&sb.cni_attachment)
-            })
+            st.sandboxes
+                .get(pod_sandbox_id)
+                .map(|sb| Arc::clone(&sb.cni_attachment))
         };
 
         if let Some(slot) = cni_to_teardown {
@@ -380,6 +400,7 @@ impl CriService {
             !pod_sandbox_id.is_empty(),
             "pod_sandbox_id must not be empty"
         );
+        let _removing = self.runtime.admit()?;
         let (child_ids, sb_bundle, cni_to_teardown) = {
             let mut st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get_mut(pod_sandbox_id) else {
@@ -398,13 +419,11 @@ impl CriService {
         };
 
         for (cid, bundle, overlay_dir) in &child_ids {
-            let _ = self.runtime.kill(cid, "", 9, true);
-            let _ = self.runtime.delete(cid, "");
-            cleanup_bundle_rootfs(bundle, overlay_dir.as_deref());
+            self.runtime.stop_cri(cid, true)?;
+            cleanup_bundle_rootfs(bundle, overlay_dir.as_deref())?;
         }
-        let _ = self.runtime.kill(pod_sandbox_id, "", 9, true);
-        let _ = self.runtime.delete(pod_sandbox_id, "");
-        let _ = std::fs::remove_dir_all(&sb_bundle);
+        self.runtime.stop_cri(pod_sandbox_id, true)?;
+        cleanup_bundle_rootfs(&sb_bundle, None)?;
 
         self.release_network(&cni_to_teardown)?;
 
@@ -500,6 +519,7 @@ impl CriService {
             !pod_sandbox_id.is_empty(),
             "pod_sandbox_id must not be empty"
         );
+        let active = self.runtime.admit()?;
         let (sb_uid, sb_log_dir, sb_resolv_conf, sb_netns_path) = {
             let st = self.state.lock().unwrap();
             let sb = st
@@ -620,11 +640,13 @@ impl CriService {
             restore_checkpoint_path: None,
             sealing_key: None,
         }) {
-            cleanup_bundle_rootfs(&bundle_dir, overlay_dir.as_deref());
+            cleanup_bundle_rootfs(&bundle_dir, overlay_dir.as_deref())
+                .inspect_err(|_| self.runtime.cleanup_failed())?;
             return Err(err);
         }
 
         let record = CriContainerRecord {
+            _active: active,
             id: container_id.clone(),
             pod_sandbox_id,
             metadata: config.metadata,
@@ -738,6 +760,7 @@ impl CriService {
 
     pub fn remove_container(&self, container_id: &str) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
+        let _removing = self.runtime.admit()?;
         let (bundle, overlay_dir) = {
             let st = self.state.lock().unwrap();
             let Some(c) = st.containers.get(container_id) else {
@@ -745,9 +768,8 @@ impl CriService {
             };
             (c.bundle_dir.clone(), c.overlay_dir.clone())
         };
-        let _ = self.runtime.kill(container_id, "", 9, true);
-        let _ = self.runtime.delete(container_id, "");
-        cleanup_bundle_rootfs(&bundle, overlay_dir.as_deref());
+        self.runtime.stop_cri(container_id, true)?;
+        cleanup_bundle_rootfs(&bundle, overlay_dir.as_deref())?;
         self.state.lock().unwrap().containers.remove(container_id);
         Ok(TaskRpcResult::Empty)
     }
@@ -1048,6 +1070,9 @@ if [ "$CNI_COMMAND" = ADD ]; then
 elif [ ! -e retry ]; then
     touch retry
     exit 1
+elif [ ! -e retry-remove ]; then
+    touch retry-remove
+    exit 1
 else
     test -z "$CNI_NETNS"
     test "$(cat lease)" = "$CNI_CONTAINERID"
@@ -1081,10 +1106,16 @@ fi
         };
         let id = &sb.pod_sandbox_id;
         assert!(svc.stop_pod_sandbox(id).is_err());
+        assert!(svc.remove_pod_sandbox(id).is_err());
         assert!(dir.join("lease").exists());
+        assert!(svc.runtime.state(id, "").is_err());
+        assert!(svc.runtime.shutdown(false).is_err());
+        assert!(!svc.runtime.is_shutdown());
         svc.remove_pod_sandbox(id).unwrap();
         assert!(!dir.join("lease").exists());
         svc.remove_pod_sandbox(id).unwrap();
+        svc.runtime.shutdown(false).unwrap();
+        assert!(svc.runtime.clean_shutdown());
     }
 
     #[test]

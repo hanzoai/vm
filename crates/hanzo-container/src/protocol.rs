@@ -3163,30 +3163,109 @@ fn verify_pq_tls_session(
 // Native ZAP Unix socket server & client (`zap+unix://`)
 // ---------------------------------------------------------------------------
 
-/// Bind a Unix domain socket listener (removing any stale socket file first),
-/// locking permissions to `0660` (and `/run/hanzo` parent directory to `0750`).
-pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
+/// The runtime that bound the socket owns its cleanup. Keep the pathname's
+/// inode, not the listener fd's socket inode (those differ on Linux).
+#[derive(Debug)]
+pub struct ZapUnixListener {
+    socket: OwnedPath,
+    listener: UnixListener,
+    claim: OwnedPath,
+    claim_file: std::fs::File,
+    ready: Option<fn() -> io::Result<()>>,
+}
+
+impl ZapUnixListener {
+    /// Notify the launcher only after the listener can accept and wake on shutdown.
+    pub fn on_ready(mut self, ready: fn() -> io::Result<()>) -> Self {
+        self.ready = Some(ready);
+        self
+    }
+}
+
+#[derive(Debug)]
+struct OwnedPath {
+    path: PathBuf,
+    metadata: std::fs::Metadata,
+    preserve: bool,
+}
+
+impl OwnedPath {
+    fn still_bound(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        self.path.symlink_metadata().is_ok_and(|current| {
+            current.file_type() == self.metadata.file_type()
+                && current.dev() == self.metadata.dev()
+                && current.ino() == self.metadata.ino()
+        })
+    }
+}
+
+impl Drop for OwnedPath {
+    fn drop(&mut self) {
+        if !self.preserve && !std::thread::panicking() && self.still_bound() {
+            if let Err(err) = std::fs::remove_file(&self.path) {
+                tracing::warn!(path = %self.path.display(), %err, "could not remove runtime socket");
+            }
+        }
+    }
+}
+
+/// Claim the pathname with one atomic bind. Even a refused socket can belong
+/// to a runtime whose workloads still exist. Never reclaim it on startup.
+pub fn bind_unix_socket(path: &Path) -> Result<ZapUnixListener> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating socket parent dir {}", parent.display()))?;
-        #[cfg(unix)]
         if parent == Path::new("/run/hanzo") {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750));
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(parent)?
+                .set_permissions(std::fs::Permissions::from_mode(0o750))?;
         }
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
+    // The sibling is independent of the Unix address length limit. It also
+    // survives a crash or a removed socket, and aliases of the directory
+    // meet the same atomic create. Never infer ownership from a PID or probe.
+    let mut name = path.file_name().context("missing socket name")?.to_owned();
+    name.push(".owner");
+    let claim_path = path.with_file_name(name);
+    let claim_file = std::fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&claim_path)
+        .with_context(|| format!("runtime ownership unresolved at {}", claim_path.display()))?;
+    let claim = OwnedPath {
+        path: claim_path,
+        metadata: claim_file.metadata()?,
+        preserve: false,
+    };
     let listener = UnixListener::bind(path)
-        .with_context(|| format!("binding ZAP runtime socket {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-            .with_context(|| format!("chmod 0660 {}", path.display()))?;
-    }
-    Ok(listener)
+        .with_context(|| format!("claiming ZAP runtime socket {}", path.display()))?;
+    let metadata = path.symlink_metadata()?;
+    ensure!(metadata.file_type().is_socket(), "runtime socket replaced");
+    let socket = OwnedPath {
+        path: path.to_owned(),
+        metadata,
+        preserve: false,
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .with_context(|| format!("chmod 0660 {}", path.display()))?;
+    ensure!(
+        socket.still_bound() && claim.still_bound(),
+        "runtime ownership changed"
+    );
+    Ok(ZapUnixListener {
+        socket,
+        listener,
+        claim,
+        claim_file,
+        ready: None,
+    })
 }
 
 #[cfg(unix)]
@@ -3647,36 +3726,39 @@ fn serve_zap_unix_conn(
 
 /// Serve native ZAP1 (`zap-v1` / `zap+unix://`) Task & CRI RPC requests concurrently until `Shutdown`.
 ///
-/// Uses blocking `accept()` with an instant shutdown waker (~0% idle CPU, zero 10ms accept jitter),
-/// an elastic connection worker pool, and a bounded concurrent RPC dispatch pool so blocking calls
+/// Waits on the listener and a private shutdown descriptor, with an elastic
+/// connection pool and a bounded concurrent RPC dispatch pool so blocking calls
 /// (such as `CriPullImage`) never head-of-line block other RPCs even on a single multiplexed socket.
 /// Connections sending non-ZAP1 frames are cleanly rejected and closed without crashing the server.
-pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>) -> Result<()> {
-    let wake_path = listener
-        .local_addr()
-        .ok()
-        .and_then(|a| a.as_pathname().map(Path::to_path_buf));
-    let tracker = ListenerTracker::<Arc<UnixStream>>::new();
+pub fn serve_zap_unix_listener(listener: ZapUnixListener, service: Arc<TaskService>) -> Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags};
 
-    if let Some(ref p) = wake_path {
-        let _ = listener.set_nonblocking(false);
-        let p_wake = p.clone();
-        let t_wake = Arc::clone(&tracker);
-        service.runtime().on_shutdown(move || {
-            let _ = UnixStream::connect(&p_wake);
-            for s in t_wake.drain_all() {
-                let _ = s.shutdown(Shutdown::Both);
-            }
-        });
-    } else {
-        let _ = listener.set_nonblocking(true);
-        let t_wake = Arc::clone(&tracker);
-        service.runtime().on_shutdown(move || {
-            for s in t_wake.drain_all() {
-                let _ = s.shutdown(Shutdown::Both);
-            }
-        });
-    }
+    let ZapUnixListener {
+        socket,
+        listener,
+        mut claim,
+        claim_file,
+        ready,
+    } = listener;
+    let runtime = Arc::downgrade(service.runtime());
+    let tracker = ListenerTracker::<Arc<UnixStream>>::new();
+    let t_wake = Arc::clone(&tracker);
+    // A closed private peer wakes the acceptor even if the socket was renamed.
+    // No timeout or pathname reconnection is needed.
+    let (stop, wake) = UnixStream::pair()?;
+    listener.set_nonblocking(true)?;
+    claim.preserve = true;
+    service.runtime().on_shutdown(move || {
+        drop(wake);
+        for stream in t_wake.drain_all() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        // A forced stop with undrained tasks needs operator reconciliation.
+        claim.preserve = !runtime.upgrade().is_some_and(|rt| rt.clean_shutdown());
+        drop(socket);
+        drop(claim);
+        drop(claim_file);
+    });
 
     let svc_rpc = Arc::clone(&service);
     let dispatch_pool = Arc::new(WorkerPool::new_bounded(
@@ -3713,7 +3795,28 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
         serve_zap_unix_conn(stream, &svc_pool, &trk_pool, &rpc_pool, rx_buf, tx_buf);
     });
 
+    if let Some(ack) = ready {
+        ensure!(
+            !service.runtime().is_shutdown(),
+            "runtime shut down before startup"
+        );
+        if let Err(err) = ack() {
+            // No requests have been admitted on this socket.
+            let _ = service.runtime().shutdown(false);
+            return Err(err).context("acknowledging runtime startup");
+        }
+    }
     while !service.runtime().is_shutdown() {
+        let mut events = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(&stop, PollFlags::IN),
+        ];
+        match poll(&mut events, None) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err).context("waiting for runtime connections"),
+            Ok(_) if !events[1].revents().is_empty() => break,
+            Ok(_) => {}
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if service.runtime().is_shutdown() {
@@ -3728,17 +3831,18 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
                 let _ = stream.set_read_timeout(None);
                 pool.submit(stream);
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue
             }
-            Err(e) => {
-                if service.runtime().is_shutdown() {
-                    break;
-                }
-                tracing::warn!("ZAP accept error: {e}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            Err(_) if service.runtime().is_shutdown() => break,
+            Err(e) => return Err(e).context("accepting runtime connection"),
         }
     }
     pool.close_and_join();
@@ -3962,6 +4066,13 @@ pub struct ZapUnixClient {
 }
 
 impl ZapUnixClient {
+    /// Bound each blocking operation on the local control connection.
+    pub fn set_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        let stream = self.reader.get_ref();
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))
+    }
+
     pub fn connect(path: &Path) -> Result<Self> {
         let stream = UnixStream::connect(path)
             .with_context(|| format!("connecting to ZAP socket {}", path.display()))?;
@@ -4867,6 +4978,104 @@ mod tests {
             }
             other => panic!("unexpected decoded request: {other:?}"),
         }
+    }
+
+    #[test]
+    fn unix_socket_concurrent_claim_keeps_one_owner_until_clean_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.sock");
+        let barrier = std::sync::Barrier::new(2);
+        let claim = || {
+            barrier.wait();
+            bind_unix_socket(&path)
+        };
+        let owner = std::thread::scope(|scope| {
+            let other = scope.spawn(claim);
+            match (claim(), other.join().unwrap()) {
+                (Ok(owner), Err(_)) | (Err(_), Ok(owner)) => owner,
+                _ => panic!("exactly one server must own the socket"),
+            }
+        });
+        assert!(bind_unix_socket(&path).is_err());
+        assert!(owner.socket.still_bound());
+        let _client = UnixStream::connect(&path).unwrap();
+        owner.listener.set_nonblocking(true).unwrap();
+        owner.listener.accept().unwrap();
+        drop(owner);
+        assert!(!path.exists());
+        let _restart = bind_unix_socket(&path).unwrap();
+    }
+
+    #[test]
+    fn rejected_acknowledgement_returns_an_unused_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sock");
+        let runtime = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let svc = Arc::new(TaskService::with_state_dir(
+            Arc::clone(&runtime),
+            dir.path().join("state"),
+        ));
+        let listener = bind_unix_socket(&path)
+            .unwrap()
+            .on_ready(|| Err(io::ErrorKind::BrokenPipe.into()));
+        let err = serve_zap_unix_listener(listener, svc).unwrap_err();
+        assert!(err.to_string().contains("acknowledging runtime startup"));
+        assert!(runtime.clean_shutdown());
+        let _retry = bind_unix_socket(&path).unwrap();
+    }
+
+    #[test]
+    fn unix_socket_preserves_refused_socket_files_and_links() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        let stale = path.symlink_metadata().unwrap();
+        assert!(UnixStream::connect(&path).is_err());
+        assert!(bind_unix_socket(&path).is_err());
+        assert_eq!(path.symlink_metadata().unwrap().ino(), stale.ino());
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"keep").unwrap();
+        let link = dir.path().join("link");
+        symlink(&file, &link).unwrap();
+        assert!(bind_unix_socket(&file).is_err());
+        assert!(bind_unix_socket(&link).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert_eq!(std::fs::read_link(&link).unwrap(), file);
+        std::fs::remove_file(&file).unwrap();
+        assert!(bind_unix_socket(&link).is_err());
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    fn unix_socket_claim_covers_missing_path_and_directory_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.sock");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let owner = bind_unix_socket(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(bind_unix_socket(&alias.join("vm.sock")).is_err());
+        drop(owner);
+        let _restart = bind_unix_socket(&path).unwrap();
+    }
+
+    #[test]
+    fn unix_socket_cleanup_leaves_a_replacement_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.sock");
+        let owner = bind_unix_socket(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("old.sock")).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+        drop(owner);
+        let _client = UnixStream::connect(&path).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        replacement.accept().unwrap();
     }
 
     #[cfg(unix)]

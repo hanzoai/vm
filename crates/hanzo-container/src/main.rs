@@ -7,6 +7,10 @@
 #![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -90,6 +94,9 @@ enum Commands {
     Delete,
     /// Run the native ZAP (`zap-v1` / `zap+unix://` / `zap+tcp://`) Task RPC server directly in the foreground.
     Serve {
+        /// Acknowledge ownership on the bootstrap process's private socket.
+        #[arg(long, hide = true, requires = "socket", conflicts_with = "listen")]
+        notify_ready: bool,
         /// Optional explicit Unix socket path override (default `/run/hanzo/vm.sock` when no `--id` or `--listen` is set).
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -203,6 +210,7 @@ fn main() -> Result<()> {
             ref tls_key,
             ref tls_client_ca,
             split,
+            ..
         }) => {
             cmd_serve(
                 &cli,
@@ -319,7 +327,7 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
     let sock_path = derive_socket_path(&cli.state_dir, &cli.namespace, id);
     let addr = format_zap_unix_address(&sock_path);
 
-    if !dry_run && !sock_path.exists() {
+    if !dry_run {
         std::fs::create_dir_all(&cli.state_dir)?;
         let exe = std::env::current_exe().context("locating current hanzo-container executable")?;
         let mut cmd = Command::new(exe);
@@ -343,26 +351,27 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
         if cli.simulate {
             cmd.arg("--simulate");
         }
-        cmd.arg("serve")
+        // A connection to this path could belong to a different process.
+        // Only the child that claimed it can acknowledge this start.
+        let (mut ready, notify) = UnixStream::pair()?;
+        ready.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        let _child = cmd
+            .arg("serve")
             .arg("--socket")
             .arg(&sock_path)
+            .arg("--notify-ready")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let _child = cmd
+            .stdout(Stdio::from(OwnedFd::from(notify)))
+            .stderr(Stdio::null())
             .spawn()
             .context("spawning hanzo-container serve daemon")?;
-
-        // Wait briefly for the listener socket to accept connections (not merely exist).
-        let deadline = Instant::now() + std::time::Duration::from_secs(3);
-        let mut wait_ms = 1u64;
-        while Instant::now() < deadline {
-            if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-            wait_ms = (wait_ms * 2).min(10);
+        drop(cmd);
+        let mut ack = [0];
+        ready
+            .read_exact(&mut ack)
+            .with_context(|| format!("runtime failed to claim {}", sock_path.display()))?;
+        if ack != [1] {
+            bail!("invalid runtime startup acknowledgement");
         }
     }
 
@@ -372,40 +381,106 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
 }
 
 fn cmd_delete(cli: &Cli) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    use hanzo_container::{RpcCode, TaskRpcResult, TaskStatus};
+
     let id = if cli.id.is_empty() {
         bail!("--id is required for `delete`");
     } else {
         cli.id.as_str()
     };
     let sock_path = derive_socket_path(&cli.state_dir, &cli.namespace, id);
+    let owner = sock_path.with_extension("sock.owner");
+    let metadata = |path: &std::path::Path| match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
 
-    let outcome = if sock_path.exists() {
-        let mut exit = ExitOutcome {
-            pid: 0,
-            exit_status: 0,
-            exited_at_unix_ns: 0,
-        };
-        if let Ok(mut client) = ZapUnixClient::connect(&sock_path) {
-            let _ = client.call(&TaskRpcRequest::Kill {
-                id: id.to_string(),
-                exec_id: String::new(),
-                signal: 9,
-                all: true,
-            });
-            if let Ok(resp) = client.call(&TaskRpcRequest::Delete {
-                id: id.to_string(),
-                exec_id: String::new(),
-            }) {
-                if let Some(hanzo_container::TaskRpcResult::Exit(out)) = resp.result {
-                    exit = out;
-                }
-            }
-            let _ = client.call(&TaskRpcRequest::Shutdown {
-                id: id.to_string(),
-                now: true,
-            });
+    let outcome = if let Some(socket) = metadata(&sock_path)? {
+        if !socket.file_type().is_socket() {
+            bail!("refusing non-socket runtime path {}", sock_path.display());
         }
-        let _ = std::fs::remove_file(&sock_path);
+        let claim = owner.symlink_metadata().context("missing runtime owner")?;
+        if !claim.is_file() {
+            bail!("invalid runtime owner {}", owner.display());
+        }
+        let mut client = ZapUnixClient::connect(&sock_path)?;
+        client.set_timeout(std::time::Duration::from_secs(30))?;
+        let mut call = |req: TaskRpcRequest| -> Result<TaskRpcResult> {
+            let op = req.opcode();
+            let reply = client
+                .call(&req)
+                .with_context(|| format!("{op:?} unconfirmed for {id}"))?;
+            if reply.code != RpcCode::Ok || reply.error.is_some() {
+                bail!("{op:?} failed for {id} ({:?})", reply.code);
+            }
+            reply
+                .result
+                .with_context(|| format!("missing {op:?} result"))
+        };
+
+        let TaskRpcResult::Pids { processes } = call(TaskRpcRequest::Pids { id: id.into() })?
+        else {
+            bail!("invalid process list for {id}");
+        };
+        let main = processes
+            .iter()
+            .find(|p| p.exec_id.is_empty())
+            .context("missing main process")?;
+        if processes.iter().any(|p| p.status == TaskStatus::Unknown) {
+            bail!("unknown process state for {id}");
+        }
+        // A replacement may have won the pathname before connect. All
+        // destructive calls stay on this one connection to the same owner.
+        for (path, original) in [(&sock_path, socket), (&owner, claim)] {
+            let current = path.symlink_metadata()?;
+            if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                bail!("runtime ownership changed for {id}");
+            }
+        }
+        for process in &processes {
+            if matches!(process.status, TaskStatus::Created | TaskStatus::Stopped) {
+                continue;
+            }
+            let TaskRpcResult::Empty = call(TaskRpcRequest::Kill {
+                id: id.into(),
+                exec_id: process.exec_id.clone(),
+                signal: 9,
+                all: false,
+            })?
+            else {
+                bail!("invalid kill acknowledgement for {id}");
+            };
+            let TaskRpcResult::Exit(exit) = call(TaskRpcRequest::Wait {
+                id: id.into(),
+                exec_id: process.exec_id.clone(),
+            })?
+            else {
+                bail!("missing exit acknowledgement for {id}");
+            };
+            if exit.pid != process.pid {
+                bail!("process changed while waiting for {id}");
+            }
+        }
+        let TaskRpcResult::Exit(exit) = call(TaskRpcRequest::Delete {
+            id: id.into(),
+            exec_id: String::new(),
+        })?
+        else {
+            bail!("missing delete acknowledgement for {id}");
+        };
+        if exit.pid != main.pid {
+            bail!("process changed while deleting {id}");
+        }
+        let TaskRpcResult::Empty = call(TaskRpcRequest::Shutdown {
+            id: id.into(),
+            now: false,
+        })?
+        else {
+            bail!("missing shutdown acknowledgement for {id}");
+        };
         exit
     } else {
         ExitOutcome {
@@ -415,6 +490,9 @@ fn cmd_delete(cli: &Cli) -> Result<()> {
         }
     };
 
+    if metadata(&owner)?.is_some() || metadata(&sock_path)?.is_some() {
+        bail!("runtime ownership still present for {id}, cleanup unconfirmed");
+    }
     println!("{}", serde_json::to_string(&outcome)?);
     Ok(())
 }
@@ -501,14 +579,34 @@ fn cmd_serve(
     } else {
         Arc::new(RuntimeManager::native(cfg))
     };
+    // A losing start must never initialize CRI or reclaim another owner's CNI records.
+    let unix = sock_path.as_deref().map(bind_unix_socket).transpose()?;
+    let tcp = listen_addr.as_deref().map(bind_tcp_socket).transpose()?;
     let service = Arc::new(TaskService::with_state_dir(rt, cli.state_dir.clone()));
-    // Sandboxes live in this process alone, so any left from before are orphans.
-    service.cri().reclaim();
-
-    match (sock_path, listen_addr, tcp_tls) {
-        (Some(sock), Some(addr), Some(tls_cfg)) => {
-            let unix_listener = bind_unix_socket(&sock)?;
-            let tcp_listener = bind_tcp_socket(&addr)?;
+    let unix = if matches!(
+        cli.command,
+        Some(Commands::Serve {
+            notify_ready: true,
+            ..
+        })
+    ) {
+        // The runtime belongs to the guest, not the launching controller's
+        // process group. The claim is released only by an idle ZAP shutdown.
+        rustix::process::setsid().context("detaching guest runtime from controller")?;
+        unix.map(|listener| {
+            listener.on_ready(|| {
+                let mut notify = std::io::stdout().lock();
+                notify.write_all(&[1])?;
+                notify.flush()
+            })
+        })
+    } else {
+        unix
+    };
+    // CNI records are host-wide. A vanished daemon can leave live processes
+    // in a namespace, so claiming one socket never authorizes eviction.
+    match (sock_path.zip(unix), listen_addr.zip(tcp), tcp_tls) {
+        (Some((sock, unix_listener)), Some((addr, tcp_listener)), Some(tls_cfg)) => {
             tracing::info!(
                 "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {} and {} (TLS 1.3 ML-KEM-1024)",
                 format_zap_unix_address(&sock),
@@ -519,22 +617,17 @@ fn cmd_serve(
                 .name("hc-zap-tcp".into())
                 .spawn(move || serve_zap_tcp_listener(tcp_listener, tls_cfg, tcp_svc))?;
             let unix_res = serve_zap_unix_listener(unix_listener, service);
-            let _ = std::fs::remove_file(&sock);
             let _ = tcp_handle.join();
             unix_res
         }
-        (Some(sock), None, None) => {
-            let listener = bind_unix_socket(&sock)?;
+        (Some((sock, listener)), None, None) => {
             tracing::info!(
                 "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {}",
                 format_zap_unix_address(&sock)
             );
-            let res = serve_zap_unix_listener(listener, service);
-            let _ = std::fs::remove_file(&sock);
-            res
+            serve_zap_unix_listener(listener, service)
         }
-        (None, Some(addr), Some(tls_cfg)) => {
-            let listener = bind_tcp_socket(&addr)?;
+        (None, Some((addr, listener)), Some(tls_cfg)) => {
             tracing::info!(
                 "hanzo-container ZAP server ({ZAP_WIRE_PROTOCOL}) listening on {} (TLS 1.3 ML-KEM-1024)",
                 format_zap_tcp_address(&addr)

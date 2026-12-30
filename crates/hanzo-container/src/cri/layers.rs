@@ -985,22 +985,29 @@ pub fn materialize_rootfs(
 
 /// Unmount any overlayfs backing `bundle_dir/rootfs` via direct `umount2(MNT_DETACH)` syscall,
 /// delete `overlay_dir`, and remove `bundle_dir`.
-pub fn cleanup_bundle_rootfs(bundle_dir: &Path, overlay_dir: Option<&Path>) {
+pub fn cleanup_bundle_rootfs(bundle_dir: &Path, overlay_dir: Option<&Path>) -> Result<()> {
+    fn remove(path: &Path) -> io::Result<()> {
+        match fs::remove_dir_all(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     if let Some(ovl) = overlay_dir {
         #[cfg(target_os = "linux")]
         {
             let target = bundle_dir.join("rootfs");
-            if let Err(err) = umount_detach_syscall(&target) {
-                tracing::debug!(
-                    target = %target.display(),
-                    error = %err,
-                    "overlayfs umount2(MNT_DETACH) failed during cleanup"
-                );
+            if target.try_exists()? {
+                // Never recurse through a mount if detach failed. Removing the
+                // empty mount point first makes the remaining cleanup retryable.
+                umount_detach_syscall(&target).context("detaching container rootfs")?;
+                fs::remove_dir(&target)?;
             }
         }
-        let _ = fs::remove_dir_all(ovl);
+        remove(ovl)?;
     }
-    let _ = fs::remove_dir_all(bundle_dir);
+    remove(bundle_dir)?;
+    Ok(())
 }
 
 fn sanitize_tar_rel_path(raw: &Path) -> Result<Option<PathBuf>> {
@@ -1286,7 +1293,8 @@ mod tests {
             fs::read_to_string(dst.join("hello.txt")).unwrap(),
             "overlay-fallback-ok"
         );
-        cleanup_bundle_rootfs(&bundle, ovl.as_deref());
+        cleanup_bundle_rootfs(&bundle, ovl.as_deref()).unwrap();
+        cleanup_bundle_rootfs(&bundle, ovl.as_deref()).unwrap();
         assert!(!bundle.exists());
     }
 
@@ -1338,7 +1346,7 @@ mod tests {
                 "failed mount(2) must remove unused overlay staging dir"
             );
         }
-        cleanup_bundle_rootfs(&bundle, ovl.as_deref());
+        cleanup_bundle_rootfs(&bundle, ovl.as_deref()).unwrap();
         assert!(!bundle.exists());
         assert!(!ovl_base.join("ctr-syscall-1").exists());
     }
