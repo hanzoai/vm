@@ -4,16 +4,25 @@
 //! in `/etc/cni/net.d` (or `HANZO_CNI_CONF_DIR`) and CNI plugin binaries in `/opt/cni/bin`
 //! (or `HANZO_CNI_BIN_DIR`), piping `prevResult` through chained plugins and executing
 //! reverse-order `DEL` on sandbox stop/remove.
+//!
+//! Each attachment is recorded beside host-local's leases, and its record stays
+//! locked while the owning process lives. An unlocked record belongs to a process
+//! that is gone: the next start releases it (CNI spec 1.0, `DEL` is idempotent).
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cri::types::CriPodSandboxNetworkStatus;
+use crate::linux_process::send_posix_signal;
 
 /// Default CNI configuration directory.
 pub const DEFAULT_CNI_CONF_DIR: &str = "/etc/cni/net.d";
@@ -31,11 +40,14 @@ pub const K3S_CNI_BIN_DIRS: &[&str] = &[
 ];
 /// Default Linux named network namespace directory.
 pub const DEFAULT_NETNS_DIR: &str = "/var/run/netns";
+/// Attachment records. Beside host-local's leases (`/var/lib/cni/networks`), so
+/// a record lasts exactly as long as the address it stands for.
+pub const DEFAULT_CNI_RECORD_DIR: &str = "/var/lib/cni/hanzo";
 /// Default container network interface name.
 pub const DEFAULT_CNI_IFNAME: &str = "eth0";
 
 /// Parsed CNI network configuration (`.conflist` or single-plugin `.conf`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CniConfig {
     pub cni_version: String,
     pub name: String,
@@ -44,7 +56,7 @@ pub struct CniConfig {
 }
 
 /// Managed network namespace handle for a Pod sandbox.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedNetns {
     pub name: String,
     pub path: PathBuf,
@@ -63,7 +75,7 @@ impl ManagedNetns {
 }
 
 /// Active CNI attachment stored on a sandbox record for reverse-order `DEL` teardown.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CniAttachment {
     pub sandbox_id: String,
     pub pod_name: String,
@@ -72,6 +84,9 @@ pub struct CniAttachment {
     pub netns: ManagedNetns,
     pub network: CriPodSandboxNetworkStatus,
     pub last_result: Option<Value>,
+    /// Lock on this attachment's record, released when the owner is gone.
+    #[serde(skip)]
+    lock: Option<Arc<fs::File>>,
 }
 
 /// CNI plugin executor and netns manager.
@@ -81,6 +96,7 @@ pub struct CniManager {
     bin_dirs: Vec<PathBuf>,
     preferred_netns_dir: PathBuf,
     fallback_netns_dir: PathBuf,
+    records: PathBuf,
 }
 
 impl CniManager {
@@ -127,16 +143,23 @@ impl CniManager {
             bin_dirs,
             preferred_netns_dir: PathBuf::from(DEFAULT_NETNS_DIR),
             fallback_netns_dir: state_dir.join("netns"),
+            records: PathBuf::from(DEFAULT_CNI_RECORD_DIR),
         }
     }
 
     /// Explicit constructor for deterministic tests and custom deployments.
-    pub fn new(conf_dir: PathBuf, bin_dirs: Vec<PathBuf>, netns_dir: PathBuf) -> Self {
+    pub fn new(
+        conf_dir: PathBuf,
+        bin_dirs: Vec<PathBuf>,
+        netns_dir: PathBuf,
+        records: PathBuf,
+    ) -> Self {
         Self {
             conf_dir,
             bin_dirs,
             preferred_netns_dir: netns_dir.clone(),
             fallback_netns_dir: netns_dir,
+            records,
         }
     }
 
@@ -172,13 +195,13 @@ impl CniManager {
             return Ok(None);
         };
 
-        let raw = fs::read(&path)
-            .with_context(|| format!("reading CNI config {}", path.display()))?;
+        let raw =
+            fs::read(&path).with_context(|| format!("reading CNI config {}", path.display()))?;
         let val: Value = serde_json::from_slice(&raw)
             .with_context(|| format!("parsing CNI config {}", path.display()))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("CNI config {} must be a JSON object", path.display()))?;
+        let obj = val.as_object().ok_or_else(|| {
+            anyhow::anyhow!("CNI config {} must be a JSON object", path.display())
+        })?;
 
         let cni_version = obj
             .get("cniVersion")
@@ -248,7 +271,13 @@ impl CniManager {
             netns,
             network: Default::default(),
             last_result: None,
+            lock: None,
         };
+        // Recorded before the first ADD, so no address is ever held unrecorded.
+        if let Err(err) = self.record(&mut attachment) {
+            remove_netns(&attachment.netns);
+            return Err(err);
+        }
 
         // ADD may reserve an address before exiting unsuccessfully or emitting
         // invalid JSON. DEL must cover the attempted plugin, not later plugins.
@@ -256,8 +285,11 @@ impl CniManager {
             let plugin = &attachment.config.plugins[idx];
             let result = (|| -> Result<()> {
                 let plugin_type = plugin_type_name(plugin)?;
-                let payload =
-                    build_plugin_stdin(&attachment.config, plugin, attachment.last_result.as_ref())?;
+                let payload = build_plugin_stdin(
+                    &attachment.config,
+                    plugin,
+                    attachment.last_result.as_ref(),
+                )?;
                 let stdout = self.exec_plugin(
                     "ADD",
                     &plugin_type,
@@ -267,9 +299,10 @@ impl CniManager {
                     &payload,
                 )?;
                 if !stdout.trim().is_empty() {
-                    attachment.last_result = Some(serde_json::from_str(&stdout).with_context(|| {
-                        format!("parsing CNI ADD JSON result from plugin '{plugin_type}'")
-                    })?);
+                    attachment.last_result =
+                        Some(serde_json::from_str(&stdout).with_context(|| {
+                            format!("parsing CNI ADD JSON result from plugin '{plugin_type}'")
+                        })?);
                 }
                 Ok(())
             })();
@@ -283,6 +316,12 @@ impl CniManager {
         }
         if let Some(result) = &attachment.last_result {
             attachment.network = extract_network_status(result);
+            if let Err(err) = self.record(&mut attachment) {
+                if let Err(cleanup) = self.teardown_sandbox(&attachment) {
+                    return Err(err.context(format!("CNI rollback failed: {cleanup}")));
+                }
+                return Err(err);
+            }
         }
         Ok(Some(attachment))
     }
@@ -297,8 +336,11 @@ impl CniManager {
         let mut errors: Vec<String> = Vec::new();
         for plugin in attachment.config.plugins.iter().rev() {
             match plugin_type_name(plugin).and_then(|pt| {
-                let payload =
-                    build_plugin_stdin(&attachment.config, plugin, attachment.last_result.as_ref())?;
+                let payload = build_plugin_stdin(
+                    &attachment.config,
+                    plugin,
+                    attachment.last_result.as_ref(),
+                )?;
                 self.exec_plugin(
                     "DEL",
                     &pt,
@@ -316,6 +358,81 @@ impl CniManager {
         if !errors.is_empty() {
             bail!("CNI DEL errors: {}", errors.join("; "));
         }
+        match fs::remove_file(self.record_path(&attachment.sandbox_id)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err(err).context("removing CNI attachment record")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Release every recorded attachment whose owner is gone. A failure keeps
+    /// the record for the next start and does not stop the others.
+    pub fn reclaim(&self) {
+        let entries = match fs::read_dir(&self.records) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(dir = %self.records.display(), error = %err, "cannot read CNI records");
+                }
+                return;
+            }
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Err(err) = self.release(&path) {
+                tracing::warn!(record = %path.display(), error = %format!("{err:#}"), "CNI release failed; record kept");
+            }
+        }
+    }
+
+    fn release(&self, path: &Path) -> Result<()> {
+        let mut file = fs::File::open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        // The owner may have replaced the record between open and lock.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fs::metadata(path)?.ino() != file.metadata()?.ino() {
+                return Ok(());
+            }
+        }
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
+        let attachment: CniAttachment = serde_json::from_slice(&raw)?;
+        evict(&attachment.netns)?;
+        self.teardown_sandbox(&attachment)
+    }
+
+    fn record_path(&self, sandbox_id: &str) -> PathBuf {
+        self.records.join(format!("{sandbox_id}.json"))
+    }
+
+    /// Atomically write the attachment's record and hold its lock.
+    fn record(&self, attachment: &mut CniAttachment) -> Result<()> {
+        let path = self.record_path(&attachment.sandbox_id);
+        let tmp = path.with_extension("tmp");
+        let raw = serde_json::to_vec(attachment)?;
+        let write = || -> std::io::Result<fs::File> {
+            fs::create_dir_all(&self.records)?;
+            let mut file = fs::File::create(&tmp)?;
+            file.lock()?;
+            file.write_all(&raw)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            #[cfg(unix)]
+            fs::File::open(&self.records)?.sync_all()?;
+            Ok(file)
+        };
+        let file =
+            write().with_context(|| format!("recording CNI attachment {}", path.display()))?;
+        attachment.lock = Some(Arc::new(file));
         Ok(())
     }
 
@@ -606,13 +723,44 @@ fn create_netns(
     fs::create_dir_all(target_dir)
         .with_context(|| format!("creating netns dir {}", target_dir.display()))?;
     let path = target_dir.join(&name);
-    fs::write(&path, b"")
-        .with_context(|| format!("creating netns handle {}", path.display()))?;
+    fs::write(&path, b"").with_context(|| format!("creating netns handle {}", path.display()))?;
     Ok(ManagedNetns {
         name,
         path,
         managed_by_ip: false,
     })
+}
+
+/// Kill what still runs in a gone owner's netns. Containers outlive the runtime
+/// process, and none may keep an address that is about to be released.
+fn evict(netns: &ManagedNetns) -> Result<()> {
+    if !netns.managed_by_ip || !netns.path.exists() {
+        return Ok(());
+    }
+    for _ in 0..100 {
+        let output = Command::new("ip")
+            .args(["netns", "pids", &netns.name])
+            .output()
+            .with_context(|| format!("running 'ip netns pids {}'", netns.name))?;
+        ensure!(
+            output.status.success(),
+            "'ip netns pids {}' failed: {}",
+            netns.name,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let pids: Vec<u32> = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .collect();
+        if pids.is_empty() {
+            return Ok(());
+        }
+        for pid in pids {
+            send_posix_signal(pid, 9);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bail!("processes remain in netns '{}'", netns.name)
 }
 
 fn remove_netns(netns: &ManagedNetns) {
@@ -642,8 +790,11 @@ mod tests {
             tmp.path().join("no-such-cni-dir"),
             vec![tmp.path().join("bin")],
             tmp.path().join("netns"),
+            tmp.path().join("records"),
         );
-        let att = mgr.setup_sandbox("sb-1", "pod-a", "default", false).unwrap();
+        let att = mgr
+            .setup_sandbox("sb-1", "pod-a", "default", false)
+            .unwrap();
         assert!(att.is_none());
     }
 
@@ -661,6 +812,7 @@ mod tests {
             conf_dir,
             vec![tmp.path().join("bin")],
             tmp.path().join("netns"),
+            tmp.path().join("records"),
         );
         let att = mgr
             .setup_sandbox("sb-host", "pod-h", "default", true)
@@ -698,7 +850,12 @@ fi
         )
         .unwrap();
         let netns = dir.join("netns");
-        let mgr = CniManager::new(dir.into(), vec![dir.into()], netns.clone());
+        let mgr = CniManager::new(
+            dir.into(),
+            vec![dir.into()],
+            netns.clone(),
+            dir.join("records"),
+        );
         for failed in [false, true] {
             if failed {
                 fs::write(dir.join("fail"), "").unwrap();
@@ -760,7 +917,12 @@ fi
         )
         .unwrap();
 
-        let mgr = CniManager::new(conf_dir, vec![bin_dir], netns_dir);
+        let mgr = CniManager::new(
+            conf_dir,
+            vec![bin_dir],
+            netns_dir,
+            tmp.path().join("records"),
+        );
         let att = mgr
             .setup_sandbox("sb-cni-123", "web-0", "default", false)
             .unwrap()
@@ -771,7 +933,10 @@ fi
         assert!(att.netns.path.exists());
 
         mgr.teardown_sandbox(&att).unwrap();
-        assert!(!att.netns.path.exists(), "netns must be removed on teardown");
+        assert!(
+            !att.netns.path.exists(),
+            "netns must be removed on teardown"
+        );
 
         let lines: Vec<String> = fs::read_to_string(&trace_log)
             .unwrap()
@@ -787,5 +952,107 @@ fi
                 "mock-bridge:DEL:eth0",
             ]
         );
+    }
+
+    /// A plugin that leases one file per sandbox and refuses `DEL` while `fail` exists.
+    #[cfg(unix)]
+    fn leasing(dir: &Path) -> CniManager {
+        let bin = dir.join("lease");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+cd "$(dirname "$0")"
+if [ "$CNI_COMMAND" = ADD ]; then
+    ls records/"$CNI_CONTAINERID".json >/dev/null
+    echo >"held-$CNI_CONTAINERID"
+else
+    test ! -e "fail-$CNI_CONTAINERID"
+    rm -f "held-$CNI_CONTAINERID"
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.join("10-test.conf"),
+            r#"{"name":"test","cniVersion":"1.0.0","type":"lease"}"#,
+        )
+        .unwrap();
+        CniManager::new(
+            dir.into(),
+            vec![dir.into()],
+            dir.join("netns"),
+            dir.join("records"),
+        )
+    }
+
+    #[cfg(unix)]
+    fn start(dir: &Path) -> crate::cri::CriService {
+        let runtime = crate::runtime::RuntimeManager::simulated(crate::runtime::RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        });
+        crate::cri::CriService::with_cni(Arc::new(runtime), dir.into(), leasing(dir))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_releases_attachments_of_a_gone_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let att = leasing(dir)
+            .setup_sandbox("sb-1", "web", "ns", false)
+            .unwrap();
+
+        drop(start(dir));
+        assert!(
+            dir.join("held-sb-1").exists(),
+            "a live owner keeps its address"
+        );
+
+        drop(att);
+        drop(start(dir));
+        assert!(!dir.join("held-sb-1").exists());
+        assert!(!dir.join("records/sb-1.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_release_keeps_the_record_and_the_next_start_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mgr = leasing(dir);
+        for id in ["sb-1", "sb-2"] {
+            drop(mgr.setup_sandbox(id, "web", "ns", false).unwrap());
+        }
+        fs::write(dir.join("fail-sb-1"), "").unwrap();
+        fs::write(dir.join("records/bad.json"), "{").unwrap();
+
+        drop(start(dir));
+        assert!(dir.join("held-sb-1").exists());
+        assert!(dir.join("records/sb-1.json").exists());
+        assert!(!dir.join("held-sb-2").exists());
+        assert!(!dir.join("records/sb-2.json").exists());
+
+        fs::remove_file(dir.join("fail-sb-1")).unwrap();
+        drop(start(dir));
+        assert!(!dir.join("held-sb-1").exists());
+        assert!(!dir.join("records/sb-1.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_leaves_no_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = leasing(tmp.path());
+        let att = mgr
+            .setup_sandbox("sb-1", "web", "ns", false)
+            .unwrap()
+            .unwrap();
+        assert!(tmp.path().join("records/sb-1.json").exists());
+        mgr.teardown_sandbox(&att).unwrap();
+        assert_eq!(fs::read_dir(tmp.path().join("records")).unwrap().count(), 0);
     }
 }

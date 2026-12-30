@@ -486,7 +486,7 @@ fn collect_descendant_pids(root_pid: u32, depth: usize, out: &mut Vec<u32>) {
     }
 }
 
-fn send_posix_signal(pid: u32, signal: u32) {
+pub(crate) fn send_posix_signal(pid: u32, signal: u32) {
     let Some(kill_bin) = find_host_binary("kill") else {
         return;
     };
