@@ -705,6 +705,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "ruzstd",
  "serde",
  "serde_json",

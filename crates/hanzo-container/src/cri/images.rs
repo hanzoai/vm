@@ -15,7 +15,7 @@ use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 
 use crate::cri::oci::{parse_image_ref, pull_oci_image, OciImageConfig};
-use crate::cri::registry::load_registries_yaml_auth;
+use crate::cri::registry::{cloud, load_registries_yaml_auth};
 use crate::cri::types::{
     CriAuthConfig, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
     CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriListImagesResult,
@@ -173,19 +173,30 @@ impl ImageStore {
 
         // Explicit offline/local fallback (`oci-local://...`) for deterministic air-gapped tests.
         if let Some(local_name) = raw_ref.strip_prefix(OCI_LOCAL_SCHEME) {
+            ensure!(
+                !auth.as_ref().is_some_and(cloud::marked),
+                "Cloud IAM requires the pinned registry"
+            );
             return self.pull_local_offline(local_name, image.annotations);
         }
 
         let parsed_ref = parse_image_ref(raw_ref)?;
+        let cloud_token = cloud::credential(&parsed_ref, auth.as_ref())?;
         let normalized = parsed_ref.display_normalized();
 
-        // Return cached image immediately if already pulled AND unpacked on disk.
+        // A warm rootfs does not prove access. Recheck the grant on every explicit Cloud pull.
         if let Some(image_ref) = self.cached(raw_ref, &normalized) {
+            if let Some(token) = cloud_token {
+                cloud::cached(token, &parsed_ref)?;
+            }
             return Ok(CriPullImageResult { image_ref });
         }
         let gate = self.gate(&normalized);
         let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(image_ref) = self.cached(raw_ref, &normalized) {
+            if let Some(token) = cloud_token {
+                cloud::cached(token, &parsed_ref)?;
+            }
             return Ok(CriPullImageResult { image_ref });
         }
 

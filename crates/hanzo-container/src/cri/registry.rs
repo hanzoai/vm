@@ -1,9 +1,10 @@
 //! HTTP/TLS transport and `WWW-Authenticate` Bearer/Basic token exchange for OCI Registry v2.
 //!
-//! Enforces `https://` Pure-PQ TLS 1.3 (`MLKEM1024` preferred + WebPKI roots +
+//! Legacy clients use `https://` (`MLKEM1024` preferred + WebPKI roots +
 //! `/etc/hanzo/pq-zap-tls/ca.crt` / `HANZO_PQ_CA_CERT`), handles `401 Unauthorized`
 //! Bearer token exchange with optional [`CriAuthConfig`] credentials, and streams
 //! layer blobs directly to disk while verifying SHA-256 digests.
+//! The opt-in Cloud pull uses a separate PQ-only client, no mirrors or exchange.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -19,6 +20,8 @@ use sha2::{Digest, Sha256};
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
 use crate::cri::types::CriAuthConfig;
+
+pub(crate) mod cloud;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -285,6 +288,13 @@ fn get_with_auth_retry(
     retries: &mut Retries,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     ensure_allowed_oci_url(url)?;
+    if let Some(a) = auth.filter(|a| cloud::marked(a)) {
+        ensure!(
+            mirror_base.is_none() && !a.registry_token.is_empty(),
+            "Cloud OCI forbids mirror authentication"
+        );
+        return cloud::get(agent, url, accept, &a.registry_token);
+    }
     let send = |retries: &mut Retries, token: Option<&str>, basic: Option<&str>| {
         retries
             .get(|remaining| {

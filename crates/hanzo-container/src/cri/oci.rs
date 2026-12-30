@@ -484,6 +484,12 @@ pub fn pull_oci_image_for_arch(
     target_arch: &str,
 ) -> Result<PulledOciImage> {
     let parsed = parse_image_ref(raw_ref)?;
+    if crate::cri::registry::cloud::credential(&parsed, auth)?.is_some() {
+        let agent = crate::cri::registry::cloud::agent()?;
+        return pull_oci_image_from_endpoint(
+            &agent, images_dir, &parsed, &parsed.base_url(), None, auth, target_arch,
+        );
+    }
     let agent = build_http_agent()?;
     let upstream = parsed.base_url();
     let endpoints = resolve_registry_endpoints(&parsed)?;
