@@ -1053,6 +1053,11 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
         restore_snapshot_dir: Option<&Path>,
         _pod: Option<(&str, &str)>,
     ) -> Result<Arc<dyn MicroVmInstance>> {
+        ensure!(
+            !plan.own_kernel(),
+            "sandbox '{}' asked for its own kernel; this node runs pods on a shared one",
+            plan.sandbox_id
+        );
         if let Some(dir) = restore_snapshot_dir {
             bail!(
                 "memory snapshot restore ({}) requires KVM hardware virtualization",

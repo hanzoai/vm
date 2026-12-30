@@ -567,6 +567,35 @@ impl SandboxHypervisor for NativeVmHypervisor {
     }
 }
 
+/// A node that is itself a guest: a pod that asks for its own kernel gets a
+/// nested microVM, every other pod shares the node's.
+pub struct SplitHypervisor {
+    pub own: Arc<dyn SandboxHypervisor>,
+    pub shared: Arc<dyn SandboxHypervisor>,
+}
+
+impl SandboxHypervisor for SplitHypervisor {
+    fn create_vm(
+        &self,
+        plan: &VmPlan,
+        assets: &VmAssets,
+        restore_snapshot_dir: Option<&Path>,
+    ) -> Result<Arc<dyn MicroVmInstance>> {
+        self.create_vm_for_pod(plan, assets, restore_snapshot_dir, None)
+    }
+
+    fn create_vm_for_pod(
+        &self,
+        plan: &VmPlan,
+        assets: &VmAssets,
+        restore_snapshot_dir: Option<&Path>,
+        pod: Option<(&str, &str)>,
+    ) -> Result<Arc<dyn MicroVmInstance>> {
+        let backend = if plan.own_kernel() { &self.own } else { &self.shared };
+        backend.create_vm_for_pod(plan, assets, restore_snapshot_dir, pod)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Simulated Hypervisor for deterministic testing & non-KVM validation
 // ---------------------------------------------------------------------------
@@ -925,6 +954,17 @@ impl RuntimeManager {
 
     pub fn linux_process(config: RuntimeConfig) -> Self {
         Self::new(config, Arc::new(crate::linux_process::LinuxProcessHypervisor::new()))
+    }
+
+    /// Nested microVMs for the pods that ask, the node's kernel for the rest.
+    pub fn split(config: RuntimeConfig) -> Self {
+        Self::new(
+            config,
+            Arc::new(SplitHypervisor {
+                own: Arc::new(NativeVmHypervisor::new()),
+                shared: Arc::new(crate::linux_process::LinuxProcessHypervisor::new()),
+            }),
+        )
     }
 
     #[inline]
@@ -2281,6 +2321,55 @@ mod tests {
         OciCpu, OciLinux, OciMemory, OciNamespace, OciProcess, OciResources, OciRoot, OciSpec,
         CRI_CONTAINER_TYPE, CRI_SANDBOX_ID,
     };
+
+    struct Named(&'static str);
+
+    impl SandboxHypervisor for Named {
+        fn create_vm(
+            &self,
+            _plan: &VmPlan,
+            _assets: &VmAssets,
+            _restore: Option<&Path>,
+        ) -> Result<Arc<dyn MicroVmInstance>> {
+            bail!("{}", self.0)
+        }
+    }
+
+    fn plan_with_kernel(dir: &Path, kernel: Option<&str>) -> VmPlan {
+        let mut spec = sandbox_spec();
+        if let Some(k) = kernel {
+            spec.annotations.insert(crate::oci::KERNEL.into(), k.into());
+        }
+        write_bundle(dir, &spec);
+        VmPlan::from_bundle_dir("sb", dir, &SecurityPolicy::hip1146_strict()).unwrap()
+    }
+
+    #[test]
+    fn split_gives_a_vm_only_to_pods_that_ask() {
+        let tmp = tempfile::tempdir().unwrap();
+        let split = SplitHypervisor {
+            own: Arc::new(Named("own")),
+            shared: Arc::new(Named("shared")),
+        };
+        let assets = VmAssets::default_from_data_dir();
+        for (kernel, want) in [(None, "shared"), (Some("other"), "shared"), (Some("own"), "own")] {
+            let plan = plan_with_kernel(tmp.path(), kernel);
+            let got = split.create_vm_for_pod(&plan, &assets, None, None).err().unwrap();
+            assert_eq!(got.to_string(), want, "{kernel:?}");
+        }
+    }
+
+    #[test]
+    fn shared_kernel_refuses_a_pod_that_asks_for_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = crate::linux_process::LinuxProcessHypervisor::new();
+        let assets = VmAssets::default_from_data_dir();
+        let own = plan_with_kernel(tmp.path(), Some("own"));
+        let err = shared.create_vm_for_pod(&own, &assets, None, None).err().unwrap();
+        assert!(err.to_string().contains("its own kernel"), "{err:#}");
+        let any = plan_with_kernel(tmp.path(), None);
+        assert!(shared.create_vm_for_pod(&any, &assets, None, None).is_ok());
+    }
 
     fn write_bundle(dir: &Path, spec: &OciSpec) {
         std::fs::create_dir_all(dir.join("rootfs")).unwrap();

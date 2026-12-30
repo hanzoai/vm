@@ -105,6 +105,9 @@ enum Commands {
         /// PEM client CA bundle path for mandatory mutual TLS 1.3 ML-KEM-1024 on `--listen`.
         #[arg(long)]
         tls_client_ca: Option<PathBuf>,
+        /// Give a microVM only to pods annotated `hanzo.ai/kernel: own` (a node that is itself a guest).
+        #[arg(long)]
+        split: bool,
     },
     /// Emit machine-readable HIP-1146 capability and backend matrix JSON.
     Capabilities,
@@ -199,6 +202,7 @@ fn main() -> Result<()> {
             ref tls_cert,
             ref tls_key,
             ref tls_client_ca,
+            split,
         }) => {
             cmd_serve(
                 &cli,
@@ -207,6 +211,7 @@ fn main() -> Result<()> {
                 tls_cert.clone(),
                 tls_key.clone(),
                 tls_client_ca.clone(),
+                split,
             )?;
         }
         Some(Commands::Benchmark { iterations }) => {
@@ -230,7 +235,7 @@ fn main() -> Result<()> {
             // Default containerd runtime v2 invocation without subcommand enters serve mode
             // when `--id` is set, otherwise prints usage guidance.
             if !cli.id.is_empty() {
-                cmd_serve(&cli, None, None, None, None, None)?;
+                cmd_serve(&cli, None, None, None, None, None, false)?;
             } else {
                 bail!(
                     "no subcommand specified (use --help, capabilities, benchmark, validate, start, delete, or serve)"
@@ -419,6 +424,7 @@ fn cmd_serve(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tls_client_ca: Option<PathBuf>,
+    split: bool,
 ) -> Result<()> {
     let sock_path: Option<PathBuf> = match socket_override {
         Some(p) => {
@@ -488,6 +494,8 @@ fn cmd_serve(
             "KVM hardware virtualization unavailable on host/guest; using Linux namespace/chroot container backend"
         );
         Arc::new(RuntimeManager::linux_process(cfg))
+    } else if split {
+        Arc::new(RuntimeManager::split(cfg))
     } else {
         Arc::new(RuntimeManager::native(cfg))
     };
@@ -968,6 +976,7 @@ mod cli_tests {
                 tls_cert: Some(_),
                 tls_key: Some(_),
                 tls_client_ca: None,
+                split: false,
             })
         ));
     }
