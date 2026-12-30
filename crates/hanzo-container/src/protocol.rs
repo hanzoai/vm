@@ -3163,18 +3163,111 @@ fn verify_pq_tls_session(
 // Native ZAP Unix socket server & client (`zap+unix://`)
 // ---------------------------------------------------------------------------
 
-/// Bind a Unix domain socket listener (removing any stale socket file first).
+/// Bind a Unix domain socket listener (removing any stale socket file first),
+/// locking permissions to `0660` (and `/run/hanzo` parent directory to `0750`).
 pub fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating socket parent dir {}", parent.display()))?;
+        #[cfg(unix)]
+        if parent == Path::new("/run/hanzo") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750));
+        }
     }
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
     let listener = UnixListener::bind(path)
         .with_context(|| format!("binding ZAP runtime socket {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+            .with_context(|| format!("chmod 0660 {}", path.display()))?;
+    }
     Ok(listener)
+}
+
+#[cfg(unix)]
+fn uid_in_supplementary_group(uid: u32, target_gid: u32) -> bool {
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return false;
+    };
+    let mut username: Option<&str> = None;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let (Some(name), Some(_pw), Some(uid_s), Some(gid_s)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if uid_s.parse::<u32>().ok() == Some(uid) {
+            if gid_s.parse::<u32>().ok() == Some(target_gid) {
+                return true;
+            }
+            username = Some(name);
+            break;
+        }
+    }
+    let Some(user) = username else {
+        return false;
+    };
+    let Ok(group_file) = std::fs::read_to_string("/etc/group") else {
+        return false;
+    };
+    for line in group_file.lines() {
+        let mut fields = line.split(':');
+        let (Some(_gname), Some(_pw), Some(gid_s), Some(members)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if gid_s.parse::<u32>().ok() == Some(target_gid) {
+            return members.split(',').any(|m| m.trim() == user);
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn peer_cred_authorized(peer_uid: u32, peer_gid: u32, self_uid: u32, self_gid: u32) -> bool {
+    peer_uid == 0
+        || peer_uid == self_uid
+        || peer_gid == self_gid
+        || uid_in_supplementary_group(peer_uid, self_gid)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_unix_peer_cred(stream: &UnixStream) -> io::Result<()> {
+    let cred = rustix::net::sockopt::socket_peercred(stream)
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let self_uid = rustix::process::geteuid().as_raw();
+    let self_gid = rustix::process::getegid().as_raw();
+    let peer_uid = cred.uid.as_raw();
+    let peer_gid = cred.gid.as_raw();
+    if peer_cred_authorized(peer_uid, peer_gid, self_uid, self_gid) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "vm.sock peer uid={peer_uid} gid={peer_gid} pid={} refused (requires root, uid={self_uid}, or gid={self_gid})",
+                cred.pid.as_raw_nonzero()
+            ),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_unix_peer_cred(_stream: &UnixStream) -> io::Result<()> {
+    Ok(())
 }
 
 /// Tracks active connection shutdown handles with O(active) memory so blocking
@@ -3625,6 +3718,11 @@ pub fn serve_zap_unix_listener(listener: UnixListener, service: Arc<TaskService>
             Ok((stream, _)) => {
                 if service.runtime().is_shutdown() {
                     break;
+                }
+                if let Err(e) = verify_unix_peer_cred(&stream) {
+                    tracing::warn!("rejected unauthorized zap+unix peer: {e}");
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
                 }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(None);
@@ -4769,5 +4867,20 @@ mod tests {
             }
             other => panic!("unexpected decoded request: {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_binds_0660_and_peer_cred_enforces_owner_group_or_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("vm.sock");
+        let _ln = bind_unix_socket(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660, "vm.sock must be mode 0660, got {mode:o}");
+        assert!(peer_cred_authorized(0, 0, 980, 980));
+        assert!(peer_cred_authorized(980, 980, 980, 980));
+        assert!(peer_cred_authorized(1000, 980, 980, 980));
+        assert!(!peer_cred_authorized(65534, 65534, 980, 980));
     }
 }
