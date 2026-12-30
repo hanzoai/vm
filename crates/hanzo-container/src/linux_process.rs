@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+mod timed_exec;
+
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::oci::{ProcessPlan, SharedMount, VmAssets, VmPlan};
@@ -553,6 +556,7 @@ struct LinuxProcessHandle {
     #[cfg(target_os = "linux")]
     rotation: Option<LogRotation>,
     started: Option<u64>,
+    exec_deadline: Option<std::time::Instant>,
     pid: u32,
     exit_state: SharedExitState,
 }
@@ -573,6 +577,12 @@ impl GuestProcessHandle for LinuxProcessHandle {
     }
 
     fn send_signal(&self, signal: u32) -> Result<()> {
+        // Only the reaper can safely cancel a timed-out exec. It owns
+        // the unreaped child even if CRI's wait for cleanup expires.
+        ensure!(
+            self.exec_deadline.is_none_or(|end| std::time::Instant::now() < end),
+            "timed exec cleanup already owned by reaper"
+        );
         send_posix_signal(self.pid, signal);
         Ok(())
     }
@@ -595,8 +605,13 @@ impl GuestProcessHandle for LinuxProcessHandle {
         if let Some(st) = *guard {
             return Some(st);
         }
+        // The command deadline is enforced by the reaper. Allow one
+        // additional second to reap and confirm both pipes have drained.
+        let budget = self.exec_deadline.map_or(Duration::from_secs(60), |end| {
+            end.saturating_duration_since(std::time::Instant::now()) + Duration::from_secs(1)
+        });
         let (guard, _) = cvar
-            .wait_timeout_while(guard, Duration::from_secs(60), |st| st.is_none())
+            .wait_timeout_while(guard, budget, |st| st.is_none())
             .unwrap();
         *guard
     }
@@ -670,6 +685,30 @@ impl MicroVmInstance for LinuxSandboxInstance {
         process: &ProcessPlan,
         stdio: &StdioSpec,
     ) -> Result<Arc<dyn GuestProcessHandle>> {
+        self.spawn_inner(_id, _exec, process, stdio, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_timed_exec(
+        &self,
+        id: &str,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+        deadline: std::time::Instant,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
+        self.spawn_inner(id, true, process, stdio, Some(deadline))
+    }
+}
+
+impl LinuxSandboxInstance {
+    fn spawn_inner(
+        &self,
+        _id: &str,
+        _exec: bool,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
         let st = *self.state.lock().unwrap();
         ensure!(
             st == SandboxState::Running,
@@ -729,6 +768,11 @@ impl MicroVmInstance for LinuxSandboxInstance {
             .get("HOME")
             .cloned()
             .unwrap_or_else(|| default_home_for_user(rootfs, process.user.uid));
+        #[cfg(target_os = "linux")]
+        if deadline.is_some() {
+            // Keep namespace init tied to unshare even on launcher failure.
+            cmd.arg("--kill-child=KILL");
+        }
         cmd.args([
             "--mount",
             "--pid",
@@ -789,17 +833,28 @@ impl MicroVmInstance for LinuxSandboxInstance {
 
         #[cfg(target_os = "linux")]
         let scope = self.scopes.attach(_id, _exec, &mut cmd)?;
-        let mut child = cmd.spawn().with_context(|| {
+        #[cfg(target_os = "linux")]
+        let spawned = timed_exec::OwnedChild::spawn(&mut cmd, deadline);
+        #[cfg(not(target_os = "linux"))]
+        let spawned = {
+            let _ = deadline;
+            cmd.spawn()
+        };
+        let mut child = spawned.with_context(|| {
             format!(
                 "spawning Linux namespace container {:?} in rootfs {}",
                 process.args,
                 rootfs.display()
             )
         })?;
-        let pid = child.id();
+        #[cfg(target_os = "linux")]
+        let process_child = &mut child.process;
+        #[cfg(not(target_os = "linux"))]
+        let process_child = &mut child;
+        let pid = process_child.id();
         let started = crate::process_memory::birth(pid);
-        let child_stdout = child.stdout.take();
-        let child_stderr = child.stderr.take();
+        let child_stdout = process_child.stdout.take();
+        let child_stderr = process_child.stderr.take();
 
         let exit_state: SharedExitState = Arc::new((Mutex::new(None), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
@@ -847,6 +902,10 @@ impl MicroVmInstance for LinuxSandboxInstance {
         std::thread::Builder::new()
             .name(format!("hc-reap-{pid}"))
             .spawn(move || {
+                // A timed-out command can hold both pipes open. The process
+                // owner enforces its deadline before joining the drainers.
+                #[cfg(target_os = "linux")]
+                child.enforce_deadline();
                 // Drain stdio completely before signaling exit so callers (ExecSync / logs)
                 // always observe full output immediately after wait() returns.
                 if let Some(h) = stdout_handle {
@@ -884,6 +943,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
             rotation,
             pid,
             started,
+            exec_deadline: deadline,
             exit_state,
         }))
     }
@@ -1089,6 +1149,7 @@ mod tests {
         let (rotation, writer) = LogRotation::open(&path).unwrap();
         let process = LinuxProcessHandle {
             started: None,
+            exec_deadline: None,
             pid: 0,
             exit_state: Arc::new((Mutex::new(None), Condvar::new())),
             rotation: Some(rotation),

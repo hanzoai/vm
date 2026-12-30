@@ -289,6 +289,17 @@ pub trait MicroVmInstance: Send + Sync {
     ) -> Result<Arc<dyn GuestProcessHandle>> {
         self.spawn_process(process, stdio)
     }
+    /// Timed CRI execs only. A backend needs its own cancellation primitive.
+    /// A host timer cannot safely stop a process inside another VM.
+    fn spawn_timed_exec(
+        &self,
+        id: &str,
+        process: &ProcessPlan,
+        stdio: &StdioSpec,
+        _deadline: std::time::Instant,
+    ) -> Result<Arc<dyn GuestProcessHandle>> {
+        self.spawn_task(id, true, process, stdio)
+    }
     fn spawn_process(
         &self,
         process: &ProcessPlan,
@@ -1192,6 +1203,16 @@ impl RuntimeManager {
     /// `vm.wait_ready()`, or `vm.spawn_process()`), so concurrent status/create/start
     /// RPCs on other sandboxes and containers never stall.
     pub fn start(&self, id: &str, exec_id: &str) -> Result<u32> {
+        self.start_inner(id, exec_id, None)
+    }
+
+    pub(crate) fn start_inner(
+        &self,
+        id: &str,
+        exec_id: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<u32> {
+        ensure!(deadline.is_none() || !exec_id.is_empty(), "deadline requires exec");
         let start_key = (id.to_string(), exec_id.to_string());
         let (role, sandbox_id, vm, plan, stdio) = {
             let mut inner = self.inner.lock().unwrap();
@@ -1304,7 +1325,10 @@ impl RuntimeManager {
             vm.start()?;
             vm.wait_ready()?;
         }
-        let handle = vm.spawn_task(id, !exec_id.is_empty(), &plan, &stdio)?;
+        let handle = match deadline {
+            Some(deadline) => vm.spawn_timed_exec(id, &plan, &stdio, deadline)?,
+            None => vm.spawn_task(id, !exec_id.is_empty(), &plan, &stdio)?,
+        };
         let pid = handle.pid();
 
         let mut inner = self.inner.lock().unwrap();

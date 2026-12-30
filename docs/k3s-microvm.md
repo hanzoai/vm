@@ -109,3 +109,27 @@ CPUQuota=
 2. Re-enable and start bare-metal k3s: `systemctl enable --now k3s.service`.
 3. Verify `hanzo-pod-cp-guard.service` and `hanzo-kine-guard.service` are active and `dgx` rejoins quorum (`kubectl get nodes`, `kubectl uncordon dgx`).
 4. Verify `s3-0`, `sql-2`, `datastore-0`, `kv-0`, `cloud`, `dmz`, `edge`, and `git` return `Ready`.
+
+### ExecSync deadlines in Linux namespace workloads
+
+For workloads sharing the guest kernel, a positive CRI ExecSync timeout
+starts when the request is handled. Only this exec gets a separate process
+group. The existing reaper uses a PID file descriptor when available, or
+checks the owned child on older kernels, and terminates that group at the
+deadline. The launcher requires util-linux `unshare --kill-child=KILL`
+in the K3s image. Keep the 60-second runtime cap and allow up to one
+additional second to confirm exit and finish draining both pipes. This
+does not bound transport, filesystem, or kernel stalls.
+
+A completed command reports the real exit status, including a fatal
+signal. An unconfirmed exit remains an RPC error. Zero-timeout requests,
+interactive sessions and main processes retain their existing behavior.
+The separate native VMM path for workloads requesting their own kernel
+still has its legacy wait. It needs guest-confirmed cancellation before
+it can support the same shorter deadlines.
+
+Run `cargo test --offline --locked -p hanzo-container --lib -- linux_process::timed_exec`
+and the `cri_zap` Unix socket lifecycle test before qualification. On a
+disposable K3s guest also verify a timed-out probe with descendants leaves
+no process, open output pipe or exec record and cannot stop a neighboring
+probe or main workload. Hold rollout without this guest-level check.

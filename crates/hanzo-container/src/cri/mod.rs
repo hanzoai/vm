@@ -836,10 +836,17 @@ impl CriService {
         &self,
         container_id: &str,
         cmd: Vec<String>,
-        _timeout: i64,
+        timeout: i64,
     ) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         ensure!(!cmd.is_empty(), "exec command must not be empty");
+        ensure!(timeout >= 0, "negative exec timeout");
+        let deadline = if timeout == 0 {
+            None
+        } else {
+            // Preserve the runtime's existing 60s upper bound.
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(timeout.min(60) as u64))
+        };
         let live = self.runtime.state(container_id, "").ok();
         {
             let mut st = self.state.lock().unwrap();
@@ -877,7 +884,12 @@ impl CriService {
                 cri_log_format: false,
             },
         })?;
-        self.runtime.start(container_id, &exec_id)?;
+        if let Err(err) = self.runtime.start_inner(container_id, &exec_id, deadline) {
+            let _ = self.runtime.delete(container_id, &exec_id);
+            let _ = std::fs::remove_file(&stdout_path);
+            let _ = std::fs::remove_file(&stderr_path);
+            return Err(err);
+        }
 
         let exit_code = match self.runtime.wait(container_id, &exec_id) {
             Ok(outcome) => {
