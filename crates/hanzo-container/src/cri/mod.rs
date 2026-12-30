@@ -56,6 +56,7 @@ struct CriSandboxRecord {
     runtime_handler: String,
     log_directory: String,
     network: CriPodSandboxNetworkStatus,
+    netns_path: Option<String>,
     cni_attachment: Arc<Mutex<Option<CniAttachment>>>,
     bundle_dir: PathBuf,
     resolv_conf_path: Option<PathBuf>,
@@ -281,7 +282,7 @@ impl CriService {
             .filter(|a| a.netns.is_approved_host_netns())
             .map(|a| a.netns.path.display().to_string());
 
-        let spec = build_sandbox_oci_spec(&name, &ns, &config, netns_override);
+        let spec = build_sandbox_oci_spec(&name, &ns, &config, netns_override.clone());
         if let Err(err) = write_oci_bundle(&bundle_dir, &spec) {
             rollback()?;
             return Err(err);
@@ -345,6 +346,7 @@ impl CriService {
             runtime_handler: handler,
             log_directory: config.log_directory,
             network,
+            netns_path: netns_override,
             cni_attachment: Arc::new(Mutex::new(cni_attachment)),
             bundle_dir,
             resolv_conf_path,
@@ -470,10 +472,11 @@ impl CriService {
             .get_mut(pod_sandbox_id)
             .ok_or_else(|| anyhow::anyhow!("sandbox '{pod_sandbox_id}' not found"))?;
         if let Some(ref ts) = live_state {
-            sb.state = match ts.status {
-                TaskStatus::Running => CriPodSandboxState::SandboxReady,
-                _ => CriPodSandboxState::SandboxNotready,
-            };
+            // Once a sandbox transitions to SandboxNotready (e.g. StopPodSandbox),
+            // never resurrect it to SandboxReady on a concurrent stale runtime poll.
+            if ts.status != TaskStatus::Running {
+                sb.state = CriPodSandboxState::SandboxNotready;
+            }
         }
         let status = CriPodSandboxStatus {
             id: sb.id.clone(),
@@ -561,20 +564,13 @@ impl CriService {
                 sb.state == CriPodSandboxState::SandboxReady,
                 "parent sandbox '{pod_sandbox_id}' is not ready"
             );
-            let netns_path = sb
-                .cni_attachment
-                .lock()
-                .unwrap()
-                .as_ref()
-                .filter(|a| a.netns.is_approved_host_netns())
-                .map(|a| a.netns.path.display().to_string());
             (
                 sb.metadata.uid.clone(),
                 sb.metadata.namespace.clone(),
                 sb.annotations.clone(),
                 sb.log_directory.clone(),
                 sb.resolv_conf_path.clone(),
-                netns_path,
+                sb.netns_path.clone(),
                 (
                     sb.metadata.namespace.clone(),
                     sb.metadata.name.clone(),
@@ -1343,5 +1339,100 @@ fi
             resolv_mounts2[0].host_path,
             explicit_host.display().to_string()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_cni_teardown_never_blocks_inventory_or_resurrects_sandbox() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let started_flag = dir.join("del-started");
+        let release_flag = dir.join("del-release");
+        let plugin = dir.join("mock");
+        fs::write(
+            &plugin,
+            format!(
+                r#"#!/bin/sh
+set -eu
+cat >/dev/null
+if [ "$CNI_COMMAND" = DEL ]; then
+    touch "{started}"
+    while [ ! -e "{release}" ]; do
+        sleep 0.02
+    done
+fi
+"#,
+                started = started_flag.display(),
+                release = release_flag.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.join("10-test.conf"),
+            r#"{"name":"test","cniVersion":"1.0.0","type":"mock"}"#,
+        )
+        .unwrap();
+
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let cni = CniManager::new(
+            dir.into(),
+            vec![dir.into()],
+            dir.join("netns"),
+            dir.join("records"),
+        );
+        let svc = Arc::new(CriService::with_cni(rt, dir.into(), cni));
+        let TaskRpcResult::CriRunPodSandbox(sb) = svc
+            .run_pod_sandbox(CriPodSandboxConfig::default(), "hanzo-vm".into())
+            .unwrap()
+        else {
+            panic!("expected sandbox result");
+        };
+        let sb_id = sb.pod_sandbox_id;
+
+        // Start a slow StopPodSandbox that holds the per-sandbox CNI lock in DEL.
+        let svc_stop = Arc::clone(&svc);
+        let id_stop = sb_id.clone();
+        let stop_thread = std::thread::spawn(move || svc_stop.stop_pod_sandbox(&id_stop));
+
+        let wait_start = Instant::now();
+        while !started_flag.exists() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "mock CNI DEL never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Global CRI inventory, verbose status, pod status, and racing CreateContainer
+        // must all return immediately without blocking on the slow CNI DEL lock.
+        let t0 = Instant::now();
+        assert!(svc.status(true).is_ok());
+        assert!(svc.list_pod_sandbox(None).is_ok());
+        let TaskRpcResult::CriPodSandboxStatus(ps) =
+            svc.pod_sandbox_status(&sb_id, false).unwrap()
+        else {
+            panic!("expected sandbox status");
+        };
+        assert_eq!(ps.status.state, CriPodSandboxState::SandboxNotready);
+        assert!(
+            svc.create_container(sb_id.clone(), CriContainerConfig::default(), None)
+                .is_err()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "CRI inventory/create stalled behind CNI DEL: {:?}",
+            t0.elapsed()
+        );
+
+        fs::write(&release_flag, b"go").unwrap();
+        stop_thread.join().unwrap().unwrap();
     }
 }
