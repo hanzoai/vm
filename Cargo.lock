@@ -673,6 +673,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-worker"
+version = "2.2.22"
+dependencies = [
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

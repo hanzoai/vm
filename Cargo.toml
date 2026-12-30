@@ -13,6 +13,7 @@ members = [
     "crates/vm-guest",
     "crates/vm-measure",
     "crates/hanzo-container",
+    "crates/git-worker",
 ]
 # vm-darwin, vm-linux, and vm-windows are platform-specific — only pulled in
 # transitively via vm's cfg'd deps. Excluded from default builds
@@ -27,6 +28,7 @@ default-members = [
     "crates/vm-guest",
     "crates/vm-measure",
     "crates/hanzo-container",
+    "crates/git-worker",
 ]
 
 [profile.release]
