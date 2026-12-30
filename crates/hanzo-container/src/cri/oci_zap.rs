@@ -875,11 +875,12 @@ fn write_var_field(buf: &mut Vec<u8>, root_pos: usize, field_offset: usize, byte
 
 #[inline]
 fn finish_zap_header(buf: &mut [u8], flags: u16, root_offset: usize) {
+    let total_len = buf.len() as u32;
     buf[0..4].copy_from_slice(&ZAP_MAGIC);
     buf[4..6].copy_from_slice(&ZAP_VERSION_2.to_le_bytes());
     buf[6..8].copy_from_slice(&flags.to_le_bytes());
     buf[8..12].copy_from_slice(&(root_offset as u32).to_le_bytes());
-    buf[12..16].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&total_len.to_le_bytes());
 }
 
 /// Encode `MsgTypeOpRequest (0x82)` byte-identically to `zapserver/wire.go::BuildOpRequestBytes`.
