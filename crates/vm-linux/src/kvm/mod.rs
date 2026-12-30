@@ -88,6 +88,8 @@ pub struct VmCreateConfig {
     pub balloon: Option<balloon::BalloonConfig>,
     /// Pin each vCPU thread to a distinct allowed host CPU.
     pub pin_cpus: bool,
+    /// Keep guest memory in RAM: the host never swaps it.
+    pub lock_memory: bool,
 }
 
 /// Default Linux `page_reporting.page_reporting_order` when virtio-balloon free-page
@@ -103,6 +105,19 @@ const BALLOON_PAGE_REPORTING_ORDER: u32 = 2;
 /// `khugepaged` never re-collapses reclaimed holes back into 2 MiB THPs.
 fn should_hint_hugepages(hint_hugepages: bool, balloon: Option<&balloon::BalloonConfig>) -> bool {
     hint_hugepages && !balloon.is_some_and(|b| b.free_page_reporting)
+}
+
+/// Lock a guest RAM mapping so that each page stays in RAM from its first touch. Pages the
+/// guest never touches take no memory.
+fn lock_on_fault(addr: *mut u8, len: usize) -> Result<(), VzError> {
+    let rc = unsafe { libc::mlock2(addr as *const libc::c_void, len, libc::MLOCK_ONFAULT) };
+    if rc != 0 {
+        return Err(VzError::new(format!(
+            "cannot lock {len} bytes of guest memory (check RLIMIT_MEMLOCK): {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 /// Append fine-grained `page_reporting.page_reporting_order` when balloon free-page
@@ -168,6 +183,7 @@ impl KvmVm {
             nested_virt: snap_cfg.nested_virt,
             balloon: snap_cfg.balloon,
             pin_cpus: false,
+            lock_memory: false,
         }
     }
 
@@ -298,6 +314,9 @@ impl KvmVm {
             };
             unsafe {
                 let _ = libc::madvise(host_addr as *mut libc::c_void, region.len() as usize, advice);
+            }
+            if config.lock_memory {
+                lock_on_fault(host_addr, region.len() as usize)?;
             }
             let mem_region = kvm_bindings::kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -839,6 +858,7 @@ mod tests {
             nested_virt: false,
             balloon: Some(balloon),
             pin_cpus: false,
+            lock_memory: false,
         };
 
         let dir =
@@ -880,6 +900,26 @@ mod tests {
 
         drop(dst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_memory_is_resident_only_once_touched() {
+        use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
+        let len = 1024 * 1024;
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), len)]).unwrap();
+        let base = mem.get_host_address(GuestAddress(0)).unwrap();
+        lock_on_fault(base, len).unwrap();
+        mem.write_obj(1u8, GuestAddress(0)).unwrap();
+
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let head = format!("{:x}-", base as usize);
+        let region = smaps.split_once(&format!("\n{head}")).unwrap().1;
+        let field = |name: &str| {
+            let line = region.lines().find(|l| l.starts_with(name)).unwrap();
+            line[name.len()..].trim().to_string()
+        };
+        assert!(field("VmFlags:").split(' ').any(|f| f == "lo"));
+        assert_ne!(field("Rss:"), "1024 kB");
     }
 
     #[test]

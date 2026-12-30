@@ -35,6 +35,7 @@ pub(crate) struct ConfigData {
     pub nested_virt: bool,
     pub balloon: Option<VirtioMemoryBalloonDevice>,
     pub pin_cpus: bool,
+    pub lock_memory: bool,
 }
 
 pub struct VirtualMachineConfiguration {
@@ -65,6 +66,7 @@ impl VirtualMachineConfiguration {
                 nested_virt: false,
                 balloon: None,
                 pin_cpus: false,
+                lock_memory: false,
             }),
         }
     }
@@ -72,6 +74,11 @@ impl VirtualMachineConfiguration {
     /// Pin each vCPU thread to a distinct allowed host CPU.
     pub fn set_pin_cpus(&self, enabled: bool) {
         self.inner.borrow_mut().pin_cpus = enabled;
+    }
+
+    /// Keep guest memory in RAM: the host never swaps it.
+    pub fn set_lock_memory(&self, enabled: bool) {
+        self.inner.borrow_mut().lock_memory = enabled;
     }
 
     /// Expose hardware virtualization to the guest (x86_64).

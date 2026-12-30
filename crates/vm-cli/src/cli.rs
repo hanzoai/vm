@@ -19,6 +19,10 @@ pub(crate) struct VmArgs {
     #[arg(long = "pin-cpus")]
     pub pin_cpus: bool,
 
+    /// Keep guest memory in RAM: the host never swaps it (Linux KVM)
+    #[arg(long = "lock-memory")]
+    pub lock_memory: bool,
+
     /// Memory size (e.g. 8GiB, 4096MiB, or plain MiB integer 4096)
     #[arg(long, value_parser = parse_size_mb)]
     pub memory: Option<u64>,

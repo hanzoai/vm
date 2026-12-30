@@ -68,6 +68,7 @@ impl VirtualMachine {
                 free_page_reporting: b.free_page_reporting(),
             }),
             pin_cpus: inner.pin_cpus,
+            lock_memory: inner.lock_memory,
         };
 
         VirtualMachine {

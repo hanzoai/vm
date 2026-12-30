@@ -62,6 +62,7 @@ pub(crate) struct Plan {
     pub cpus: usize,
     pub nested_virt: bool,
     pub pin_cpus: bool,
+    pub lock_memory: bool,
     pub memory: u64,
     pub balloon: Option<BalloonConfig>,
     pub disk_size: u64,
@@ -161,6 +162,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
     let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
     let pin_cpus = vm.pin_cpus || cfg.pin_cpus.unwrap_or(false);
+    let lock_memory = vm.lock_memory || cfg.lock_memory.unwrap_or(false);
     let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
     let balloon = Some(BalloonConfig::default());
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
@@ -351,6 +353,7 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         cpus,
         nested_virt,
         pin_cpus,
+        lock_memory,
         memory,
         balloon,
         disk_size,
@@ -725,6 +728,7 @@ pub(crate) fn build_sandbox(
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
         .pin_cpus(prepared.pin_cpus)
+        .lock_memory(prepared.lock_memory)
         .memory_mb(prepared.memory)
         .balloon_config(prepared.balloon.clone())
         .console(console)
@@ -1833,6 +1837,7 @@ mod tests {
         };
         assert!(plan(&vm_nested, &Config::default(), None).unwrap().nested_virt);
         assert!(!p.pin_cpus);
+        assert!(!p.lock_memory);
 
         let parsed_pin = crate::cli::Cli::try_parse_from([
             "hanzo-vm",
@@ -1842,12 +1847,15 @@ mod tests {
             "--rootfs",
             root.to_str().unwrap(),
             "--pin-cpus",
+            "--lock-memory",
         ])
         .unwrap();
         let crate::cli::Commands::Run { vm: vm_pin, .. } = parsed_pin.command else {
             panic!("expected Run");
         };
-        assert!(plan(&vm_pin, &Config::default(), None).unwrap().pin_cpus);
+        let pinned = plan(&vm_pin, &Config::default(), None).unwrap();
+        assert!(pinned.pin_cpus);
+        assert!(pinned.lock_memory);
 
         let prepared = prepare_vm_with_persist(p, true, None).unwrap();
         assert_eq!(prepared.work_rootfs, root.to_str().unwrap());

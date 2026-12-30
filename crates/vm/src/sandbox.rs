@@ -221,6 +221,7 @@ pub struct VmConfigBuilder {
     cpus: usize,
     nested_virt: bool,
     pin_cpus: bool,
+    lock_memory: bool,
     memory_mb: u64,
     balloon: Option<BalloonConfig>,
     console: bool,
@@ -248,6 +249,7 @@ impl VmConfigBuilder {
             cpus: 2,
             nested_virt: false,
             pin_cpus: false,
+            lock_memory: false,
             memory_mb: 2048,
             balloon: Some(BalloonConfig::default()),
             console: true,
@@ -317,6 +319,12 @@ impl VmConfigBuilder {
     /// Pin each vCPU thread to a distinct allowed host CPU (Linux KVM).
     pub fn pin_cpus(mut self, enabled: bool) -> Self {
         self.pin_cpus = enabled;
+        self
+    }
+
+    /// Keep guest memory in RAM: the host never swaps it (Linux KVM).
+    pub fn lock_memory(mut self, enabled: bool) -> Self {
+        self.lock_memory = enabled;
         self
     }
 
@@ -478,6 +486,10 @@ impl VmConfigBuilder {
         #[cfg(target_os = "linux")]
         if self.pin_cpus {
             config.set_pin_cpus(true);
+        }
+        #[cfg(target_os = "linux")]
+        if self.lock_memory {
+            config.set_lock_memory(true);
         }
 
         // No console named on the cmdline means no serial port needed:

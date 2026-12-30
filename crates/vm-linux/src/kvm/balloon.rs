@@ -29,6 +29,9 @@ const INFLATE_QUEUE: u16 = 0;
 const DEFLATE_QUEUE: u16 = 1;
 const REPORTING_QUEUE: u16 = 2;
 
+/// `MADV_DONTNEED` for locked memory (`mman-common.h`); the `libc` crate does not name it.
+const MADV_DONTNEED_LOCKED: libc::c_int = 24;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BalloonConfig {
     pub size_bytes: u64,
@@ -119,9 +122,11 @@ impl BalloonBackend {
         if !(hva as usize).is_multiple_of(page_size as usize) {
             return 0;
         }
-        let rc =
-            unsafe { libc::madvise(hva as *mut libc::c_void, aligned_len, libc::MADV_DONTNEED) };
-        if rc == 0 {
+        // `MADV_DONTNEED` refuses locked memory; `MADV_DONTNEED_LOCKED` takes both kinds, from
+        // Linux 5.18. An older kernel refuses it and still frees unlocked memory.
+        let advise =
+            |advice| unsafe { libc::madvise(hva as *mut libc::c_void, aligned_len, advice) == 0 };
+        if advise(MADV_DONTNEED_LOCKED) || advise(libc::MADV_DONTNEED) {
             aligned_len as u64
         } else {
             0
@@ -380,6 +385,25 @@ mod tests {
             .unwrap();
         assert_eq!(check, [0u8; 64]);
         mem.read_slice(&mut check, GuestAddress(512 * 1024))
+            .unwrap();
+        assert_eq!(check, [0u8; 64]);
+    }
+
+    #[test]
+    fn free_page_reporting_reclaims_locked_guest_pages() {
+        let mem = test_mem(1024 * 1024);
+        let base = mem.get_host_address(GuestAddress(0)).unwrap();
+        crate::kvm::lock_on_fault(base, 1024 * 1024).unwrap();
+        let b = BalloonBackend::new(BalloonConfig::default());
+        mem.write_slice(&[0x5Au8; 65536], GuestAddress(256 * 1024))
+            .unwrap();
+        write_desc(&mem, 0x1000, 0, 256 * 1024, 65536, 0, 0);
+
+        b.process_reporting_chain(&mem, 0x1000, 0, 16);
+
+        assert_eq!(b.stats().reported_bytes, 65536);
+        let mut check = [0xFFu8; 64];
+        mem.read_slice(&mut check, GuestAddress(256 * 1024))
             .unwrap();
         assert_eq!(check, [0u8; 64]);
     }
