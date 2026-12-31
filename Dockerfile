@@ -16,9 +16,10 @@ ENV RUSTC_WRAPPER="" \
     CARGO_BUILD_RUSTC_WRAPPER="" \
     CARGO_INCREMENTAL=0
 
-RUN cargo build --release --locked -p hanzo-container -p hanzo-vm && \
+RUN cargo build --profile runtime --locked -p hanzo-container && \
+    cargo build --release --locked -p hanzo-vm && \
     mkdir -p /out/bin && \
-    cp target/release/hanzo-container target/release/hanzo-vm /out/bin/
+    cp target/runtime/hanzo-container target/release/hanzo-vm /out/bin/
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/hanzoai/vm" \

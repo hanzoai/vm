@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,14 +19,16 @@ use base64::Engine as _;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use hanzo_container::cri::oci::{current_oci_arch, parse_image_ref};
+use hanzo_container::runtime::GuestProcessHandle;
 use hanzo_container::{
     bind_unix_socket, format_zap_unix_address, load_pq_tls_server_config, serve_zap_unix_listener,
     CniManager, CriAuthConfig, CriContainerConfig, CriContainerFilter, CriContainerMetadata,
     CriContainerState, CriImageFilter, CriImageSpec, CriKeyValue, CriLinuxContainerConfig,
     CriLinuxPodSandboxConfig, CriLinuxResources, CriMount, CriPodSandboxConfig,
-    CriPodSandboxFilter, CriPodSandboxMetadata, CriPodSandboxState, CriService, OciSpec, RpcCode,
-    RuntimeConfig, RuntimeManager, TaskRpcRequest, TaskRpcResult, TaskService, VmAssets,
-    ZapOpcode, ZapUnixClient, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, RUNTIME_TYPE,
+    CriPodSandboxFilter, CriPodSandboxMetadata, CriPodSandboxState, CriService, MicroVmInstance,
+    OciSpec, ProcessPlan, RpcCode, RuntimeConfig, RuntimeManager, SandboxHypervisor, StdioSpec,
+    TaskRpcRequest, TaskRpcResult, TaskService, VmAssets, VmPlan, ZapOpcode,
+    ZapUnixClient, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, RUNTIME_TYPE,
 };
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use rustls::{ServerConnection, StreamOwned};
@@ -1352,4 +1356,275 @@ fn slow_pull_image_never_blocks_concurrent_or_multiplexed_cri_rpcs() {
     );
     drop(setup_client);
     server.join().unwrap();
+}
+
+/// A backend whose next signal or status read panics, or whose processes have gone.
+#[derive(Default)]
+struct Faults {
+    signal: AtomicBool,
+    status: AtomicBool,
+    gone: AtomicBool,
+}
+
+struct Faulty(Arc<Faults>);
+
+struct Task {
+    faults: Arc<Faults>,
+    signalled: AtomicBool,
+}
+
+impl GuestProcessHandle for Task {
+    fn pid(&self) -> u32 {
+        4000
+    }
+
+    fn send_signal(&self, _signal: u32) -> anyhow::Result<()> {
+        assert!(!self.faults.signal.swap(false, SeqCst), "signal fault");
+        self.signalled.store(true, SeqCst);
+        Ok(())
+    }
+
+    fn resize_pty(&self, _rows: u16, _cols: u16) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn close_stdin(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn try_exit_status(&self) -> Option<(u32, u64)> {
+        assert!(!self.faults.status.swap(false, SeqCst), "status fault");
+        (self.signalled.load(SeqCst) || self.faults.gone.load(SeqCst)).then_some((143, 1))
+    }
+}
+
+impl MicroVmInstance for Faulty {
+    fn start(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn wait_ready(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn pause(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn resume(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn snapshot(&self, _dir: &Path) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn stop(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn spawn_process(
+        &self,
+        _process: &ProcessPlan,
+        _stdio: &StdioSpec,
+    ) -> anyhow::Result<Arc<dyn GuestProcessHandle>> {
+        Ok(Arc::new(Task {
+            faults: Arc::clone(&self.0),
+            signalled: AtomicBool::new(false),
+        }))
+    }
+}
+
+impl SandboxHypervisor for Faulty {
+    fn create_vm(
+        &self,
+        _plan: &VmPlan,
+        _assets: &VmAssets,
+        _restore_snapshot_dir: Option<&Path>,
+    ) -> anyhow::Result<Arc<dyn MicroVmInstance>> {
+        Ok(Arc::new(Faulty(Arc::clone(&self.0))))
+    }
+}
+
+/// A served runtime on the faulty backend, with one running container.
+struct Node {
+    _tmp: tempfile::TempDir,
+    faults: Arc<Faults>,
+    svc: Arc<TaskService>,
+    client: ZapUnixClient,
+    server: std::thread::JoinHandle<()>,
+    container: String,
+}
+
+impl Node {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let faults = Arc::new(Faults::default());
+        let config = RuntimeConfig {
+            assets: VmAssets {
+                kernel_path: tmp.path().join("sim-Image"),
+                rootfs_image_path: tmp.path().join("sim-rootfs.ext4"),
+                initrd_path: None,
+                nbd_uri: None,
+                verbose_console: false,
+            },
+            digest_cache_path: None,
+            ..Default::default()
+        };
+        let runtime = Arc::new(RuntimeManager::new(
+            config,
+            Arc::new(Faulty(Arc::clone(&faults))),
+        ));
+        let svc = Arc::new(TaskService::with_state_dir(
+            runtime,
+            tmp.path().to_path_buf(),
+        ));
+        let sock = tmp.path().join("fault.sock");
+        let listener = bind_unix_socket(&sock).unwrap();
+        let server_svc = Arc::clone(&svc);
+        let server =
+            std::thread::spawn(move || serve_zap_unix_listener(listener, server_svc).unwrap());
+        let mut client =
+            ZapUnixClient::connect_address(&format_zap_unix_address(&sock)).unwrap();
+        client.set_timeout(Duration::from_secs(10)).unwrap();
+
+        let sandbox = client
+            .call(&TaskRpcRequest::CriRunPodSandbox {
+                config: CriPodSandboxConfig {
+                    metadata: CriPodSandboxMetadata {
+                        name: "fault".into(),
+                        uid: "uid-fault".into(),
+                        namespace: "default".into(),
+                        attempt: 0,
+                    },
+                    ..Default::default()
+                },
+                runtime_handler: RUNTIME_TYPE.into(),
+            })
+            .unwrap();
+        let pod_sandbox_id = match sandbox.result {
+            Some(TaskRpcResult::CriRunPodSandbox(r)) => r.pod_sandbox_id,
+            other => panic!("unexpected CriRunPodSandbox result: {other:?}"),
+        };
+        let pulled = client
+            .call(&TaskRpcRequest::CriPullImage {
+                image: CriImageSpec {
+                    image: "oci-local://fault:1".into(),
+                    ..Default::default()
+                },
+                auth: None,
+                sandbox_config: None,
+            })
+            .unwrap();
+        assert_eq!(pulled.code, RpcCode::Ok, "{:?}", pulled.error);
+        let created = client
+            .call(&TaskRpcRequest::CriCreateContainer {
+                pod_sandbox_id,
+                config: CriContainerConfig {
+                    metadata: CriContainerMetadata {
+                        name: "app".into(),
+                        attempt: 0,
+                    },
+                    image: CriImageSpec {
+                        image: "fault:1".into(),
+                        ..Default::default()
+                    },
+                    command: vec!["/bin/sh".into()],
+                    ..Default::default()
+                },
+                sandbox_config: None,
+            })
+            .unwrap();
+        let container = match created.result {
+            Some(TaskRpcResult::CriCreateContainer(c)) => c.container_id,
+            other => panic!("unexpected CriCreateContainer result: {other:?}"),
+        };
+        let started = client
+            .call(&TaskRpcRequest::CriStartContainer {
+                container_id: container.clone(),
+            })
+            .unwrap();
+        assert_eq!(started.code, RpcCode::Ok, "{:?}", started.error);
+
+        Self {
+            _tmp: tmp,
+            faults,
+            svc,
+            client,
+            server,
+            container,
+        }
+    }
+
+    fn stop(&mut self) -> RpcCode {
+        let request = TaskRpcRequest::CriStopContainer {
+            container_id: self.container.clone(),
+            timeout: 1,
+        };
+        self.client.call(&request).unwrap().code
+    }
+
+    fn status(&mut self) -> (RpcCode, Option<(CriContainerState, i32)>) {
+        let request = TaskRpcRequest::CriContainerStatus {
+            container_id: self.container.clone(),
+            verbose: false,
+        };
+        let response = self.client.call(&request).unwrap();
+        let state = match response.result {
+            Some(TaskRpcResult::CriContainerStatus(s)) => {
+                Some((s.status.state, s.status.exit_code))
+            }
+            _ => None,
+        };
+        (response.code, state)
+    }
+
+    fn shutdown(mut self) {
+        let request = TaskRpcRequest::Shutdown {
+            id: "fault".into(),
+            now: true,
+        };
+        assert_eq!(self.client.call(&request).unwrap().code, RpcCode::Ok);
+        self.server.join().unwrap();
+    }
+}
+
+#[test]
+fn zap_cri_panic_fails_only_its_own_request() {
+    let mut node = Node::start();
+
+    // On a dispatch worker.
+    node.faults.signal.store(true, SeqCst);
+    assert_eq!(node.stop(), RpcCode::Internal);
+    assert_eq!(node.stop(), RpcCode::Ok);
+
+    // On the connection's own thread, while the task table is locked.
+    node.faults.status.store(true, SeqCst);
+    assert_eq!(node.status().0, RpcCode::Internal);
+    assert_eq!(
+        node.status(),
+        (RpcCode::Ok, Some((CriContainerState::ContainerExited, 143)))
+    );
+    node.shutdown();
+}
+
+#[test]
+fn zap_cri_stop_of_an_exited_container_succeeds() {
+    let mut node = Node::start();
+    node.faults.gone.store(true, SeqCst);
+    assert_eq!(node.stop(), RpcCode::Ok);
+    assert_eq!(
+        node.status(),
+        (RpcCode::Ok, Some((CriContainerState::ContainerExited, 143)))
+    );
+    node.shutdown();
+}
+
+#[test]
+fn zap_cri_stop_succeeds_without_its_bundle() {
+    let mut node = Node::start();
+    let bundle = node.svc.cri().container_bundle_dir(&node.container).unwrap();
+    fs::remove_dir_all(bundle).unwrap();
+    assert_eq!(node.stop(), RpcCode::Ok);
+    node.shutdown();
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `hanzo-container`: a request that panics answers an error and the runtime keeps
+  serving. It builds with `cargo build --profile runtime`, into `target/runtime/`.
+
 - `hanzo-container`: a sandbox's CNI attachment is recorded in `/var/lib/cni/hanzo`
   before `ADD`. A starting runtime kills what still runs in the netns of a gone
   owner and runs `DEL` for it, so its address returns to the pool. It does so beside

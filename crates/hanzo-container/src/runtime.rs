@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::Held;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use vm::Sandbox;
@@ -426,7 +427,7 @@ impl GuestProcessHandle for NativeGuestProcess {
     #[cfg(target_os = "linux")]
     fn reopen_container_log(&self) -> Result<()> {
         ensure!(
-            matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Running),
+            matches!(*self.exit_state.0.held(), GuestExit::Running),
             "process not running"
         );
         self.rotation.as_ref().context("no CRI writer")?.reopen()
@@ -437,8 +438,8 @@ impl GuestProcessHandle for NativeGuestProcess {
     }
 
     fn send_signal(&self, signal: u32) -> Result<()> {
-        let guard = self.writer.lock().unwrap();
-        match *self.exit_state.0.lock().unwrap() {
+        let guard = self.writer.held();
+        match *self.exit_state.0.held() {
             GuestExit::Exited(..) => return Ok(()),
             GuestExit::Lost => bail!("guest process exit unconfirmed"),
             GuestExit::Running => {}
@@ -450,7 +451,7 @@ impl GuestProcessHandle for NativeGuestProcess {
     }
 
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()> {
-        let guard = self.writer.lock().unwrap();
+        let guard = self.writer.held();
         if let Some(mut stream) = guard.as_deref() {
             let payload = frame::resize_payload(rows, cols);
             frame::write_frame(&mut stream, frame::RESIZE, &payload)
@@ -460,7 +461,7 @@ impl GuestProcessHandle for NativeGuestProcess {
     }
 
     fn close_stdin(&self) -> Result<()> {
-        let guard = self.writer.lock().unwrap();
+        let guard = self.writer.held();
         if let Some(mut stream) = guard.as_deref() {
             let _ = frame::write_frame(&mut stream, frame::STDIN, &[]);
         }
@@ -468,19 +469,19 @@ impl GuestProcessHandle for NativeGuestProcess {
     }
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
-        self.exit_state.0.lock().unwrap().status()
+        self.exit_state.0.held().status()
     }
 
     fn exit_lost(&self) -> bool {
-        matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Lost)
+        matches!(*self.exit_state.0.held(), GuestExit::Lost)
     }
 
     fn wait_exit_for(&self, budget: Duration) -> Option<(u32, u64)> {
         let (lock, cvar) = &*self.exit_state;
-        let guard = lock.lock().unwrap();
+        let guard = lock.held();
         let (guard, _) = cvar
             .wait_timeout_while(guard, budget, |st| matches!(st, GuestExit::Running))
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.status()
     }
 }
@@ -554,7 +555,7 @@ impl NativeGuestProcess {
         // share the socket so no fallible fd clone follows guest launch.
         let handoff = Arc::new(Mutex::new(None::<Arc<TcpStream>>));
         let receiver = Arc::clone(&handoff);
-        let mut slot = handoff.lock().unwrap();
+        let mut slot = handoff.held();
         let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
         let stdout_path = stdio.stdout.clone();
@@ -563,7 +564,7 @@ impl NativeGuestProcess {
         std::thread::Builder::new()
             .name(format!("hc-exec-{pid}"))
             .spawn(move || {
-                let Some(stream) = receiver.lock().unwrap().take() else {
+                let Some(stream) = receiver.held().take() else {
                     return;
                 };
                 let mut reader = BufReader::with_capacity(16 * 1024, stream.as_ref());
@@ -624,7 +625,7 @@ impl NativeGuestProcess {
                 drop(stdout_file);
                 drop(stderr_file);
                 let (lock, cvar) = &*exit_state_bg;
-                *lock.lock().unwrap() = exit;
+                *lock.held() = exit;
                 cvar.notify_all();
             })?;
 
@@ -758,10 +759,10 @@ impl GuestProcessHandle for SimulatedProcess {
     }
 
     fn send_signal(&self, signal: u32) -> Result<()> {
-        self.signals.lock().unwrap().push(signal);
+        self.signals.held().push(signal);
         // Fatal signals transition process to stopped with standard 128+sig exit code.
         if matches!(signal, 2 | 9 | 15) {
-            let mut ex = self.exit_status.lock().unwrap();
+            let mut ex = self.exit_status.held();
             if ex.is_none() {
                 *ex = Some((128 + signal, now_unix_ns()));
             }
@@ -770,23 +771,23 @@ impl GuestProcessHandle for SimulatedProcess {
     }
 
     fn resize_pty(&self, rows: u16, cols: u16) -> Result<()> {
-        *self.pty_size.lock().unwrap() = (rows, cols);
+        *self.pty_size.held() = (rows, cols);
         Ok(())
     }
 
     fn close_stdin(&self) -> Result<()> {
-        *self.stdin_closed.lock().unwrap() = true;
+        *self.stdin_closed.held() = true;
         Ok(())
     }
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
-        *self.exit_status.lock().unwrap()
+        *self.exit_status.held()
     }
 }
 
 impl MicroVmInstance for SimulatedVmInstance {
     fn start(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         ensure!(
             matches!(*st, SandboxState::Created | SandboxState::Checkpointed),
             "cannot start sandbox VM from state {:?}",
@@ -797,7 +798,7 @@ impl MicroVmInstance for SimulatedVmInstance {
     }
 
     fn wait_ready(&self) -> Result<()> {
-        let st = *self.state.lock().unwrap();
+        let st = *self.state.held();
         ensure!(
             st == SandboxState::Running,
             "sandbox VM is not running (state={:?})",
@@ -807,7 +808,7 @@ impl MicroVmInstance for SimulatedVmInstance {
     }
 
     fn pause(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         ensure!(
             *st == SandboxState::Running,
             "cannot pause sandbox VM from state {:?}",
@@ -818,7 +819,7 @@ impl MicroVmInstance for SimulatedVmInstance {
     }
 
     fn resume(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         ensure!(
             *st == SandboxState::Paused,
             "cannot resume sandbox VM from state {:?}",
@@ -842,7 +843,7 @@ impl MicroVmInstance for SimulatedVmInstance {
     }
 
     fn stop(&self) -> Result<()> {
-        *self.state.lock().unwrap() = SandboxState::Stopped;
+        *self.state.held() = SandboxState::Stopped;
         Ok(())
     }
 
@@ -861,7 +862,7 @@ impl MicroVmInstance for SimulatedVmInstance {
         process: &ProcessPlan,
         stdio: &StdioSpec,
     ) -> Result<Arc<dyn GuestProcessHandle>> {
-        let st = *self.state.lock().unwrap();
+        let st = *self.state.held();
         ensure!(
             st == SandboxState::Running,
             "cannot spawn process when sandbox VM is in state {:?}",
@@ -1050,9 +1051,7 @@ impl<'a> StartGuard<'a> {
 impl Drop for StartGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.starting.remove(&key);
-            }
+            self.inner.held().starting.remove(&key);
         }
     }
 }
@@ -1071,9 +1070,7 @@ impl<'a> CheckpointGuard<'a> {
 impl Drop for CheckpointGuard<'_> {
     fn drop(&mut self) {
         if let Some(sb_id) = self.sandbox_id.take() {
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.checkpointing.remove(&sb_id);
-            }
+            self.inner.held().checkpointing.remove(&sb_id);
         }
     }
 }
@@ -1141,26 +1138,26 @@ impl RuntimeManager {
     }
 
     pub(crate) fn admit(&self) -> Result<Arc<()>> {
-        self.inner.lock().unwrap().admit()
+        self.inner.held().admit()
     }
 
     /// Cleanup that cannot be retried through a retained CRI record requires
     /// reconciliation even if the task table is now empty.
     pub(crate) fn cleanup_failed(&self) {
-        self.inner.lock().unwrap().interrupted_tasks = true;
+        self.inner.held().interrupted_tasks = true;
     }
 
     /// Clearing the task table on forced shutdown does not prove that orphan
     /// processes, mounts, or network attachments have gone away.
     pub(crate) fn clean_shutdown(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.held();
         inner.shutdown_requested && !inner.interrupted_tasks
     }
 
     /// Register a one-shot callback invoked immediately when [`Self::shutdown`] completes.
     /// Used by blocking ZAP listeners to wake up cleanly with zero idle polling.
     pub(crate) fn on_shutdown(&self, waker: impl FnOnce() + Send + 'static) {
-        let mut wakers = self.shutdown_wakers.lock().unwrap();
+        let mut wakers = self.shutdown_wakers.held();
         if self.shutdown.load(Ordering::Acquire) {
             drop(wakers);
             waker();
@@ -1182,7 +1179,7 @@ impl RuntimeManager {
             ContainerRole::Sandbox => {
                 // Retain ownership through measurement and out-of-lock VM creation.
                 let _creating = {
-                    let inner = self.inner.lock().unwrap();
+                    let inner = self.inner.held();
                     let active = inner.admit()?;
                     ensure!(
                         !inner.containers.contains_key(&params.id),
@@ -1252,7 +1249,7 @@ impl RuntimeManager {
                 let sandbox_id = plan.sandbox_id.clone();
                 let process_plan = plan.process.clone();
 
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.held();
                 // Shutdown can release the listener while the VM is being built.
                 if inner.shutdown_requested
                     || inner.containers.contains_key(&params.id)
@@ -1315,7 +1312,7 @@ impl RuntimeManager {
                 );
             }
             ContainerRole::Workload => {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.held();
                 ensure!(
                     !inner.containers.contains_key(&params.id),
                     "container '{}' already exists",
@@ -1384,7 +1381,7 @@ impl RuntimeManager {
         ensure!(deadline.is_none() || !exec_id.is_empty(), "deadline requires exec");
         let start_key = (id.to_string(), exec_id.to_string());
         let (role, sandbox_id, vm, plan, stdio) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.held();
             ensure!(
                 !inner.starting.contains(&start_key),
                 "process '{}' (exec='{}') is already starting",
@@ -1505,7 +1502,7 @@ impl RuntimeManager {
         };
         let pid = handle.pid();
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         inner.starting.remove(&start_key);
         start_guard.disarm();
 
@@ -1553,7 +1550,7 @@ impl RuntimeManager {
 
     /// Query state of a container or exec process.
     pub fn state(&self, id: &str, exec_id: &str) -> Result<TaskState> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let sandbox_id = inner
             .containers
             .get(id)
@@ -1603,7 +1600,7 @@ impl RuntimeManager {
 
     /// List all PIDs belonging to a container (main process + exec processes).
     pub fn pids(&self, id: &str) -> Result<Vec<ProcessInfo>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let ctr = inner
             .containers
             .get_mut(id)
@@ -1630,7 +1627,7 @@ impl RuntimeManager {
     /// Pause the sandbox microVM vCPUs and mark attached running containers PAUSED.
     pub fn pause(&self, id: &str) -> Result<()> {
         let (sandbox_id, vm) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.held();
             let sandbox_id = inner
                 .containers
                 .get(id)
@@ -1652,7 +1649,7 @@ impl RuntimeManager {
 
         vm.pause()?;
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let attached = {
             let sb = inner
                 .sandboxes
@@ -1680,7 +1677,7 @@ impl RuntimeManager {
     /// Resume a paused sandbox microVM and restore attached containers to RUNNING.
     pub fn resume(&self, id: &str) -> Result<()> {
         let (sandbox_id, vm) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.held();
             let sandbox_id = inner
                 .containers
                 .get(id)
@@ -1702,7 +1699,7 @@ impl RuntimeManager {
 
         vm.resume()?;
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let attached = {
             let sb = inner
                 .sandboxes
@@ -1731,8 +1728,7 @@ impl RuntimeManager {
         // Clone only the main handle. Never block the inventory on filesystem I/O.
         let handle = self
             .inner
-            .lock()
-            .unwrap()
+            .held()
             .containers
             .get(id)
             .and_then(|ctr| ctr.main_process.handle.clone())
@@ -1743,7 +1739,7 @@ impl RuntimeManager {
     /// Forward a POSIX signal to a container process or exec process (or all processes in container).
     pub fn kill(&self, id: &str, exec_id: &str, signal: u32, all: bool) -> Result<()> {
         let (primary_handle, extra_handles) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.held();
             let ctr = inner
                 .containers
                 .get(id)
@@ -1773,7 +1769,7 @@ impl RuntimeManager {
             delivered = delivered.and(handle.send_signal(signal));
         }
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         if let Some(ctr) = inner.containers.get_mut(id) {
             if !exec_id.is_empty() {
                 if let Some(proc) = ctr.execs.get_mut(exec_id) {
@@ -1797,7 +1793,7 @@ impl RuntimeManager {
         ensure!(!params.exec_id.is_empty(), "exec_id must not be empty");
         ensure!(!params.args.is_empty(), "exec args must not be empty");
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let ctr = inner
             .containers
             .get_mut(&params.container_id)
@@ -1845,7 +1841,7 @@ impl RuntimeManager {
         let cols = u16::try_from(width.clamp(1, u16::MAX as u32)).unwrap_or(80);
         let rows = u16::try_from(height.clamp(1, u16::MAX as u32)).unwrap_or(24);
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let ctr = inner
             .containers
             .get_mut(id)
@@ -1868,7 +1864,7 @@ impl RuntimeManager {
 
     /// Close the stdin I/O stream of a container or exec process.
     pub fn close_io(&self, id: &str, exec_id: &str, stdin: bool) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let ctr = inner
             .containers
             .get_mut(id)
@@ -1891,7 +1887,7 @@ impl RuntimeManager {
 
     /// Update resource bounds for a sandbox (validated against HIP-1146 policy maxima).
     pub fn update(&self, params: UpdateResourcesParams) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let sandbox_id = inner
             .containers
             .get(&params.id)
@@ -1929,7 +1925,7 @@ impl RuntimeManager {
     /// Return the exit outcome for a container or exec process.
     pub fn wait(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
         let handle_to_wait = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.held();
             let ctr = inner
                 .containers
                 .get_mut(id)
@@ -1957,7 +1953,7 @@ impl RuntimeManager {
             ensure!(!handle.exit_lost(), "process exit unconfirmed");
         }
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let ctr = inner
             .containers
             .get_mut(id)
@@ -1989,7 +1985,7 @@ impl RuntimeManager {
     pub fn wait_blocking(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
         loop {
             let handle_to_wait = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.held();
                 if inner.shutdown_requested {
                     bail!("runtime is shutting down");
                 }
@@ -2019,7 +2015,7 @@ impl RuntimeManager {
                     let (_guard, _) = self
                         .state_notify
                         .wait_timeout(inner, std::time::Duration::from_millis(250))
-                        .unwrap();
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     continue;
                 }
             };
@@ -2031,18 +2027,18 @@ impl RuntimeManager {
                 ensure!(!handle.exit_lost(), "process exit unconfirmed");
                 // `SimulatedHypervisor::wait_exit` returns `None` immediately when running;
                 // yield briefly on `state_notify` so kill/delete/shutdown wakes us without spinning.
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.held();
                 let (_guard, _) = self
                     .state_notify
                     .wait_timeout(inner, std::time::Duration::from_millis(25))
-                    .unwrap();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
     }
 
     // Snapshot process handles without holding the runtime lock during procfs I/O.
     fn local_roots(&self, id: &str, pid: u32) -> Option<Vec<(u32, u64)>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.held();
         let ctr = inner.containers.get(id)?;
         if ctr.role != ContainerRole::Workload || ctr.main_process.status != TaskStatus::Running {
             return None;
@@ -2077,7 +2073,7 @@ impl RuntimeManager {
 
     /// Collect sandbox & container runtime metrics.
     pub fn stats(&self, id: &str) -> Result<ContainerStats> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.held();
         let ctr = inner
             .containers
             .get(id)
@@ -2126,7 +2122,7 @@ impl RuntimeManager {
     /// Releases `self.inner` before memory snapshot, disk hashing, and manifest I/O.
     pub fn checkpoint(&self, params: CheckpointParams) -> Result<CheckpointReceipt> {
         let (sandbox_id, vm, was_running, cpus, memory_mb, launch_digest, next_gen, next_round, parent_manifest_digest) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.held();
             let sandbox_id = inner
                 .containers
                 .get(&params.id)
@@ -2178,7 +2174,7 @@ impl RuntimeManager {
 
         if was_running {
             vm.pause()?;
-            if let Some(sb) = self.inner.lock().unwrap().sandboxes.get_mut(&sandbox_id) {
+            if let Some(sb) = self.inner.held().sandboxes.get_mut(&sandbox_id) {
                 sb.state = SandboxState::Paused;
             }
         }
@@ -2229,7 +2225,7 @@ impl RuntimeManager {
         let manifest_path = params.checkpoint_dir.join("manifest.sealed.json");
         std::fs::write(&manifest_path, serde_json::to_vec(&envelope)?)?;
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         inner.checkpointing.remove(&sandbox_id);
         ckpt_guard.disarm();
         let sb = inner
@@ -2264,7 +2260,7 @@ impl RuntimeManager {
         let key = resolve_sealing_key(params.sealing_key.as_deref())?;
 
         let (sandbox_id, expected_compat, expected_digest) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.held();
             let sandbox_id = inner
                 .containers
                 .get(&params.id)
@@ -2292,7 +2288,7 @@ impl RuntimeManager {
         )?;
 
         let vm_to_resume = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.held();
             let sb = inner
                 .sandboxes
                 .get(&sandbox_id)
@@ -2311,7 +2307,7 @@ impl RuntimeManager {
             vm.resume()?;
         }
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         let attached = {
             let sb = inner
                 .sandboxes
@@ -2338,7 +2334,7 @@ impl RuntimeManager {
     /// A failed start can release its name only if the runtime still has
     /// the original unstarted task, with no launch in progress.
     pub(crate) fn never_started(&self, id: &str) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.held();
         !inner.starting.contains(&(id.to_owned(), String::new()))
             && inner.containers.get(id).is_some_and(|c| {
                 c.main_process.status == TaskStatus::Created && c.main_process.handle.is_none()
@@ -2347,7 +2343,7 @@ impl RuntimeManager {
 
     // A placeholder with no live handle is removable but has not exited.
     pub(crate) fn ensure_exited(&self, id: &str) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.held();
         inner.ensure_stopped(id)?;
         ensure!(
             inner.containers[id].main_process.status == TaskStatus::Stopped,
@@ -2358,7 +2354,7 @@ impl RuntimeManager {
 
     pub(crate) fn stop_workload(&self, id: &str, grace: Duration) -> Result<TaskState> {
         let handles = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.held();
             let ctr = inner.containers.get(id).context("container not found")?;
             ensure!(ctr.role == ContainerRole::Workload, "not a workload");
             std::iter::once(&ctr.main_process)
@@ -2393,14 +2389,14 @@ impl RuntimeManager {
     /// CRI removal may be retried after a failed DEL. Never free networking
     /// or mounts until both the task and its execs have actually exited.
     pub(crate) fn stop_cri(&self, id: &str, remove: bool) -> Result<()> {
-        if !self.inner.lock().unwrap().containers.contains_key(id) {
+        if !self.inner.held().containers.contains_key(id) {
             return Ok(());
         }
         self.kill(id, "", 9, true)?;
         if remove {
             self.delete(id, "")?;
         } else {
-            self.inner.lock().unwrap().ensure_stopped(id)?;
+            self.inner.held().ensure_stopped(id)?;
         }
         Ok(())
     }
@@ -2408,7 +2404,7 @@ impl RuntimeManager {
     /// Delete a stopped workload container, exec process, or Pod Sandbox (reclaiming VM & netns).
     pub fn delete(&self, id: &str, exec_id: &str) -> Result<ExitOutcome> {
         let (outcome, removed_sb, _teardown) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.held();
 
             if !exec_id.is_empty() {
                 ensure!(
@@ -2493,7 +2489,7 @@ impl RuntimeManager {
     /// Request runtime daemon shutdown (refused unless `now == true` or all containers are deleted).
     pub fn shutdown(&self, now: bool) -> Result<()> {
         let vms_to_stop: Vec<Arc<dyn MicroVmInstance>> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.held();
             let busy = !inner.containers.is_empty()
                 || !inner.starting.is_empty()
                 || !inner.checkpointing.is_empty()
@@ -2521,7 +2517,7 @@ impl RuntimeManager {
         for vm in vms_to_stop {
             let _ = vm.stop();
         }
-        let wakers: Vec<_> = self.shutdown_wakers.lock().unwrap().drain(..).collect();
+        let wakers: Vec<_> = self.shutdown_wakers.held().drain(..).collect();
         for waker in wakers {
             waker();
         }

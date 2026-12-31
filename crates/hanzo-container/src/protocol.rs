@@ -34,11 +34,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::Held;
 use anyhow::{bail, ensure, Context, Result};
 use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::pem::PemObject;
@@ -726,13 +728,15 @@ impl TaskService {
     }
 
     fn dispatch_with_cancel(&self, req: TaskRpcRequest, cancel: &AtomicBool) -> TaskRpcResponse {
-        match self.dispatch_inner(req, cancel) {
-            Ok(result) => TaskRpcResponse::ok(result),
-            Err(err) => {
+        match catch_unwind(AssertUnwindSafe(|| self.dispatch_inner(req, cancel))) {
+            Ok(Ok(result)) => TaskRpcResponse::ok(result),
+            Ok(Err(err)) => {
                 let msg = format!("{err:#}");
                 let code = classify_error_code(&msg);
                 TaskRpcResponse::err(code, msg)
             }
+            // The panic hook has already written the message and place to stderr.
+            Err(_) => TaskRpcResponse::err(RpcCode::Internal, "request handler panicked"),
         }
     }
 
@@ -3382,16 +3386,16 @@ impl<S> ListenerTracker<S> {
 
     fn register(&self, stream: S) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.conns.lock().unwrap().insert(id, stream);
+        self.conns.held().insert(id, stream);
         id
     }
 
     fn unregister(&self, id: u64) -> Option<S> {
-        self.conns.lock().unwrap().remove(&id)
+        self.conns.held().remove(&id)
     }
 
     fn drain_all(&self) -> Vec<S> {
-        self.conns.lock().unwrap().drain().map(|(_, s)| s).collect()
+        self.conns.held().drain().map(|(_, s)| s).collect()
     }
 }
 
@@ -3459,7 +3463,7 @@ impl<T: Send + 'static> WorkerPool<T> {
 
     fn submit(&self, item: T) {
         let (lock, cvar) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.held();
         if st.closed {
             return;
         }
@@ -3482,7 +3486,7 @@ impl<T: Send + 'static> WorkerPool<T> {
                 let (lock, cvar) = &*state;
                 loop {
                     let item = {
-                        let mut st = lock.lock().unwrap();
+                        let mut st = lock.held();
                         loop {
                             if let Some(job) = st.queue.pop_front() {
                                 break Some(job);
@@ -3496,7 +3500,7 @@ impl<T: Send + 'static> WorkerPool<T> {
                             }
                             st.idle_workers += 1;
                             let (guard, timeout) =
-                                cvar.wait_timeout(st, WORKER_IDLE_TIMEOUT).unwrap();
+                                cvar.wait_timeout(st, WORKER_IDLE_TIMEOUT).unwrap_or_else(std::sync::PoisonError::into_inner);
                             st = guard;
                             st.idle_workers = st.idle_workers.saturating_sub(1);
                             if timeout.timed_out() && st.queue.is_empty() {
@@ -3515,7 +3519,7 @@ impl<T: Send + 'static> WorkerPool<T> {
                 }
             });
         if spawn_res.is_err() {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.held();
             st.total_workers = st.total_workers.saturating_sub(1);
             if st.total_workers == 0 {
                 cvar.notify_all();
@@ -3525,12 +3529,12 @@ impl<T: Send + 'static> WorkerPool<T> {
 
     fn close_and_join(&self) {
         let (lock, cvar) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.held();
         st.closed = true;
         st.queue.clear();
         cvar.notify_all();
         while st.total_workers > 0 {
-            st = cvar.wait(st).unwrap();
+            st = cvar.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -3599,7 +3603,7 @@ where
             return true;
         }
         if let (Some(id), Some(s)) = (conn_id, held) {
-            tracker.conns.lock().unwrap().insert(id, s);
+            tracker.conns.held().insert(id, s);
         }
         if let Err(e) = write_res {
             tracing::warn!("ZAP write error on {}: {e:#}", transport.as_str());
@@ -3661,7 +3665,7 @@ fn write_encoded_unix_frame(
     tx_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let res = {
-        let mut w = writer.lock().unwrap();
+        let mut w = writer.held();
         let result = w.write_all(tx_buf).and_then(|()| w.flush());
         if result.is_err() {
             // A partial frame makes this stream unusable. Close it before another
@@ -3757,7 +3761,7 @@ fn serve_zap_unix_conn(
             return;
         }
         if let (Some(id), Some(s)) = (conn_id, held) {
-            tracker.conns.lock().unwrap().insert(id, s);
+            tracker.conns.held().insert(id, s);
         }
         if let Err(e) = write_res {
             tracing::warn!("ZAP write error on zap+unix: {e:#}");

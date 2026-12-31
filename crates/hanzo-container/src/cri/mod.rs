@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::Held;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
@@ -166,8 +167,7 @@ impl CriService {
     /// Return the synthesized OCI bundle directory for a tracked container, if present.
     pub fn container_bundle_dir(&self, container_id: &str) -> Option<PathBuf> {
         self.state
-            .lock()
-            .unwrap()
+            .held()
             .containers
             .get(container_id)
             .map(|c| c.bundle_dir.clone())
@@ -219,7 +219,7 @@ impl CriService {
         if verbose {
             let caps = current_capabilities();
             let (sandboxes, containers) = {
-                let st = self.state.lock().unwrap();
+                let st = self.state.held();
                 (st.sandboxes.len(), st.containers.len())
             };
             info.insert("runtime".into(), RUNTIME_TYPE.into());
@@ -358,7 +358,7 @@ impl CriService {
             bundle_dir,
             resolv_conf_path,
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         st.sandboxes.insert(sandbox_id.clone(), record);
         if !pod_uid.is_empty() {
             st.pod_cancels.insert(pod_uid, cancel);
@@ -372,7 +372,7 @@ impl CriService {
     // Kubelet can issue Stop and Remove concurrently. Serialize DEL only for
     // this sandbox, keeping the attachment for the next request on failure.
     fn release_network(&self, slot: &Mutex<Option<CniAttachment>>) -> Result<()> {
-        let mut slot = slot.lock().unwrap();
+        let mut slot = slot.held();
         if let Some(att) = slot.as_ref() {
             self.cni.teardown_sandbox(att)?;
             *slot = None;
@@ -387,7 +387,7 @@ impl CriService {
         );
         let _stopping = self.runtime.admit()?;
         let child_ids: Vec<String> = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.held();
             let Some(sb) = st.sandboxes.get_mut(pod_sandbox_id) else {
                 bail!("sandbox '{pod_sandbox_id}' not found");
             };
@@ -407,7 +407,7 @@ impl CriService {
 
         let now = now_unix_ns();
         let cni_to_teardown = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.held();
             for cid in &child_ids {
                 if let Some(c) = st.containers.get_mut(cid) {
                     if c.state != CriContainerState::ContainerExited {
@@ -435,7 +435,7 @@ impl CriService {
         );
         let _removing = self.runtime.admit()?;
         let (child_ids, sb_bundle, cni_to_teardown) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.held();
             let Some(sb) = st.sandboxes.get_mut(pod_sandbox_id) else {
                 return Ok(TaskRpcResult::Empty);
             };
@@ -461,7 +461,7 @@ impl CriService {
 
         self.release_network(&cni_to_teardown)?;
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         for (cid, _, _) in &child_ids {
             st.forget(cid);
         }
@@ -483,7 +483,7 @@ impl CriService {
             "pod_sandbox_id must not be empty"
         );
         let live_state = self.runtime.state(pod_sandbox_id, "").ok();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         let sb = st
             .sandboxes
             .get_mut(pod_sandbox_id)
@@ -519,7 +519,7 @@ impl CriService {
     }
 
     pub fn list_pod_sandbox(&self, filter: Option<CriPodSandboxFilter>) -> Result<TaskRpcResult> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.held();
         let items = st
             .sandboxes
             .values()
@@ -572,7 +572,7 @@ impl CriService {
             sb_netns_path,
             workload,
         ) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.held();
             let sb = st
                 .sandboxes
                 .get(&pod_sandbox_id)
@@ -750,8 +750,7 @@ impl CriService {
             overlay_dir,
         };
         self.state
-            .lock()
-            .unwrap()
+            .held()
             .containers
             .insert(container_id.clone(), record);
 
@@ -763,7 +762,7 @@ impl CriService {
     pub fn start_container(&self, container_id: &str) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         let workload = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.held();
             let c = st
                 .containers
                 .get(container_id)
@@ -788,13 +787,13 @@ impl CriService {
             workload
         };
         if let Err(err) = self.runtime.start(container_id, "") {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.held();
             if self.runtime.never_started(container_id) {
                 st.release(&workload, container_id);
             }
             return Err(err);
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         if let Some(c) = st.containers.get_mut(container_id) {
             if c.state == CriContainerState::ContainerCreated {
                 c.state = CriContainerState::ContainerRunning;
@@ -806,7 +805,7 @@ impl CriService {
 
     pub fn reopen_container_log(&self, container_id: &str) -> Result<TaskRpcResult> {
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.held();
             let c = st
                 .containers
                 .get(container_id)
@@ -825,7 +824,7 @@ impl CriService {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         let _stopping = self.runtime.admit()?;
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.held();
             ensure!(
                 st.containers.contains_key(container_id),
                 "container '{container_id}' not found"
@@ -833,7 +832,7 @@ impl CriService {
         }
         let grace = std::time::Duration::from_secs(timeout.clamp(0, 30) as u64);
         let live = self.runtime.stop_workload(container_id, grace)?;
-        if let Some(c) = self.state.lock().unwrap().containers.get_mut(container_id) {
+        if let Some(c) = self.state.held().containers.get_mut(container_id) {
             sync_container_live_state(c, &live);
         }
         Ok(TaskRpcResult::Empty)
@@ -843,7 +842,7 @@ impl CriService {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         let _removing = self.runtime.admit()?;
         let (bundle, overlay_dir) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.held();
             let Some(c) = st.containers.get(container_id) else {
                 return Ok(TaskRpcResult::Empty);
             };
@@ -851,13 +850,13 @@ impl CriService {
         };
         self.runtime.stop_cri(container_id, true)?;
         cleanup_bundle_rootfs(&bundle, overlay_dir.as_deref())?;
-        self.state.lock().unwrap().forget(container_id);
+        self.state.held().forget(container_id);
         Ok(TaskRpcResult::Empty)
     }
 
     pub fn list_containers(&self, filter: Option<CriContainerFilter>) -> Result<TaskRpcResult> {
         let ids: Vec<String> = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.held();
             st.containers.keys().cloned().collect()
         };
         let live_states: Vec<(String, TaskState)> = ids
@@ -865,7 +864,7 @@ impl CriService {
             .filter_map(|id| self.runtime.state(&id, "").ok().map(|ts| (id, ts)))
             .collect();
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         for (id, ts) in live_states {
             if let Some(c) = st.containers.get_mut(&id) {
                 sync_container_live_state(c, &ts);
@@ -911,7 +910,7 @@ impl CriService {
     pub fn container_status(&self, container_id: &str, verbose: bool) -> Result<TaskRpcResult> {
         ensure!(!container_id.is_empty(), "container_id must not be empty");
         let live = self.runtime.state(container_id, "").ok();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         let c = st
             .containers
             .get_mut(container_id)
@@ -973,7 +972,7 @@ impl CriService {
         };
         let live = self.runtime.state(container_id, "").ok();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.held();
             let c = st
                 .containers
                 .get_mut(container_id)
@@ -1075,7 +1074,7 @@ impl CriService {
             .as_ref()
             .map(|sc| sc.metadata.uid.as_str())
             .filter(|uid| !uid.is_empty())
-            .and_then(|uid| self.state.lock().unwrap().pod_cancels.get(uid).cloned());
+            .and_then(|uid| self.state.held().pod_cancels.get(uid).cloned());
         let is_cancelled = || {
             conn_cancel.load(Ordering::Acquire)
                 || self.runtime.is_shutdown()

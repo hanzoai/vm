@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "linux")]
 mod timed_exec;
 
+use crate::Held;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::oci::{ProcessPlan, SharedMount, VmAssets, VmPlan};
@@ -628,7 +629,7 @@ impl GuestProcessHandle for SandboxPauseHandle {
     fn send_signal(&self, signal: u32) -> Result<()> {
         if matches!(signal, 2 | 9 | 15) {
             let (lock, cvar) = &*self.exit_state;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.held();
             if st.is_none() {
                 *st = Some((128 + signal, now_unix_ns()));
                 cvar.notify_all();
@@ -646,18 +647,18 @@ impl GuestProcessHandle for SandboxPauseHandle {
     }
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
-        *self.exit_state.0.lock().unwrap()
+        *self.exit_state.0.held()
     }
 
     fn wait_exit(&self) -> Option<(u32, u64)> {
         let (lock, cvar) = &*self.exit_state;
-        let guard = lock.lock().unwrap();
+        let guard = lock.held();
         if let Some(st) = *guard {
             return Some(st);
         }
         let (guard, _) = cvar
             .wait_timeout_while(guard, Duration::from_secs(60), |st| st.is_none())
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard
     }
 }
@@ -675,7 +676,7 @@ impl GuestProcessHandle for LinuxProcessHandle {
     #[cfg(target_os = "linux")]
     fn reopen_container_log(&self) -> Result<()> {
         ensure!(
-            matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Running),
+            matches!(*self.exit_state.0.held(), GuestExit::Running),
             "process not running"
         );
         self.rotation.as_ref().context("no CRI writer")?.reopen()
@@ -692,7 +693,7 @@ impl GuestProcessHandle for LinuxProcessHandle {
     fn send_signal(&self, signal: u32) -> Result<()> {
         // Stop and Remove may both target a completed task. Its PID may
         // already belong to a different process.
-        match *self.exit_state.0.lock().unwrap() {
+        match *self.exit_state.0.held() {
             GuestExit::Exited(..) => return Ok(()),
             GuestExit::Lost => bail!("process exit unconfirmed"),
             GuestExit::Running => {}
@@ -716,11 +717,11 @@ impl GuestProcessHandle for LinuxProcessHandle {
     }
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
-        self.exit_state.0.lock().unwrap().status()
+        self.exit_state.0.held().status()
     }
 
     fn exit_lost(&self) -> bool {
-        matches!(*self.exit_state.0.lock().unwrap(), GuestExit::Lost)
+        matches!(*self.exit_state.0.held(), GuestExit::Lost)
     }
 
     fn wait_exit(&self) -> Option<(u32, u64)> {
@@ -733,17 +734,17 @@ impl GuestProcessHandle for LinuxProcessHandle {
 
     fn wait_exit_for(&self, budget: Duration) -> Option<(u32, u64)> {
         let (lock, cvar) = &*self.exit_state;
-        let guard = lock.lock().unwrap();
+        let guard = lock.held();
         let (guard, _) = cvar
             .wait_timeout_while(guard, budget, |st| matches!(st, GuestExit::Running))
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.status()
     }
 }
 
 impl MicroVmInstance for LinuxSandboxInstance {
     fn start(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         ensure!(
             matches!(*st, SandboxState::Created | SandboxState::Checkpointed),
             "cannot start sandbox from state {:?}",
@@ -754,7 +755,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 
     fn wait_ready(&self) -> Result<()> {
-        let st = *self.state.lock().unwrap();
+        let st = *self.state.held();
         ensure!(
             st == SandboxState::Running,
             "sandbox is not running (state={:?})",
@@ -764,7 +765,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 
     fn pause(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         ensure!(
             *st == SandboxState::Running,
             "cannot pause sandbox from state {:?}",
@@ -775,7 +776,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 
     fn resume(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.held();
         ensure!(
             *st == SandboxState::Paused,
             "cannot resume sandbox from state {:?}",
@@ -790,7 +791,7 @@ impl MicroVmInstance for LinuxSandboxInstance {
     }
 
     fn stop(&self) -> Result<()> {
-        *self.state.lock().unwrap() = SandboxState::Stopped;
+        *self.state.held() = SandboxState::Stopped;
         Ok(())
     }
 
@@ -851,7 +852,7 @@ impl Launch {
             log,
             ..Self::default()
         }));
-        let mut slots = launch.lock().unwrap();
+        let mut slots = launch.held();
         reserve(Arc::clone(&launch))?;
 
         #[cfg(target_os = "linux")]
@@ -880,7 +881,7 @@ impl Launch {
             .name(format!("hc-{stream}"))
             .spawn(move || {
                 let (reader, log) = {
-                    let mut slots = launch.lock().unwrap();
+                    let mut slots = launch.held();
                     let Some(reader) = take(&mut slots) else {
                         return;
                     };
@@ -904,7 +905,7 @@ impl LinuxSandboxInstance {
         stdio: &StdioSpec,
         deadline: Option<std::time::Instant>,
     ) -> Result<Arc<dyn GuestProcessHandle>> {
-        let st = *self.state.lock().unwrap();
+        let st = *self.state.held();
         ensure!(
             st == SandboxState::Running,
             "cannot spawn process when sandbox is in state {:?}",
@@ -1072,7 +1073,7 @@ impl LinuxSandboxInstance {
             std::thread::Builder::new()
                 .name("hc-reap".into())
                 .spawn(move || {
-                    let Some(mut child) = launch.lock().unwrap().child.take() else {
+                    let Some(mut child) = launch.held().child.take() else {
                         return;
                     };
                     // Enforce the deadline before joining either drainer.
@@ -1095,7 +1096,7 @@ impl LinuxSandboxInstance {
                     #[cfg(target_os = "linux")]
                     drop(scope);
                     let (lock, cvar) = &*exit_state_bg;
-                    *lock.lock().unwrap() = exit;
+                    *lock.held() = exit;
                     drop(launch);
                     cvar.notify_all();
                 })?;

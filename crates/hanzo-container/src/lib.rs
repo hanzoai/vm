@@ -24,6 +24,19 @@ mod process_memory;
 pub mod protocol;
 pub mod runtime;
 
+/// Take a lock even after a request panicked holding it: that panic fails its
+/// own request, not every later one.
+pub(crate) trait Held<T> {
+    fn held(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> Held<T> for std::sync::Mutex<T> {
+    fn held(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
 pub use cri::{
     CniAttachment, CniConfig, CniManager, CriAuthConfig, CriContainer, CriContainerConfig,

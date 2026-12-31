@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::Held;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
@@ -121,7 +122,7 @@ impl ImageStore {
     }
 
     fn snapshot(&self) -> Arc<BTreeMap<String, CriImage>> {
-        Arc::clone(&self.images.lock().unwrap())
+        Arc::clone(&self.images.held())
     }
 
     // Hold writer from the initial snapshot through publication. Neither serialization
@@ -157,9 +158,9 @@ impl ImageStore {
     {
         ensure!(!is_cancelled(), "image pull cancelled");
         let (pull, is_leader) = {
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inflight.held();
             if let Some(existing) = map.get(&key) {
-                let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = existing.state.held();
                 if st.result.is_none() && !existing.cancel.load(Ordering::Acquire) {
                     st.waiters += 1;
                     (Arc::clone(existing), false)
@@ -179,14 +180,14 @@ impl ImageStore {
         if is_leader {
             if let Err(err) = spawn_leader(Arc::clone(&pull), key.clone()) {
                 pull.finish(&self.inflight, &key, &pull, Err(format!("{err:#}")));
-                let mut st = pull.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = pull.state.held();
                 st.waiters = st.waiters.saturating_sub(1);
                 return Err(err);
             }
         }
 
         let deadline = Instant::now() + timeout;
-        let mut st = pull.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = pull.state.held();
         let outcome = loop {
             if let Some(ref res) = st.result {
                 break res.clone();
@@ -203,7 +204,10 @@ impl ImageStore {
                 ));
             }
             let wait_slice = rem.min(Duration::from_millis(200));
-            let (guard, _) = pull.done.wait_timeout(st, wait_slice).unwrap();
+            let (guard, _) = pull
+                .done
+                .wait_timeout(st, wait_slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st = guard;
         };
         st.waiters = st.waiters.saturating_sub(1);
@@ -212,7 +216,7 @@ impl ImageStore {
 
         if cancel_bg {
             pull.cancel.store(true, Ordering::Release);
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inflight.held();
             if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &pull)) {
                 map.remove(&key);
             }
@@ -222,7 +226,7 @@ impl ImageStore {
     }
 
     pub fn count(&self) -> usize {
-        self.images.lock().unwrap().len()
+        self.images.held().len()
     }
 
     pub fn resolve_ref(&self, query: &str) -> String {
@@ -271,7 +275,7 @@ impl ImageStore {
     }
 
     fn evict_stale_matching(&self, query: &str) -> Result<Option<CriImage>> {
-        let _writer = self.writer.lock().unwrap();
+        let _writer = self.writer.held();
         let snapshot = self.snapshot();
         let stale_ids: Vec<String> = snapshot
             .values()
@@ -432,7 +436,7 @@ impl ImageStore {
         let trimmed = local_name.trim();
         ensure!(!trimmed.is_empty(), "oci-local:// image name must not be empty");
         let normalized = normalize_image_ref(trimmed);
-        let _writer = self.writer.lock().unwrap();
+        let _writer = self.writer.held();
 
         {
             let map = self.snapshot();
@@ -502,7 +506,7 @@ impl ImageStore {
     pub fn remove(&self, image: CriImageSpec) -> Result<()> {
         ensure!(!image.image.is_empty(), "image reference must not be empty");
         let staged = {
-            let _writer = self.writer.lock().unwrap();
+            let _writer = self.writer.held();
             let snapshot = self.snapshot();
             let Some(target) = snapshot
                 .values()
@@ -556,10 +560,10 @@ impl ImageStore {
         measure: impl FnOnce(&Path) -> Result<CriImageFsInfoResult> + Send + 'static,
     ) -> Result<CriImageFsInfoResult> {
         const MAX_AGE: Duration = Duration::from_secs(60);
-        let mut cache = self.fs_sample.lock().unwrap();
+        let mut cache = self.fs_sample.held();
         let generation = self.fs_generation.load(Ordering::Acquire);
         let reusable = cache.as_ref().filter(|scan| {
-            let sample = scan.sample.lock().unwrap();
+            let sample = scan.sample.held();
             sample.as_ref().is_none_or(|(at, result)| {
                 scan.generation == generation && at.elapsed() < MAX_AGE && result.is_ok()
             })
@@ -580,7 +584,7 @@ impl ImageStore {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure(&path)))
                             .map_err(|_| "image filesystem measurement panicked".to_owned())
                             .and_then(|r| r.map_err(|e| e.to_string()));
-                    *worker.sample.lock().unwrap() = Some((Instant::now(), result));
+                    *worker.sample.held() = Some((Instant::now(), result));
                     worker.done.notify_all();
                 })?;
             *cache = Some(Arc::clone(&scan));
@@ -589,8 +593,8 @@ impl ImageStore {
         drop(cache);
         let (sample, _) = scan
             .done
-            .wait_timeout_while(scan.sample.lock().unwrap(), budget, |v| v.is_none())
-            .unwrap();
+            .wait_timeout_while(scan.sample.held(), budget, |v| v.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure!(
             scan.generation == self.fs_generation.load(Ordering::Acquire),
             "image store changed during filesystem measurement"
@@ -640,7 +644,7 @@ fn publish_index_into(
     next: BTreeMap<String, CriImage>,
 ) -> Result<()> {
     save_image_index(&images_dir.join("index.json"), &next)?;
-    *images.lock().unwrap() = Arc::new(next);
+    *images.held() = Arc::new(next);
     fs_generation.fetch_add(1, Ordering::Release);
     Ok(())
 }
@@ -652,7 +656,7 @@ fn cached_in(
     normalized: &str,
 ) -> Option<String> {
     let candidate = {
-        let map = Arc::clone(&images.lock().unwrap());
+        let map = Arc::clone(&images.held());
         let existing = map
             .values()
             .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
@@ -720,10 +724,10 @@ fn execute_oci_pull_and_commit(
         .map(|idx_digest| format!("{}@{}", pulled.display_repo, idx_digest));
     let repo_tag = parsed_ref.display_tag();
 
-    let _writer = writer.lock().unwrap();
+    let _writer = writer.held();
     // A removal may have won between OCI publication and this index update.
     ensure!(pulled.rootfs_dir.is_dir(), "image removed during pull");
-    let mut map = (**images.lock().unwrap()).clone();
+    let mut map = (**images.held()).clone();
     if let Some(ref tag) = repo_tag {
         for (id, other) in map.iter_mut() {
             if id != &pulled.image_id {
@@ -939,12 +943,12 @@ fn dir_usage_cached(dir: &Path, cache: &DirUsageCache) -> std::io::Result<(u64, 
                 .map(str::to_owned);
             if let Some(name) = published_name {
                 let key = (name, meta.dev(), meta.ino());
-                let cached = cache.lock().unwrap().get(&key).copied();
+                let cached = cache.held().get(&key).copied();
                 let (sub_bytes, sub_inodes) = match cached {
                     Some(pair) => pair,
                     None => match dir_usage(&path) {
                         Ok(pair) => {
-                            cache.lock().unwrap().insert(key.clone(), pair);
+                            cache.held().insert(key.clone(), pair);
                             pair
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -966,7 +970,7 @@ fn dir_usage_cached(dir: &Path, cache: &DirUsageCache) -> std::io::Result<(u64, 
             }
         }
     }
-    cache.lock().unwrap().retain(|k, _| live_keys.contains(k));
+    cache.held().retain(|k, _| live_keys.contains(k));
     Ok((bytes, inodes))
 }
 

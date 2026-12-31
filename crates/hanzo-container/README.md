@@ -25,7 +25,8 @@ Native microVM container runtime for Kubernetes and containerd (`RuntimeClass: h
 Install `hanzo-container` and expose the `hanzo-vm` runtime entrypoint (strictly native binary ZAP; zero ttrpc/protobuf):
 
 ```bash
-install -m 0755 target/release/hanzo-container /usr/local/bin/hanzo-container
+cargo build --profile runtime --locked -p hanzo-container
+install -m 0755 target/runtime/hanzo-container /usr/local/bin/hanzo-container
 ln -sf /usr/local/bin/hanzo-container /usr/local/bin/hanzo-vm-runtime
 ```
 
@@ -59,7 +60,7 @@ hanzo-container validate /path/to/bundle
 hanzo-container benchmark --iterations 25
 
 # Head-to-head bake-off vs hanzo-kvm (HIP-1146 §R9 gate)
-python3 scripts/benchmark-hanzo-container-vs-kvm.py --hanzo-container-bin target/release/hanzo-container
+python3 scripts/benchmark-hanzo-container-vs-kvm.py --hanzo-container-bin target/runtime/hanzo-container
 ```
 
 ### Optional Linux workload accounting

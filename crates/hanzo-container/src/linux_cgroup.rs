@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::Held;
 use anyhow::{ensure, Context, Result};
 
 #[derive(Default)]
@@ -169,7 +170,7 @@ impl Scopes {
                 .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             "scoped accounting requires a CRI workload ID"
         );
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.held();
         let leaf = if exec {
             active
                 .get(id)
