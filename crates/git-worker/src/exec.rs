@@ -469,7 +469,18 @@ fn build_git_args(
 
     match req.op {
         GitOp::UploadPack => {
-            let mut args = vec!["upload-pack".to_string(), "--stateless-rpc".to_string()];
+            let mut args = vec![
+                "-c".to_string(),
+                "protocol.version=2".to_string(),
+                "-c".to_string(),
+                "uploadpack.allowFilter=true".to_string(),
+                "-c".to_string(),
+                "uploadpack.allowAnySHA1InWant=true".to_string(),
+                "-c".to_string(),
+                "uploadpack.allowRefInWant=true".to_string(),
+                "upload-pack".to_string(),
+                "--stateless-rpc".to_string(),
+            ];
             if req.advertise_refs() {
                 args.push("--advertise-refs".to_string());
             }
@@ -488,7 +499,8 @@ fn build_git_args(
             "-C".to_string(),
             repo_str,
             "repack".to_string(),
-            "-adb".to_string(),
+            "-ad".to_string(),
+            "--write-bitmap-index".to_string(),
         ]),
         GitOp::Archive => {
             let (fmt, treeish) = match archive_spec {

@@ -7,10 +7,10 @@ tag=${2:-${TAG:-${GITHUB_REF_NAME:?TAG or GITHUB_REF_NAME required}}}
 repo=${FACTORY_REPO:-${GITHUB_REPOSITORY:-hanzoai/vm}}
 sha=${GITHUB_SHA:-$(git rev-parse HEAD)}
 
-forge_url=https://factory.hanzo.ai
-forge_tok=${FORGE_TOKEN:?Hanzo Factory release token required}
-fapi="$forge_url/v1/repos/$repo"
-fauth=(-H "Authorization: token $forge_tok" -H "Accept: application/json")
+factory_url=https://factory.hanzo.ai
+factory_tok=${FACTORY_TOKEN:?Hanzo Factory release token required}
+fapi="$factory_url/v1/repos/$repo"
+fauth=(-H "Authorization: token $factory_tok" -H "Accept: application/json")
 fid=$(curl -fsS "${fauth[@]}" "$fapi/releases/tags/$tag" 2>/dev/null | jq -r '.id // empty' || true)
 if [ -z "$fid" ]; then
   fid=$(curl -fsS "${fauth[@]}" "$fapi/releases?limit=50" 2>/dev/null | jq -r --arg t "$tag" 'first(.[]|select(.tag_name==$t)|.id)//empty' || true)
