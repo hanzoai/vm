@@ -101,6 +101,14 @@ errors fail startup. A final reap attempts to remove the empty leaf. Populated
 leaves or leftovers after a crash require operator inspection. The runtime
 never adopts, recursively deletes, or kills processes in a stale group.
 
+A runtime holds a lock on `<socket>.owner` while it lives and records each Linux
+workload under `<socket>.tasks/`. The next runtime on that socket kills what a
+dead one left, confirms it has exited, and only then serves; it adopts nothing.
+It refuses to start if a process survives 30 s of SIGKILL.
+
+Rollout: an empty claim from an older runtime is refused. A guest reboot removes
+it; do not delete it by hand while that runtime's workloads run.
+
 K3s on the same guest needs the same PID and cgroup views and local ZAP Unix
 transport. It can read memory.current, memory.stat and cpu.stat directly.
 Working set subtracts inactive file cache, saturating at zero. Remote transports

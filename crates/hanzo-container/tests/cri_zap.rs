@@ -1394,7 +1394,8 @@ impl GuestProcessHandle for Task {
 
     fn try_exit_status(&self) -> Option<(u32, u64)> {
         assert!(!self.faults.status.swap(false, SeqCst), "status fault");
-        (self.signalled.load(SeqCst) || self.faults.gone.load(SeqCst)).then_some((143, 1))
+        let over = self.signalled.load(SeqCst) || self.faults.gone.load(SeqCst);
+        over.then_some((143, 1))
     }
 }
 
@@ -1484,8 +1485,8 @@ impl Node {
         let server_svc = Arc::clone(&svc);
         let server =
             std::thread::spawn(move || serve_zap_unix_listener(listener, server_svc).unwrap());
-        let mut client =
-            ZapUnixClient::connect_address(&format_zap_unix_address(&sock)).unwrap();
+        let address = format_zap_unix_address(&sock);
+        let mut client = ZapUnixClient::connect_address(&address).unwrap();
         client.set_timeout(Duration::from_secs(10)).unwrap();
 
         let sandbox = client
@@ -1623,7 +1624,8 @@ fn zap_cri_stop_of_an_exited_container_succeeds() {
 #[test]
 fn zap_cri_stop_succeeds_without_its_bundle() {
     let mut node = Node::start();
-    let bundle = node.svc.cri().container_bundle_dir(&node.container).unwrap();
+    let cri = node.svc.cri();
+    let bundle = cri.container_bundle_dir(&node.container).unwrap();
     fs::remove_dir_all(bundle).unwrap();
     assert_eq!(node.stop(), RpcCode::Ok);
     node.shutdown();

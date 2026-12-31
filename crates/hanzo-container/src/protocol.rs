@@ -3191,6 +3191,8 @@ pub struct ZapUnixListener {
     listener: UnixListener,
     claim: OwnedPath,
     claim_file: std::fs::File,
+    tasks: PathBuf,
+    inherited: bool,
     ready: Option<fn() -> io::Result<()>>,
 }
 
@@ -3199,6 +3201,16 @@ impl ZapUnixListener {
     pub fn on_ready(mut self, ready: fn() -> io::Result<()>) -> Self {
         self.ready = Some(ready);
         self
+    }
+
+    /// Where this owner's Linux workloads are recorded.
+    pub fn tasks(&self) -> &Path {
+        &self.tasks
+    }
+
+    /// Whether a dead runtime held this socket; its workloads are gone by now.
+    pub fn inherited(&self) -> bool {
+        self.inherited
     }
 }
 
@@ -3231,15 +3243,79 @@ impl Drop for OwnedPath {
     }
 }
 
-/// Claim the pathname with one atomic bind. Even a refused socket can belong
-/// to a runtime whose workloads still exist. Never reclaim it on startup.
+/// How long a new owner waits for a dead runtime's workloads to exit.
+const REAP_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Open and lock the ownership file, reporting whether an earlier owner left it.
+/// The kernel frees the lock when its holder dies; the descriptor is
+/// close-on-exec, so no workload or plugin keeps it.
+///
+/// A new file is written and locked under a private name, then linked into
+/// place without replacing, so it is never seen incomplete. An empty one belongs
+/// to a runtime that recorded no workloads and is refused untouched.
+fn lock_claim(path: &Path) -> Result<(std::fs::File, bool)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut options = std::fs::File::options();
+    options
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let unresolved = || format!("runtime ownership unresolved at {}", path.display());
+    let mut found = options.open(path);
+    if matches!(&found, Err(err) if err.kind() == io::ErrorKind::NotFound) {
+        let mut draft = path.as_os_str().to_owned();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        draft.push(format!(".{}.{nanos}", std::process::id()));
+        let draft = PathBuf::from(draft);
+        let mut file = options
+            .clone()
+            .create_new(true)
+            .open(&draft)
+            .with_context(unresolved)?;
+        let linked = file
+            .write_all(b"tasks\n")
+            .and_then(|()| file.try_lock().map_err(io::Error::other))
+            .and_then(|()| std::fs::hard_link(&draft, path));
+        let _ = std::fs::remove_file(&draft);
+        match linked {
+            Ok(()) => return Ok((file, false)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                found = options.open(path);
+            }
+            Err(err) => return Err(err).with_context(unresolved),
+        }
+    }
+    let file = found.with_context(unresolved)?;
+    ensure!(file.metadata()?.len() > 0, unresolved());
+    ensure!(
+        file.try_lock().is_ok(),
+        "runtime ownership held by a live runtime at {}",
+        path.display()
+    );
+    // A closing owner may have removed the file between open and lock.
+    let (held, named) = (file.metadata()?, path.symlink_metadata()?);
+    ensure!(
+        held.is_file() && (held.dev(), held.ino()) == (named.dev(), named.ino()),
+        "runtime ownership changed at {}",
+        path.display()
+    );
+    Ok((file, true))
+}
+
+/// Claim the pathname. A live owner holds its lock and is never displaced, and
+/// neither is a socket nobody claimed. After a dead owner, its recorded workloads
+/// are killed and confirmed gone before the socket is bound again.
 pub fn bind_unix_socket(path: &Path) -> Result<ZapUnixListener> {
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating socket parent dir {}", parent.display()))?;
         if parent == Path::new("/run/hanzo") {
+            use std::os::unix::fs::OpenOptionsExt;
             std::fs::File::options()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -3247,23 +3323,50 @@ pub fn bind_unix_socket(path: &Path) -> Result<ZapUnixListener> {
                 .set_permissions(std::fs::Permissions::from_mode(0o750))?;
         }
     }
-    // The sibling is independent of the Unix address length limit. It also
-    // survives a crash or a removed socket, and aliases of the directory
-    // meet the same atomic create. Never infer ownership from a PID or probe.
-    let mut name = path.file_name().context("missing socket name")?.to_owned();
-    name.push(".owner");
-    let claim_path = path.with_file_name(name);
-    let claim_file = std::fs::File::options()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&claim_path)
-        .with_context(|| format!("runtime ownership unresolved at {}", claim_path.display()))?;
+    // The siblings are independent of the Unix address length limit. They also
+    // survive a crash or a removed socket, and aliases of the directory meet
+    // the same file. Never infer ownership from a PID or probe.
+    let sibling = |suffix: &str| -> Result<PathBuf> {
+        let mut name = path.file_name().context("missing socket name")?.to_owned();
+        name.push(suffix);
+        Ok(path.with_file_name(name))
+    };
+    let claim_path = sibling(".owner")?;
+    let records = sibling(".tasks")?;
+    let (claim_file, inherited) = lock_claim(&claim_path)?;
+    std::fs::create_dir_all(&records)
+        .with_context(|| format!("creating task records {}", records.display()))?;
+    if inherited {
+        // The claim stays on failure, for the next start to try again.
+        crate::tasks::reap(&records, REAP_PATIENCE)
+            .context("refusing to replace a runtime whose workloads may still run")?;
+        if path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_socket())
+        {
+            std::fs::remove_file(path)?;
+        }
+    } else if let Ok(entries) = std::fs::read_dir(&records) {
+        // A clean close leaves only empty directories.
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
     let claim = OwnedPath {
         path: claim_path,
         metadata: claim_file.metadata()?,
         preserve: false,
     };
+    let tasks = records.join(format!(
+        "{}_{}_{}",
+        crate::tasks::boot()?,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tasks)
+        .with_context(|| format!("creating task records {}", tasks.display()))?;
     let listener = UnixListener::bind(path)
         .with_context(|| format!("claiming ZAP runtime socket {}", path.display()))?;
     let metadata = path.symlink_metadata()?;
@@ -3284,6 +3387,8 @@ pub fn bind_unix_socket(path: &Path) -> Result<ZapUnixListener> {
         listener,
         claim,
         claim_file,
+        tasks,
+        inherited,
         ready: None,
     })
 }
@@ -3425,6 +3530,21 @@ struct PoolState<T> {
 /// streams, reclaiming idle workers after [`WORKER_IDLE_TIMEOUT`].
 type PoolHandler<T> = Arc<dyn Fn(T, &mut Vec<u8>, &mut Vec<u8>) + Send + Sync>;
 
+/// Takes an unwinding worker off the count; a returning one does so itself.
+struct Unwound<'a, T>(&'a (Mutex<PoolState<T>>, Condvar));
+
+impl<T> Drop for Unwound<'_, T> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let (lock, cvar) = self.0;
+        let mut st = lock.held();
+        st.total_workers = st.total_workers.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
 struct WorkerPool<T: Send + 'static> {
     name: &'static str,
     max_workers: usize,
@@ -3483,6 +3603,7 @@ impl<T: Send + 'static> WorkerPool<T> {
             .spawn(move || {
                 let mut rx_buf = Vec::with_capacity(512);
                 let mut tx_buf = Vec::with_capacity(512);
+                let _unwound = Unwound(&state);
                 let (lock, cvar) = &*state;
                 loop {
                     let item = {
@@ -3499,8 +3620,9 @@ impl<T: Send + 'static> WorkerPool<T> {
                                 break None;
                             }
                             st.idle_workers += 1;
-                            let (guard, timeout) =
-                                cvar.wait_timeout(st, WORKER_IDLE_TIMEOUT).unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let (guard, timeout) = cvar
+                                .wait_timeout(st, WORKER_IDLE_TIMEOUT)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st = guard;
                             st.idle_workers = st.idle_workers.saturating_sub(1);
                             if timeout.timed_out() && st.queue.is_empty() {
@@ -3534,7 +3656,9 @@ impl<T: Send + 'static> WorkerPool<T> {
         st.queue.clear();
         cvar.notify_all();
         while st.total_workers > 0 {
-            st = cvar.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = cvar
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -3785,6 +3909,7 @@ pub fn serve_zap_unix_listener(listener: ZapUnixListener, service: Arc<TaskServi
         mut claim,
         claim_file,
         ready,
+        ..
     } = listener;
     let runtime = Arc::downgrade(service.runtime());
     let tracker = ListenerTracker::<Arc<UnixStream>>::new();
@@ -5160,6 +5285,118 @@ mod tests {
         let _client = UnixStream::connect(&path).unwrap();
         replacement.set_nonblocking(true).unwrap();
         replacement.accept().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_socket_takeover_ends_a_dead_owners_workloads() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.sock");
+        let mut owner = bind_unix_socket(&path).unwrap();
+        assert!(!owner.inherited());
+
+        let descriptors = Command::new("ls")
+            .args(["-l", "/proc/self/fd"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&descriptors.stdout);
+        assert!(!listed.contains("vm.sock.owner"));
+
+        let mut workload = Command::new("sh")
+            .args(["-eu", "-c", crate::tasks::RECORD_SH, "--"])
+            .arg(owner.tasks())
+            .args(["sleep", "60"])
+            .spawn()
+            .unwrap();
+        let record = owner.tasks().join(std::process::id().to_string());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !record.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workload not recorded"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bind_unix_socket(&path).is_err());
+        assert!(workload.try_wait().unwrap().is_none());
+
+        // What a crash leaves: both files, and nobody holding the lock.
+        owner.socket.preserve = true;
+        owner.claim.preserve = true;
+        let records = owner.tasks().to_owned();
+        drop(owner);
+        let next = bind_unix_socket(&path).unwrap();
+        assert!(next.inherited());
+        assert_eq!(workload.wait().unwrap().signal(), Some(9));
+        assert!(!records.exists());
+        let _client = UnixStream::connect(&path).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_worker_does_not_hold_the_pool_open() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = WorkerPool::new("faulty", move |(), _, _| {
+            tx.send(()).unwrap();
+            panic!("handler fault");
+        });
+        pool.submit(());
+        rx.recv().unwrap();
+        pool.close_and_join();
+    }
+
+    #[test]
+    fn unix_socket_refuses_a_claim_that_recorded_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.sock");
+        let claim = dir.path().join("vm.sock.owner");
+        std::fs::write(&claim, b"").unwrap();
+        assert!(bind_unix_socket(&path).is_err());
+        assert!(claim.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recording_leaves_the_environment_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-eu", "-c", crate::tasks::RECORD_SH, "--"])
+            .arg(dir.path())
+            .args(["env"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("STAT", "one")
+            .env("REST", "two")
+            .env("FILE", "three")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let env = String::from_utf8(output.stdout).unwrap();
+        for kept in ["PATH=/usr/bin:/bin", "STAT=one", "REST=two", "FILE=three"] {
+            assert!(
+                env.lines().any(|line| line == kept),
+                "{kept} missing: {env}"
+            );
+        }
+        assert!(!env.contains("__hanzo"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_renamed_record_directory_stops_a_late_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let status = std::process::Command::new("sh")
+            .args(["-eu", "-c", crate::tasks::RECORD_SH, "--"])
+            .arg(dir.path().join("gone"))
+            .arg("touch")
+            .arg(&ran)
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert!(!ran.exists());
     }
 
     #[cfg(unix)]

@@ -15,7 +15,9 @@ pub mod types;
 
 pub use cni::{CniAttachment, CniConfig, CniManager, ManagedNetns};
 pub use images::{normalize_image_ref, ImageStore, OCI_LOCAL_SCHEME};
-pub use layers::{cleanup_bundle_rootfs, copy_rootfs_dir, materialize_rootfs, unpack_oci_layer};
+pub use layers::{
+    cleanup_bundle_rootfs, copy_rootfs_dir, materialize_rootfs, sweep_bundles, unpack_oci_layer,
+};
 pub use oci::{
     current_oci_arch, parse_image_ref, pull_oci_image, OciImageConfig, OciImageRef, PulledOciImage,
 };

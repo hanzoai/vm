@@ -5,6 +5,11 @@
 - `hanzo-container`: a request that panics answers an error and the runtime keeps
   serving. It builds with `cargo build --profile runtime`, into `target/runtime/`.
 
+- `hanzo-container`: a runtime that died no longer blocks its successor. The new
+  one kills the workloads left behind, confirms they are gone, then serves.
+  Rollout: an empty claim from an older runtime is refused. A guest reboot
+  removes it; do not delete it by hand while that runtime's workloads run.
+
 - `hanzo-container`: a sandbox's CNI attachment is recorded in `/var/lib/cni/hanzo`
   before `ADD`. A starting runtime kills what still runs in the netns of a gone
   owner and runs `DEL` for it, so its address returns to the pool. It does so beside

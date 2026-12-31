@@ -983,6 +983,8 @@ pub struct RuntimeConfig {
     pub expected_launch_digest: Option<String>,
     /// Optional measurement digest cache file.
     pub digest_cache_path: Option<PathBuf>,
+    /// Where Linux workloads are recorded, from [`crate::protocol::ZapUnixListener::tasks`].
+    pub tasks: Option<PathBuf>,
 }
 
 impl Default for RuntimeConfig {
@@ -993,6 +995,7 @@ impl Default for RuntimeConfig {
             assets: VmAssets::default_from_data_dir(),
             expected_launch_digest: None,
             digest_cache_path: Some(data_dir.join("digests.json")),
+            tasks: None,
         }
     }
 }
@@ -1118,16 +1121,18 @@ impl RuntimeManager {
     }
 
     pub fn linux_process(config: RuntimeConfig) -> Self {
-        Self::new(config, Arc::new(crate::linux_process::LinuxProcessHypervisor::new()))
+        let shared = crate::linux_process::LinuxProcessHypervisor::recording(config.tasks.clone());
+        Self::new(config, Arc::new(shared))
     }
 
     /// Nested microVMs for the pods that ask, the node's kernel for the rest.
     pub fn split(config: RuntimeConfig) -> Self {
+        let shared = crate::linux_process::LinuxProcessHypervisor::recording(config.tasks.clone());
         Self::new(
             config,
             Arc::new(SplitHypervisor {
                 own: Arc::new(NativeVmHypervisor::new()),
-                shared: Arc::new(crate::linux_process::LinuxProcessHypervisor::new()),
+                shared: Arc::new(shared),
             }),
         )
     }

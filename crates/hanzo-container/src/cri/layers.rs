@@ -918,6 +918,34 @@ fn umount_detach_syscall(target: &Path) -> io::Result<()> {
     }
 }
 
+fn overlay_base() -> PathBuf {
+    std::env::var_os("HANZO_OVERLAY_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/hanzo-vm-overlay"))
+}
+
+/// Remove the bundles, overlays and exec files a dead runtime left under
+/// `state_dir`. Its processes must be gone. What cannot be removed is logged and
+/// left: no new sandbox reuses a name.
+pub fn sweep_bundles(state_dir: &Path) {
+    let cri = state_dir.join("cri");
+    let _ = fs::remove_dir_all(cri.join("exec"));
+    let Ok(bundles) = fs::read_dir(cri.join("bundles")) else {
+        return;
+    };
+    for bundle in bundles.flatten() {
+        let overlay = overlay_base().join(bundle.file_name());
+        let overlay = overlay.is_dir().then_some(overlay.as_path());
+        if let Err(err) = cleanup_bundle_rootfs(&bundle.path(), overlay) {
+            tracing::warn!(
+                bundle = %bundle.path().display(),
+                error = %format!("{err:#}"),
+                "stale bundle kept"
+            );
+        }
+    }
+}
+
 /// Materialize a container rootfs at `dest` from an unpacked image `src`.
 /// Prefers Linux `overlayfs` (`lowerdir=src`, `upperdir`/`workdir` on local ext4 under
 /// `HANZO_OVERLAY_DIR` or `/var/lib/hanzo-vm-overlay`) via direct `mount(2)` syscall for
@@ -937,9 +965,7 @@ pub fn materialize_rootfs(
 
     #[cfg(target_os = "linux")]
     {
-        let overlay_base = std::env::var_os("HANZO_OVERLAY_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/var/lib/hanzo-vm-overlay"));
+        let overlay_base = overlay_base();
         let src_s = src.to_string_lossy();
         let base_s = overlay_base.to_string_lossy();
         if !src_s.contains(',')

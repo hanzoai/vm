@@ -357,7 +357,9 @@ fn cmd_start(cli: &Cli, dry_run: bool) -> Result<()> {
         // A connection to this path could belong to a different process.
         // Only the child that claimed it can acknowledge this start.
         let (mut ready, notify) = UnixStream::pair()?;
-        ready.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        // Only `start` waits on its child; a new owner may first spend 30 s ending
+        // what a dead one left. A supervisor runs `serve` directly.
+        ready.set_read_timeout(Some(std::time::Duration::from_secs(35)))?;
         let _child = cmd
             .arg("serve")
             .arg("--socket")
@@ -550,7 +552,10 @@ fn cmd_serve(
 
     let caps = current_capabilities();
     let use_linux_process = cfg!(target_os = "linux") && !cli.simulate && !caps.virtualization_supported;
-    let cfg = if cli.simulate {
+    // Claim first: a losing start must never initialize CRI or reclaim another
+    // owner's CNI records, and workloads are recorded under the claim.
+    let unix = sock_path.as_deref().map(bind_unix_socket).transpose()?;
+    let mut cfg = if cli.simulate {
         RuntimeConfig {
             assets: VmAssets {
                 kernel_path: cli.state_dir.join("sim-Image"),
@@ -570,6 +575,7 @@ fn cmd_serve(
     } else {
         RuntimeConfig::default()
     };
+    cfg.tasks = unix.as_ref().map(|listener| listener.tasks().to_owned());
     let rt = if cli.simulate {
         Arc::new(RuntimeManager::simulated(cfg))
     } else if use_linux_process {
@@ -582,8 +588,9 @@ fn cmd_serve(
     } else {
         Arc::new(RuntimeManager::native(cfg))
     };
-    // A losing start must never initialize CRI or reclaim another owner's CNI records.
-    let unix = sock_path.as_deref().map(bind_unix_socket).transpose()?;
+    if unix.as_ref().is_some_and(|listener| listener.inherited()) {
+        hanzo_container::cri::sweep_bundles(&cli.state_dir);
+    }
     let tcp = listen_addr.as_deref().map(bind_tcp_socket).transpose()?;
     let service = Arc::new(TaskService::with_state_dir(rt, cli.state_dir.clone()));
     let unix = if matches!(

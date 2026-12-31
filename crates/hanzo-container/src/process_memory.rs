@@ -21,6 +21,14 @@ fn identity(stat: &[u8]) -> Option<Identity> {
     Some(Identity { parent, started })
 }
 
+// The pid and start ticks a `/proc/<pid>/stat` line names.
+#[cfg(target_os = "linux")]
+pub(crate) fn recorded(stat: &[u8]) -> Option<(u32, u64)> {
+    let pid = stat.split(|c| *c == b' ').next()?;
+    let pid = std::str::from_utf8(pid).ok()?.parse().ok()?;
+    Some((pid, identity(stat)?.started))
+}
+
 // Called before the Linux child can be reaped. Other backends have no local PID.
 pub(crate) fn birth(pid: u32) -> Option<u64> {
     Some(identity(&fs::read(format!("/proc/{pid}/stat")).ok()?)?.started)

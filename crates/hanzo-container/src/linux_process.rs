@@ -596,12 +596,18 @@ pub(crate) fn send_posix_signal(pid: u32, signal: u32) {
 #[derive(Debug, Default)]
 pub struct LinuxProcessHypervisor {
     next_pid: AtomicU32,
+    tasks: Option<PathBuf>,
 }
 
 impl LinuxProcessHypervisor {
     pub fn new() -> Self {
+        Self::recording(None)
+    }
+
+    pub(crate) fn recording(tasks: Option<PathBuf>) -> Self {
         Self {
             next_pid: AtomicU32::new(2000),
+            tasks,
         }
     }
 }
@@ -613,6 +619,7 @@ struct LinuxSandboxInstance {
     netns_path: Option<PathBuf>,
     hostname: Option<String>,
     next_pid: Arc<AtomicU32>,
+    tasks: Option<PathBuf>,
 }
 
 /// Lightweight pause handle representing the Pod Sandbox itself when running inside a KVM guest.
@@ -999,19 +1006,30 @@ impl LinuxSandboxInstance {
             "--fork",
             "--propagation",
             "private",
-        ])
-        .arg(&sh_bin)
-        .args(["-eu", "-c", CONTAINER_BOOTSTRAP_SH, "--"])
-        .arg(rootfs)
-        .arg(&resolved_cwd)
-        .arg(self.hostname.as_deref().unwrap_or(""))
-        .arg(uid_arg)
-        .arg(gid_arg)
-        .arg(groups_arg)
-        .arg(&hc_bin)
-        .arg(if checks { "checks" } else if process.readonly_rootfs { "1" } else { "0" })
-        .arg(process.mounts.len().to_string())
-        .arg(image_home(rootfs, &home));
+        ]);
+        if let Some(tasks) = &self.tasks {
+            cmd.arg(&sh_bin)
+                .args(["-eu", "-c", crate::tasks::RECORD_SH, "--"])
+                .arg(tasks);
+        }
+        cmd.arg(&sh_bin)
+            .args(["-eu", "-c", CONTAINER_BOOTSTRAP_SH, "--"])
+            .arg(rootfs)
+            .arg(&resolved_cwd)
+            .arg(self.hostname.as_deref().unwrap_or(""))
+            .arg(uid_arg)
+            .arg(gid_arg)
+            .arg(groups_arg)
+            .arg(&hc_bin)
+            .arg(if checks {
+                "checks"
+            } else if process.readonly_rootfs {
+                "1"
+            } else {
+                "0"
+            })
+            .arg(process.mounts.len().to_string())
+            .arg(image_home(rootfs, &home));
 
         for m in &process.mounts {
             append_mount_args(&mut cmd, rootfs, m)?;
@@ -1057,6 +1075,8 @@ impl LinuxSandboxInstance {
         let scope = self.scopes.attach(_id, _exec, &mut cmd)?;
         let exit_state = Arc::new((Mutex::new(GuestExit::Running), Condvar::new()));
         let exit_state_bg = Arc::clone(&exit_state);
+        #[cfg(target_os = "linux")]
+        let tasks = self.tasks.clone();
         let (pid, started) = Launch::spawn(&mut cmd, deadline, cri_log_file, |launch| {
             let stdout = Launch::pump(
                 Arc::clone(&launch),
@@ -1095,6 +1115,10 @@ impl LinuxSandboxInstance {
                     };
                     #[cfg(target_os = "linux")]
                     drop(scope);
+                    #[cfg(target_os = "linux")]
+                    if let Some(tasks) = tasks {
+                        crate::tasks::forget(&tasks.join(child.process.id().to_string()));
+                    }
                     let (lock, cvar) = &*exit_state_bg;
                     *lock.held() = exit;
                     drop(launch);
@@ -1305,6 +1329,7 @@ impl SandboxHypervisor for LinuxProcessHypervisor {
             netns_path,
             hostname: plan.hostname.clone(),
             next_pid: Arc::new(AtomicU32::new(base + 1)),
+            tasks: self.tasks.clone(),
         }))
     }
 }

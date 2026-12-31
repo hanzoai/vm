@@ -23,6 +23,7 @@ pub mod oci;
 mod process_memory;
 pub mod protocol;
 pub mod runtime;
+mod tasks;
 
 /// Take a lock even after a request panicked holding it: that panic fails its
 /// own request, not every later one.
