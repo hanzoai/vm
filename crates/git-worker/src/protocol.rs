@@ -320,6 +320,28 @@ pub fn encode_headers_binary(dst: &mut Vec<u8>, pairs: &[(&str, &str)]) {
     }
 }
 
+/// Decode binary KV headers produced by [`encode_headers_binary`].
+pub fn decode_headers_binary(raw: &[u8]) -> io::Result<Vec<(&str, &str)>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cur = Cursor::new(raw);
+    let count = cur.read_u16()? as usize;
+    if count > cur.remaining() / 4 {
+        return Err(invalid_data("zap: truncated binary headers"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let k = cur.read_str_u16()?;
+        let v = cur.read_str_u16()?;
+        out.push((k, v));
+    }
+    if !cur.is_empty() {
+        return Err(invalid_data("zap: trailing bytes in binary headers"));
+    }
+    Ok(out)
+}
+
 #[inline]
 fn write_var_field(buf: &mut Vec<u8>, root_pos: usize, field_offset: usize, bytes: &[u8]) {
     let field_abs = root_pos + field_offset;
@@ -534,6 +556,10 @@ impl GitWorkerRequest {
 
     pub fn advertise_refs(&self) -> bool {
         self.flags & REQ_FLAG_ADVERTISE_REFS != 0
+    }
+
+    pub fn stateless_rpc(&self) -> bool {
+        self.flags & REQ_FLAG_STATELESS_RPC != 0
     }
 
     pub fn inline_packs(&self) -> bool {

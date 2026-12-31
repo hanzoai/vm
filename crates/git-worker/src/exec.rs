@@ -23,11 +23,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use crate::protocol::{
-    decode_op_request, decode_pack_manifest, decode_stream_frame, encode_op_response,
-    encode_stream_frame, read_zap_frame, write_zap_frame, GitOp, GitWorkerRequest,
-    GitWorkerResponse, PackArtifact, UpdatedRef, EDGE_FLAG_STREAMING, MAX_STDERR_BYTES,
-    PACK_KIND_ARCHIVE_SPEC, PACK_KIND_BITMAP, PACK_KIND_IDX, PACK_KIND_LOOSE, PACK_KIND_PACK,
-    STREAM_CHUNK_SIZE, STREAM_FLAG_ARTIFACT, STREAM_FLAG_CANCEL, STREAM_FLAG_DATA, STREAM_FLAG_END,
+    decode_headers_binary, decode_op_request, decode_pack_manifest, decode_stream_frame,
+    encode_op_response, encode_stream_frame, read_zap_frame, write_zap_frame, GitOp,
+    GitWorkerRequest, GitWorkerResponse, PackArtifact, UpdatedRef, EDGE_FLAG_STREAMING,
+    MAX_STDERR_BYTES, PACK_KIND_ARCHIVE_SPEC, PACK_KIND_BITMAP, PACK_KIND_IDX, PACK_KIND_LOOSE,
+    PACK_KIND_PACK, STREAM_CHUNK_SIZE, STREAM_FLAG_ARTIFACT, STREAM_FLAG_CANCEL, STREAM_FLAG_DATA,
+    STREAM_FLAG_END,
 };
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -119,6 +120,7 @@ pub fn serve_connection<R: Read + Send, W: Write + Send>(
 
         let stream_id = op_req.stream_id.to_string();
         let outer_streaming = op_req.edge_flags & EDGE_FLAG_STREAMING != 0;
+        let git_protocol = extract_git_protocol_header(op_req.headers_raw);
 
         let req = match GitWorkerRequest::decode(op_req.payload) {
             Ok(r) => r,
@@ -143,6 +145,7 @@ pub fn serve_connection<R: Read + Send, W: Write + Send>(
             &mut wbuf,
             &stream_id,
             &req,
+            git_protocol.as_deref(),
             expect_stdin,
             config,
         ) {
@@ -189,12 +192,14 @@ fn drain_stdin_frames<R: Read>(reader: &mut R, rbuf: &mut Vec<u8>) -> io::Result
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_request<R: Read + Send, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     wbuf: &mut Vec<u8>,
     stream_id: &str,
     req: &GitWorkerRequest,
+    git_protocol: Option<&str>,
     expect_stdin: bool,
     config: &WorkerConfig,
 ) -> Result<(), (u32, String)> {
@@ -241,8 +246,11 @@ fn execute_request<R: Read + Send, W: Write + Send>(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "none")
-        .env("LC_ALL", "C")
-        .current_dir(scratch.path())
+        .env("LC_ALL", "C");
+    if let Some(proto) = git_protocol {
+        cmd.env("GIT_PROTOCOL", proto);
+    }
+    cmd.current_dir(scratch.path())
         .args(args)
         .stdin(if expect_stdin {
             Stdio::piped()
@@ -457,6 +465,22 @@ fn stream_artifact_file<W: Write>(
     write_zap_frame(writer, wbuf, &eof)
 }
 
+fn extract_git_protocol_header(headers_raw: &[u8]) -> Option<String> {
+    let pairs = decode_headers_binary(headers_raw).ok()?;
+    for (k, v) in pairs {
+        if k.eq_ignore_ascii_case("git-protocol")
+            && !v.is_empty()
+            && v.len() <= 128
+            && v.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b',' | b'.' | b'_' | b'-')
+            })
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 fn build_git_args(
     req: &GitWorkerRequest,
     repo_dir: &Path,
@@ -479,8 +503,10 @@ fn build_git_args(
                 "-c".to_string(),
                 "uploadpack.allowRefInWant=true".to_string(),
                 "upload-pack".to_string(),
-                "--stateless-rpc".to_string(),
             ];
+            if req.stateless_rpc() || req.advertise_refs() {
+                args.push("--stateless-rpc".to_string());
+            }
             if req.advertise_refs() {
                 args.push("--advertise-refs".to_string());
             }
@@ -488,7 +514,10 @@ fn build_git_args(
             Ok(args)
         }
         GitOp::ReceivePack => {
-            let mut args = vec!["receive-pack".to_string(), "--stateless-rpc".to_string()];
+            let mut args = vec!["receive-pack".to_string()];
+            if req.stateless_rpc() || req.advertise_refs() {
+                args.push("--stateless-rpc".to_string());
+            }
             if req.advertise_refs() {
                 args.push("--advertise-refs".to_string());
             }
@@ -992,5 +1021,38 @@ mod tests {
         assert!(validate_archive_format("--exec=sh").is_err());
         assert!(validate_treeish("HEAD").is_ok());
         assert!(validate_treeish("--output=/tmp/pwn").is_err());
+    }
+
+    #[test]
+    fn build_git_args_honors_stateless_rpc_flag_for_ssh_vs_http() {
+        let dir = Path::new("/tmp/repo.git");
+        let ssh_upload = GitWorkerRequest {
+            op: GitOp::UploadPack,
+            flags: crate::protocol::REQ_FLAG_HAS_STDIN | crate::protocol::REQ_FLAG_SINGLE_SHOT,
+            repo_key: "acme/_/app".into(),
+            refs_blob: Vec::new(),
+            s3_endpoint: String::new(),
+            pack_manifest: Vec::new(),
+        };
+        let args = build_git_args(&ssh_upload, dir, None).unwrap();
+        assert!(!args.iter().any(|a| a == "--stateless-rpc"));
+
+        let http_upload = GitWorkerRequest {
+            flags: crate::protocol::REQ_FLAG_STATELESS_RPC,
+            ..ssh_upload
+        };
+        let http_args = build_git_args(&http_upload, dir, None).unwrap();
+        assert!(http_args.iter().any(|a| a == "--stateless-rpc"));
+
+        let ssh_receive = GitWorkerRequest {
+            op: GitOp::ReceivePack,
+            flags: crate::protocol::REQ_FLAG_HAS_STDIN | crate::protocol::REQ_FLAG_SINGLE_SHOT,
+            repo_key: "acme/_/app".into(),
+            refs_blob: Vec::new(),
+            s3_endpoint: String::new(),
+            pack_manifest: Vec::new(),
+        };
+        let rargs = build_git_args(&ssh_receive, dir, None).unwrap();
+        assert!(!rargs.iter().any(|a| a == "--stateless-rpc"));
     }
 }

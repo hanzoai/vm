@@ -227,6 +227,70 @@ pub fn serve_unix_with_idle_timeout(
     Ok(())
 }
 
+/// Serve SSH connections on a Linux `AF_VSOCK` listener with idle shutdown and concurrency cap.
+#[cfg(target_os = "linux")]
+pub fn serve_vsock_with_idle_timeout(
+    listener: git_worker::vsock::linux_vsock::VsockListener,
+    cfg: Arc<SshWorkerConfig>,
+    idle_timeout: Duration,
+    max_connections: usize,
+    single_shot: bool,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let tracker = Arc::new(IdleTracker::new(idle_timeout));
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let poll_interval = Duration::from_millis(25).min(idle_timeout.max(Duration::from_millis(1)));
+
+    loop {
+        if stop.load(Ordering::Acquire) || tracker.is_idle_expired() {
+            break;
+        }
+
+        match listener.accept() {
+            Ok((stream, _peer_cid)) => {
+                let _ = stream.set_nonblocking(false);
+                if tracker.active_count() >= max_connections {
+                    drop(stream);
+                    continue;
+                }
+                if single_shot {
+                    let _guard = tracker.try_acquire(max_connections);
+                    if let Ok(reader) = stream.try_clone() {
+                        let _ = serve_ssh_connection(reader, stream, &cfg);
+                    }
+                    break;
+                }
+
+                let cfg_clone = Arc::clone(&cfg);
+                let tracker_clone = Arc::clone(&tracker);
+                let handle = std::thread::Builder::new()
+                    .name("ssh-worker-vsock".into())
+                    .spawn(move || {
+                        let Some(_guard) = tracker_clone.try_acquire(max_connections) else {
+                            return;
+                        };
+                        if let Ok(reader) = stream.try_clone() {
+                            let _ = serve_ssh_connection(reader, stream, &cfg_clone);
+                        }
+                    })?;
+                handles.push(handle);
+                handles.retain(|h| !h.is_finished());
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(poll_interval);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

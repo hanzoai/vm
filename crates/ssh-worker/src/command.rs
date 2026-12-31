@@ -146,7 +146,12 @@ pub fn parse_git_command(raw: &str) -> Result<ParsedGitCommand, CommandError> {
 
     // Strip at most one leading '/' (OpenSSH scp-style vs ssh:// URLs).
     let path = unwrapped.strip_prefix('/').unwrap_or(unwrapped);
-    if path.is_empty() || path.starts_with('/') || path.ends_with('/') || path.contains("..") {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+        || path.contains("..")
+    {
         return Err(CommandError::new("invalid repository path"));
     }
 
@@ -159,7 +164,12 @@ pub fn parse_git_command(raw: &str) -> Result<ParsedGitCommand, CommandError> {
         .ok_or_else(|| CommandError::new("repository path must be <org>/<repo>"))?;
     let (org, project, raw_repo) = match (parts.next(), parts.next()) {
         (None, _) => (p0, "", p1),
-        (Some(p2), None) => (p0, p1, p2),
+        (Some(p2), None) => {
+            if p1.is_empty() {
+                return Err(CommandError::new("invalid project identifier"));
+            }
+            (p0, p1, p2)
+        }
         (Some(_), Some(_)) => {
             return Err(CommandError::new(
                 "repository path must be <org>/<repo> or <org>/<project>/<repo>",
@@ -341,6 +351,8 @@ mod tests {
             "git-upload-pack '../etc/passwd'",
             "git-upload-pack 'acme/../other/repo.git'",
             "git-upload-pack '//acme/repo.git'",
+            "git-upload-pack 'acme//repo.git'",
+            "git-receive-pack 'acme//repo.git'",
             "git-upload-pack 'acme/repo.git/'",
             "git-upload-pack 'acme/a/b/c.git'",
             "git-upload-pack 'acme/$(whoami).git'",

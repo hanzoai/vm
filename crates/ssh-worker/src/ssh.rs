@@ -14,8 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::aead::chacha20_poly1305_openssh::{
@@ -51,7 +52,9 @@ const HYBRID_C_INIT_LEN: usize = MLKEM768_EK_LEN + X25519_PK_LEN;
 const MAX_SSH_PACKET_LEN: usize = 256 * 1024;
 const MAX_CHANNEL_CHUNK: usize = 32 * 1024;
 const INITIAL_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+const LOCAL_WINDOW_ADJUST_THRESHOLD: u32 = 32 * 1024;
 const MAX_AUTH_TRIES: usize = 3;
+const MAX_PREAUTH_PACKETS: usize = 32;
 
 // RFC 4253 / 4252 / 4254 message numbers.
 const SSH_MSG_DISCONNECT: u8 = 1;
@@ -187,6 +190,7 @@ struct SshPacketReader<R> {
     inner: R,
     cipher: Option<OpeningKey>,
     seq: u32,
+    seq_exhausted: bool,
 }
 
 impl<R: Read> SshPacketReader<R> {
@@ -195,15 +199,26 @@ impl<R: Read> SshPacketReader<R> {
             inner,
             cipher: None,
             seq: 0,
+            seq_exhausted: false,
         }
     }
 
     fn enable_cipher(&mut self, key: OpeningKey) {
         self.cipher = Some(key);
+        self.seq_exhausted = false;
     }
 
     fn read_packet(&mut self) -> io::Result<Vec<u8>> {
+        if self.cipher.is_some() && self.seq_exhausted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SSH cipher sequence space exhausted",
+            ));
+        }
         let seq = self.seq;
+        if self.cipher.is_some() && seq == u32::MAX {
+            self.seq_exhausted = true;
+        }
         self.seq = self.seq.wrapping_add(1);
 
         if let Some(opening) = &self.cipher {
@@ -211,7 +226,7 @@ impl<R: Read> SshPacketReader<R> {
             self.inner.read_exact(&mut enc_len)?;
             let dec_len = opening.decrypt_packet_length(seq, enc_len);
             let pkt_len = u32::from_be_bytes(dec_len) as usize;
-            if !(2..=MAX_SSH_PACKET_LEN).contains(&pkt_len) {
+            if !(8..=MAX_SSH_PACKET_LEN).contains(&pkt_len) || pkt_len % 8 != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "SSH packet length out of bounds",
@@ -227,7 +242,7 @@ impl<R: Read> SshPacketReader<R> {
                 .open_in_place(seq, &mut buf, &tag)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSH AEAD tag mismatch"))?;
             let pad_len = plaintext[0] as usize;
-            if pad_len + 1 > plaintext.len() {
+            if pad_len < 4 || pad_len + 1 > plaintext.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid SSH padding length",
@@ -238,7 +253,7 @@ impl<R: Read> SshPacketReader<R> {
             let mut len_buf = [0u8; 4];
             self.inner.read_exact(&mut len_buf)?;
             let pkt_len = u32::from_be_bytes(len_buf) as usize;
-            if !(2..=MAX_SSH_PACKET_LEN).contains(&pkt_len) {
+            if !(8..=MAX_SSH_PACKET_LEN).contains(&pkt_len) || (4 + pkt_len) % 8 != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "cleartext SSH packet length out of bounds",
@@ -247,7 +262,7 @@ impl<R: Read> SshPacketReader<R> {
             let mut body = vec![0u8; pkt_len];
             self.inner.read_exact(&mut body)?;
             let pad_len = body[0] as usize;
-            if pad_len + 1 > body.len() {
+            if pad_len < 4 || pad_len + 1 > body.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid cleartext SSH padding length",
@@ -262,6 +277,7 @@ struct SshPacketWriter<W> {
     inner: W,
     cipher: Option<SealingKey>,
     seq: u32,
+    seq_exhausted: bool,
     rng: SystemRandom,
 }
 
@@ -271,16 +287,27 @@ impl<W: Write> SshPacketWriter<W> {
             inner,
             cipher: None,
             seq: 0,
+            seq_exhausted: false,
             rng: SystemRandom::new(),
         }
     }
 
     fn enable_cipher(&mut self, key: SealingKey) {
         self.cipher = Some(key);
+        self.seq_exhausted = false;
     }
 
     fn write_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+        if self.cipher.is_some() && self.seq_exhausted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SSH cipher sequence space exhausted",
+            ));
+        }
         let seq = self.seq;
+        if self.cipher.is_some() && seq == u32::MAX {
+            self.seq_exhausted = true;
+        }
         self.seq = self.seq.wrapping_add(1);
 
         if let Some(sealing) = &self.cipher {
@@ -551,10 +578,17 @@ fn perform_pq_kex<R: Read, W: Write>(
         ));
     }
 
-    // If client guessed a different first KEX algorithm, discard its guessed packet.
+    // RFC 4253 §7: a guessed KEX packet is correct only when BOTH the client's first
+    // KEX algorithm and first server host key algorithm match the negotiated pair.
     if parsed_ci.first_kex_follows {
-        let first_client_kex = parsed_ci.kex_algs.split(',').next().unwrap_or("");
-        if first_client_kex != PQ_KEX_ALGORITHM {
+        let first_client_kex = parsed_ci.kex_algs.split(',').next().unwrap_or("").trim();
+        let first_client_hk = parsed_ci
+            .host_key_algs
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if first_client_kex != PQ_KEX_ALGORITHM || first_client_hk != host_key.alg_name() {
             let _ = reader.read_packet()?;
         }
     }
@@ -679,8 +713,22 @@ fn perform_userauth<R: Read, W: Write>(
     verifier: &IamCertVerifier,
     now_unix: u64,
 ) -> io::Result<VerifiedIdentity> {
+    let mut preauth_packets = 0usize;
+
     // Expect SSH_MSG_SERVICE_REQUEST("ssh-userauth").
     loop {
+        if preauth_packets >= MAX_PREAUTH_PACKETS {
+            writer.send_disconnect(
+                SSH_DISCONNECT_PROTOCOL_ERROR,
+                "pre-authentication packet limit exceeded",
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pre-authentication packet limit exceeded",
+            ));
+        }
+        preauth_packets += 1;
+
         let pkt = reader.read_packet()?;
         if pkt.is_empty() {
             continue;
@@ -723,6 +771,18 @@ fn perform_userauth<R: Read, W: Write>(
 
     let mut attempts = 0usize;
     loop {
+        if preauth_packets >= MAX_PREAUTH_PACKETS {
+            writer.send_disconnect(
+                SSH_DISCONNECT_NO_MORE_AUTH_METHODS,
+                "pre-authentication packet limit exceeded",
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pre-authentication packet limit exceeded",
+            ));
+        }
+        preauth_packets += 1;
+
         let pkt = reader.read_packet()?;
         if pkt.is_empty() {
             continue;
@@ -759,8 +819,8 @@ fn perform_userauth<R: Read, W: Write>(
                 let cert_blob = r.read_bytes().map_err(map_err)?;
 
                 let identity = match verifier.verify_cert(cert_blob, user, now_unix) {
-                    Ok(id) => id,
-                    Err(_) => {
+                    Ok(id) if pk_alg == id.user_key.alg.cert_alg_name() => id,
+                    _ => {
                         send_auth_failure(writer)?;
                         if attempts >= MAX_AUTH_TRIES {
                             writer.send_disconnect(
@@ -859,47 +919,204 @@ fn build_userauth_signed_data(
 // `ssh-connection`: Git-only session channel + full-duplex `git-worker` bridge
 // ---------------------------------------------------------------------------
 
-struct ChannelStdin {
-    rx: mpsc::Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    pos: usize,
+struct PeerWindowState {
+    remaining: u32,
+    closed: bool,
 }
 
-impl ChannelStdin {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+struct PeerWindow {
+    state: Mutex<PeerWindowState>,
+    cvar: Condvar,
+}
+
+impl PeerWindow {
+    fn new(initial: u32) -> Self {
         Self {
-            rx,
+            state: Mutex::new(PeerWindowState {
+                remaining: initial,
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn add(&self, amount: u32) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.remaining = g.remaining.saturating_add(amount);
+        self.cvar.notify_all();
+    }
+
+    fn close(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.closed = true;
+        self.cvar.notify_all();
+    }
+
+    fn reserve(&self, want: usize) -> io::Result<usize> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while g.remaining == 0 {
+            if g.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "SSH peer channel closed",
+                ));
+            }
+            g = self
+                .cvar
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let take = want.min(g.remaining as usize);
+        g.remaining -= take as u32;
+        Ok(take)
+    }
+}
+
+struct StdinQueueState {
+    chunks: VecDeque<Vec<u8>>,
+    buffered: usize,
+    eof: bool,
+}
+
+struct StdinQueue {
+    state: Mutex<StdinQueueState>,
+    cvar: Condvar,
+}
+
+impl StdinQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(StdinQueueState {
+                chunks: VecDeque::new(),
+                buffered: 0,
+                eof: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push(&self, data: Vec<u8>) -> Result<(), ()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.eof {
+            return Ok(());
+        }
+        if g.buffered.saturating_add(data.len()) > INITIAL_WINDOW_SIZE as usize {
+            return Err(());
+        }
+        g.buffered += data.len();
+        g.chunks.push_back(data);
+        self.cvar.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.eof = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct ChannelStdin<W> {
+    queue: Arc<StdinQueue>,
+    writer: Arc<Mutex<SshPacketWriter<W>>>,
+    peer_channel: u32,
+    buf: Vec<u8>,
+    pos: usize,
+    unreported_consumed: u32,
+}
+
+impl<W> ChannelStdin<W> {
+    fn new(
+        queue: Arc<StdinQueue>,
+        writer: Arc<Mutex<SshPacketWriter<W>>>,
+        peer_channel: u32,
+    ) -> Self {
+        Self {
+            queue,
+            writer,
+            peer_channel,
             buf: Vec::new(),
             pos: 0,
+            unreported_consumed: 0,
         }
     }
 }
 
-impl Read for ChannelStdin {
+impl<W: Write> Read for ChannelStdin<W> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
         }
+        let mut queue_empty = false;
         while self.pos >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(chunk) if !chunk.is_empty() => {
+            let mut g = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(chunk) = g.chunks.pop_front() {
+                    g.buffered = g.buffered.saturating_sub(chunk.len());
+                    queue_empty = g.chunks.is_empty();
                     self.buf = chunk;
                     self.pos = 0;
+                    break;
                 }
-                Ok(_) => continue,
-                Err(_) => return Ok(0),
+                if g.eof {
+                    return Ok(0);
+                }
+                g = self
+                    .queue
+                    .cvar
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
         let avail = self.buf.len() - self.pos;
         let n = avail.min(dst.len());
         dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
+        self.unreported_consumed = self.unreported_consumed.saturating_add(n as u32);
+        if self.unreported_consumed >= LOCAL_WINDOW_ADJUST_THRESHOLD
+            || (queue_empty && self.pos >= self.buf.len() && self.unreported_consumed > 0)
+        {
+            let adjust = self.unreported_consumed;
+            self.unreported_consumed = 0;
+            let mut adj = Vec::with_capacity(9);
+            adj.push(SSH_MSG_CHANNEL_WINDOW_ADJUST);
+            put_ssh_u32(&mut adj, self.peer_channel);
+            put_ssh_u32(&mut adj, adjust);
+            let mut w = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = w.write_packet(&adj);
+        }
         Ok(n)
     }
 }
 
 struct ChannelStdout<W> {
     writer: Arc<Mutex<SshPacketWriter<W>>>,
+    peer_window: Arc<PeerWindow>,
     peer_channel: u32,
     max_packet: usize,
 }
@@ -910,16 +1127,21 @@ impl<W: Write> Write for ChannelStdout<W> {
             return Ok(0);
         }
         let chunk_size = self.max_packet.clamp(1024, MAX_CHANNEL_CHUNK);
-        let mut w = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for chunk in buf.chunks(chunk_size) {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let want = (buf.len() - off).min(chunk_size);
+            let take = self.peer_window.reserve(want)?;
+            let chunk = &buf[off..off + take];
             let mut pkt = Vec::with_capacity(9 + chunk.len());
             pkt.push(SSH_MSG_CHANNEL_DATA);
             put_ssh_u32(&mut pkt, self.peer_channel);
             put_ssh_str(&mut pkt, chunk);
+            let mut w = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             w.write_packet(&pkt)?;
+            off += take;
         }
         Ok(buf.len())
     }
@@ -935,6 +1157,7 @@ impl<W: Write> Write for ChannelStdout<W> {
 
 struct ChannelStderr<W> {
     writer: Arc<Mutex<SshPacketWriter<W>>>,
+    peer_window: Arc<PeerWindow>,
     peer_channel: u32,
     written: usize,
 }
@@ -943,18 +1166,27 @@ impl<W: Write> Write for ChannelStderr<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let rem = MAX_STDERR_BYTES.saturating_sub(self.written);
         if rem > 0 && !buf.is_empty() {
-            let chunk = &buf[..buf.len().min(rem)];
-            let mut pkt = Vec::with_capacity(13 + chunk.len());
-            pkt.push(SSH_MSG_CHANNEL_EXTENDED_DATA);
-            put_ssh_u32(&mut pkt, self.peer_channel);
-            put_ssh_u32(&mut pkt, SSH_EXTENDED_DATA_STDERR);
-            put_ssh_str(&mut pkt, chunk);
-            let mut w = self
-                .writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            w.write_packet(&pkt)?;
-            self.written += chunk.len();
+            let slice = &buf[..buf.len().min(rem)];
+            let mut off = 0usize;
+            while off < slice.len() {
+                let want = (slice.len() - off).min(MAX_CHANNEL_CHUNK);
+                let Ok(take) = self.peer_window.reserve(want) else {
+                    break;
+                };
+                let chunk = &slice[off..off + take];
+                let mut pkt = Vec::with_capacity(13 + chunk.len());
+                pkt.push(SSH_MSG_CHANNEL_EXTENDED_DATA);
+                put_ssh_u32(&mut pkt, self.peer_channel);
+                put_ssh_u32(&mut pkt, SSH_EXTENDED_DATA_STDERR);
+                put_ssh_str(&mut pkt, chunk);
+                let mut w = self
+                    .writer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                w.write_packet(&pkt)?;
+                self.written += take;
+                off += take;
+            }
         }
         Ok(buf.len())
     }
@@ -1040,9 +1272,10 @@ where
 
     let shared_writer = Arc::new(Mutex::new(writer));
     let mut active_peer_channel: Option<u32> = None;
+    let mut active_peer_window: Option<Arc<PeerWindow>> = None;
     let mut active_max_packet: usize = MAX_CHANNEL_CHUNK;
     let mut git_protocol = String::new();
-    let mut stdin_tx: Option<mpsc::SyncSender<Vec<u8>>> = None;
+    let mut stdin_queue: Option<Arc<StdinQueue>> = None;
     let mut exec_handle: Option<std::thread::JoinHandle<()>> = None;
 
     loop {
@@ -1050,7 +1283,12 @@ where
             Ok(p) => p,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => {
-                drop(stdin_tx.take());
+                if let Some(sq) = stdin_queue.take() {
+                    sq.close();
+                }
+                if let Some(pw) = active_peer_window.take() {
+                    pw.close();
+                }
                 if let Some(h) = exec_handle.take() {
                     let _ = h.join();
                 }
@@ -1065,6 +1303,16 @@ where
 
         match pkt[0] {
             SSH_MSG_DISCONNECT => break,
+            SSH_MSG_KEXINIT => {
+                let mut w = shared_writer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                w.send_disconnect(
+                    SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
+                    "SSH rekeying is not supported",
+                );
+                break;
+            }
             SSH_MSG_IGNORE | SSH_MSG_DEBUG | SSH_MSG_UNIMPLEMENTED => continue,
             SSH_MSG_GLOBAL_REQUEST => {
                 // Refuse tcpip-forward, cancel-tcpip-forward, and all global requests.
@@ -1082,7 +1330,7 @@ where
                 let mut r = WireReader::new(&pkt[1..]);
                 let chan_type = r.read_utf8().map_err(map_err)?;
                 let sender_channel = r.read_u32().map_err(map_err)?;
-                let _initial_window = r.read_u32().map_err(map_err)?;
+                let initial_window = r.read_u32().map_err(map_err)?;
                 let max_packet = r.read_u32().map_err(map_err)? as usize;
 
                 // ONLY a single "session" channel is permitted (no direct-tcpip / agent forwarding).
@@ -1101,6 +1349,7 @@ where
                 }
 
                 active_peer_channel = Some(sender_channel);
+                active_peer_window = Some(Arc::new(PeerWindow::new(initial_window)));
                 active_max_packet = max_packet.clamp(1024, MAX_CHANNEL_CHUNK);
 
                 let mut conf = Vec::with_capacity(17);
@@ -1120,7 +1369,9 @@ where
                 let req_type = r.read_utf8().map_err(map_err)?;
                 let want_reply = r.read_u8().map_err(map_err)? != 0;
 
-                let Some(peer_ch) = active_peer_channel else {
+                let (Some(peer_ch), Some(peer_win)) =
+                    (active_peer_channel, active_peer_window.as_ref())
+                else {
                     continue;
                 };
 
@@ -1143,10 +1394,11 @@ where
                             send_channel_success(&shared_writer, peer_ch)?;
                         }
 
-                        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
-                        stdin_tx = Some(tx);
+                        let sq = Arc::new(StdinQueue::new());
+                        stdin_queue = Some(Arc::clone(&sq));
 
                         let w_clone = Arc::clone(&shared_writer);
+                        let pw_clone = Arc::clone(peer_win);
                         let id_clone = identity.clone();
                         let auth_clone = Arc::clone(&cfg.authorizer);
                         let disp_clone = Arc::clone(&cfg.dispatcher);
@@ -1159,11 +1411,13 @@ where
                                 .spawn(move || {
                                     let mut stdout = ChannelStdout {
                                         writer: Arc::clone(&w_clone),
+                                        peer_window: Arc::clone(&pw_clone),
                                         peer_channel: peer_ch,
                                         max_packet: max_pkt,
                                     };
                                     let mut stderr = ChannelStderr {
                                         writer: Arc::clone(&w_clone),
+                                        peer_window: Arc::clone(&pw_clone),
                                         peer_channel: peer_ch,
                                         written: 0,
                                     };
@@ -1172,6 +1426,7 @@ where
                                         Ok(c) => c,
                                         Err(e) => {
                                             let _ = writeln!(stderr, "fatal: {e}");
+                                            sq.close();
                                             send_exit_and_close(&w_clone, peer_ch, 1);
                                             return;
                                         }
@@ -1181,16 +1436,22 @@ where
                                         Ok(g) => g,
                                         Err(reason) => {
                                             let _ = writeln!(stderr, "fatal: {reason}");
+                                            sq.close();
                                             send_exit_and_close(&w_clone, peer_ch, 1);
                                             return;
                                         }
                                     };
 
+                                    let stdin_reader = ChannelStdin::new(
+                                        Arc::clone(&sq),
+                                        Arc::clone(&w_clone),
+                                        peer_ch,
+                                    );
                                     let code = match disp_clone.dispatch(
                                         &parsed,
                                         &grant,
                                         &proto_clone,
-                                        Box::new(ChannelStdin::new(rx)),
+                                        Box::new(stdin_reader),
                                         &mut stdout,
                                         &mut stderr,
                                     ) {
@@ -1204,6 +1465,7 @@ where
                                             1
                                         }
                                     };
+                                    sq.close();
                                     send_exit_and_close(&w_clone, peer_ch, code);
                                 })?,
                         );
@@ -1220,42 +1482,55 @@ where
                 let mut r = WireReader::new(&pkt[1..]);
                 let _recipient = r.read_u32().map_err(map_err)?;
                 let data = r.read_bytes().map_err(map_err)?;
-                if let Some(peer_ch) = active_peer_channel {
-                    if !data.is_empty() {
-                        // Replenish client window immediately to keep streaming fluid.
-                        let mut adj = Vec::with_capacity(9);
-                        adj.push(SSH_MSG_CHANNEL_WINDOW_ADJUST);
-                        put_ssh_u32(&mut adj, peer_ch);
-                        put_ssh_u32(&mut adj, data.len() as u32);
+                if let Some(sq) = &stdin_queue {
+                    if sq.push(data.to_vec()).is_err() {
                         let mut w = shared_writer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let _ = w.write_packet(&adj);
+                        w.send_disconnect(
+                            SSH_DISCONNECT_PROTOCOL_ERROR,
+                            "SSH channel receive window exceeded",
+                        );
+                        break;
                     }
                 }
-                if let Some(tx) = &stdin_tx {
-                    if tx.send(data.to_vec()).is_err() {
-                        stdin_tx = None;
-                    }
+            }
+            SSH_MSG_CHANNEL_WINDOW_ADJUST => {
+                let mut r = WireReader::new(&pkt[1..]);
+                let _recipient = r.read_u32().map_err(map_err)?;
+                let bytes_to_add = r.read_u32().map_err(map_err)?;
+                if let Some(pw) = &active_peer_window {
+                    pw.add(bytes_to_add);
                 }
             }
             SSH_MSG_CHANNEL_EOF => {
-                stdin_tx = None;
+                if let Some(sq) = &stdin_queue {
+                    sq.close();
+                }
             }
             SSH_MSG_CHANNEL_CLOSE => {
-                stdin_tx = None;
+                if let Some(sq) = stdin_queue.take() {
+                    sq.close();
+                }
+                if let Some(pw) = active_peer_window.take() {
+                    pw.close();
+                }
                 if let Some(h) = exec_handle.take() {
                     let _ = h.join();
                 }
                 active_peer_channel = None;
                 break;
             }
-            SSH_MSG_CHANNEL_WINDOW_ADJUST => continue,
             _ => continue,
         }
     }
 
-    drop(stdin_tx.take());
+    if let Some(sq) = stdin_queue.take() {
+        sq.close();
+    }
+    if let Some(pw) = active_peer_window.take() {
+        pw.close();
+    }
     if let Some(h) = exec_handle.take() {
         let _ = h.join();
     }
@@ -1681,5 +1956,39 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&got_stderr), "remote: isolated\n");
         assert_eq!(got_exit, Some(0));
         srv.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn rejects_chacha20_seq_wraparound_and_short_padding_fail_closed() {
+        let key = [0x33u8; CHACHA_KEY_LEN];
+        let mut sink = Vec::new();
+        let mut w = SshPacketWriter::new(&mut sink);
+        w.enable_cipher(SealingKey::new(&key));
+        w.seq = u32::MAX;
+        // Final packet at seq == u32::MAX succeeds and marks sequence space exhausted.
+        w.write_packet(&[SSH_MSG_IGNORE]).unwrap();
+        // Next packet MUST fail closed instead of wrapping seq to 0 and reusing nonce.
+        assert!(w.write_packet(&[SSH_MSG_IGNORE]).is_err());
+
+        let mut r = SshPacketReader::new(io::Cursor::new(sink));
+        r.enable_cipher(OpeningKey::new(&key));
+        r.seq = u32::MAX;
+        assert_eq!(r.read_packet().unwrap(), vec![SSH_MSG_IGNORE]);
+        assert!(r.read_packet().is_err());
+    }
+
+    #[test]
+    fn peer_window_enforces_flow_control_until_window_adjust() {
+        let pw = Arc::new(PeerWindow::new(4));
+        assert_eq!(pw.reserve(10).unwrap(), 4);
+        let pw_bg = Arc::clone(&pw);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            pw_bg.add(6);
+        });
+        assert_eq!(pw.reserve(10).unwrap(), 6);
+        t.join().unwrap();
+        pw.close();
+        assert!(pw.reserve(1).is_err());
     }
 }

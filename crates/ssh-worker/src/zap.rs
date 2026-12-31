@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
-use git_worker::client::execute_on_streams;
 use git_worker::protocol::{
     decode_op_response, decode_stream_frame, encode_op_request, encode_stream_frame,
     read_zap_frame, write_zap_frame, GitOp, GitWorkerRequest, GitWorkerResponse, ZapMessageView,
@@ -422,6 +421,9 @@ impl AuthorizeRequest {
             return Err(invalid_data("authorize: empty request"));
         }
         let op = GitOp::from_u8(raw[0])?;
+        if op == GitOp::Repack {
+            return Err(invalid_data("authorize: unsupported op_code"));
+        }
         pos += 1;
         let actor = read_u16_str(raw, &mut pos)?;
         let key_id = read_u16_str(raw, &mut pos)?;
@@ -830,15 +832,8 @@ impl PackDispatcher for GitWorkerZapDispatcher {
                 #[cfg(unix)]
                 {
                     let mut reader = git_worker::vsock::unix_socket::connect_unix(path)?;
-                    let mut writer = reader.try_clone()?;
-                    execute_on_streams(
-                        &mut reader,
-                        &mut writer,
-                        &req,
-                        Some(stdin),
-                        stdout,
-                        |_name, _bytes, _eof| Ok(()),
-                    )?
+                    let writer = reader.try_clone()?;
+                    execute_on_split_stream(&mut reader, writer, &req, git_protocol, stdin, stdout)?
                 }
                 #[cfg(not(unix))]
                 {
@@ -859,15 +854,8 @@ impl PackDispatcher for GitWorkerZapDispatcher {
                     )?;
                     let _ = reader.set_read_timeout(None);
                     let _ = reader.set_write_timeout(None);
-                    let mut writer = reader.try_clone()?;
-                    execute_on_streams(
-                        &mut reader,
-                        &mut writer,
-                        &req,
-                        Some(stdin),
-                        stdout,
-                        |_name, _bytes, _eof| Ok(()),
-                    )?
+                    let writer = reader.try_clone()?;
+                    execute_on_split_stream(&mut reader, writer, &req, git_protocol, stdin, stdout)?
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -903,6 +891,119 @@ impl PackDispatcher for GitWorkerZapDispatcher {
         }
         Ok(resp.exit_code)
     }
+}
+
+/// Drive full-duplex ZAP v2 `0x82`/`0x83`/`0x84` streaming over a split Unix or
+/// `AF_VSOCK` stream without deadlocking when `git-worker` emits `OpResponse` before
+/// the SSH peer sends `SSH_MSG_CHANNEL_EOF`.
+#[cfg(any(unix, target_os = "linux"))]
+fn execute_on_split_stream<R, W>(
+    reader: &mut R,
+    mut writer: W,
+    req: &GitWorkerRequest,
+    git_protocol: &str,
+    mut stdin: Box<dyn Read + Send>,
+    stdout: &mut dyn Write,
+) -> io::Result<GitWorkerResponse>
+where
+    R: Read,
+    W: Write + Send + 'static,
+{
+    use std::sync::atomic::AtomicBool;
+    let stream_id = format!(
+        "ssh-gw-{}",
+        NEXT_AUTH_STREAM_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let payload = req.encode()?;
+    let hdrs: Vec<(&str, &str)> = if git_protocol.is_empty() {
+        Vec::new()
+    } else {
+        vec![("Git-Protocol", git_protocol)]
+    };
+    let op_frame = encode_op_request(
+        EDGE_FLAG_STREAMING,
+        req.op.as_op_id(),
+        &stream_id,
+        &hdrs,
+        &payload,
+    );
+    let mut wbuf = Vec::with_capacity(op_frame.len() + 4);
+    write_zap_frame(&mut writer, &mut wbuf, &op_frame)?;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let sid = stream_id;
+    let _ = std::thread::Builder::new()
+        .name("ssh-worker-stdin-zap".into())
+        .spawn(move || {
+            let mut swbuf = Vec::with_capacity(STREAM_CHUNK_SIZE + 128);
+            let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
+            let mut seq: u64 = 0;
+            loop {
+                if done_clone.load(Ordering::Acquire) {
+                    break;
+                }
+                match stdin.read(&mut chunk) {
+                    Ok(0) => {
+                        let eof = encode_stream_frame(&sid, seq, STREAM_FLAG_END, &[]);
+                        let _ = write_zap_frame(&mut writer, &mut swbuf, &eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        if done_clone.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let sf = encode_stream_frame(&sid, seq, STREAM_FLAG_DATA, &chunk[..n]);
+                        seq += 1;
+                        if write_zap_frame(&mut writer, &mut swbuf, &sf).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let eof = encode_stream_frame(&sid, seq, STREAM_FLAG_END, &[]);
+                        let _ = write_zap_frame(&mut writer, &mut swbuf, &eof);
+                        break;
+                    }
+                }
+            }
+        })?;
+
+    let mut rbuf = Vec::with_capacity(STREAM_CHUNK_SIZE + 128);
+    let result = loop {
+        if !read_zap_frame(reader, &mut rbuf)? {
+            break Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "git-worker: connection closed before OpResponse",
+            ));
+        }
+        let msg = ZapMessageView::parse(&rbuf)?;
+        match msg.msg_type() {
+            MSG_TYPE_STREAM_FRAME => {
+                let sf = decode_stream_frame(&rbuf)?;
+                if sf.flags & STREAM_FLAG_CANCEL != 0 {
+                    break Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "git-worker: stream cancelled",
+                    ));
+                }
+                if sf.flags & STREAM_FLAG_ARTIFACT == 0 && !sf.data.is_empty() {
+                    stdout.write_all(sf.data)?;
+                    stdout.flush()?;
+                }
+            }
+            MSG_TYPE_OP_RESPONSE => {
+                let op_resp = decode_op_response(&rbuf)?;
+                break GitWorkerResponse::decode(op_resp.payload);
+            }
+            _ => {
+                break Err(invalid_data("git-worker: unexpected ZAP message type"));
+            }
+        }
+    };
+
+    done.store(true, Ordering::Release);
+    stdout.flush()?;
+    result
 }
 
 /// Drive full-duplex ZAP v2 `0x82`/`0x83`/`0x84` streaming over a single Pure-PQ TLS
@@ -1074,8 +1175,11 @@ fn execute_on_duplex_tls(
         }
     };
 
+    // Drop rx without blocking on feeder.join(): the SSH peer may not close stdin until
+    // ssh.rs sends exit-status/EOF/CLOSE after dispatch() returns, which closes StdinQueue
+    // and wakes feeder immediately.
     drop(rx);
-    let _ = feeder.join();
+    let _ = feeder;
     stdout.flush()?;
     result
 }
@@ -1137,6 +1241,11 @@ mod tests {
         let enc = req.encode().expect("encode auth req");
         let dec = AuthorizeRequest::decode(&enc).expect("decode auth req");
         assert_eq!(dec, req);
+
+        // GitOp::Repack (3) is forbidden on /v1/ssh/authorize (parity with cloud).
+        let mut repack_raw = enc.clone();
+        repack_raw[0] = GitOp::Repack as u8;
+        assert!(AuthorizeRequest::decode(&repack_raw).is_err());
 
         let resp = AuthorizeResponse {
             allowed: true,

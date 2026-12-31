@@ -304,23 +304,14 @@ fn run(cli: CliArgs) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         ListenTarget::Vsock { port, host_only } => {
             let listener = git_worker::vsock::linux_vsock::VsockListener::bind(port, host_only)?;
-            loop {
-                let (stream, _peer_cid) = listener.accept()?;
-                if cli.single_shot {
-                    let reader = stream.try_clone()?;
-                    let _ = ssh_worker::ssh::serve_ssh_connection(reader, stream, &cfg);
-                    return Ok(());
-                }
-                let cfg_clone = Arc::clone(&cfg);
-                let _ = std::thread::Builder::new()
-                    .name("ssh-worker-vsock".into())
-                    .spawn(move || {
-                        if let Ok(reader) = stream.try_clone() {
-                            let _ =
-                                ssh_worker::ssh::serve_ssh_connection(reader, stream, &cfg_clone);
-                        }
-                    });
-            }
+            ssh_worker::server::serve_vsock_with_idle_timeout(
+                listener,
+                cfg,
+                cli.idle_timeout,
+                cli.max_connections,
+                cli.single_shot,
+                stop,
+            )
         }
     }
 }

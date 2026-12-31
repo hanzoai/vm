@@ -105,6 +105,23 @@ pub mod linux_vsock {
             Ok(Self { fd, host_only })
         }
 
+        /// Toggle non-blocking mode on the listening `AF_VSOCK` fd.
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+            let flags = unsafe { libc::fcntl(self.fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let next = if nonblocking {
+                flags | libc::O_NONBLOCK
+            } else {
+                flags & !libc::O_NONBLOCK
+            };
+            if unsafe { libc::fcntl(self.fd, libc::F_SETFL, next) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
         /// Accept the next permitted `AF_VSOCK` peer as a `TcpStream` (full duplex fd).
         pub fn accept(&self) -> io::Result<(TcpStream, u32)> {
             loop {
