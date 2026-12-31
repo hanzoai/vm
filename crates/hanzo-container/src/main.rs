@@ -1074,6 +1074,7 @@ mod cli_tests {
                 tls_key: Some(_),
                 tls_client_ca: None,
                 split: false,
+                notify_ready: false,
             })
         ));
     }

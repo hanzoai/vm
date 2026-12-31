@@ -1200,6 +1200,7 @@ fn maybe_inject_vfs_shared_cache(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn translate_mounts(
     bundle_dir: &Path,
     root: Option<&OciRoot>,
