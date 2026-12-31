@@ -10,7 +10,7 @@
 //!   `mlkem768x25519-sha256` KEX and `chacha20-poly1305@openssh.com`, refusing shells,
 //!   PTYs, port forwarding, and agent forwarding fail-closed.
 //! - [`zap`]: Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`, zero ALPN) binary ZAP v2
-//!   (`0x82`/`0x83`/`0x84`) client for `cloud` `/v1/git/ssh/authorize` and ephemeral per-op
+//!   (`0x82`/`0x83`/`0x84`) client for `cloud` `/v1/ssh/authorize` and ephemeral per-op
 //!   `git-worker` dispatch over `vsock://`, `unix://`, or `zap+pq://`.
 //! - [`server`]: Idle-timeout listener lifecycle and startup credential-environment scrubbing.
 

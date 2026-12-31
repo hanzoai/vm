@@ -1,6 +1,6 @@
 //! Pure-PQ mTLS 1.3 binary ZAP v2 (`0x82`/`0x83`/`0x84`) client for:
 //! 1. Authorizing `(actor, key_id, org, project, repo, op)` against `cloud`
-//!    `POST /v1/git/ssh/authorize` over Pure-PQ ZAP (`zap+pq://cloud.zt:9653` or `unix://`).
+//!    `POST /v1/ssh/authorize` over Pure-PQ ZAP (`zap+pq://cloud.zt:9653` or `unix://`).
 //! 2. Dispatching ephemeral per-op `git-worker` sandboxes over `vsock://`, `unix://`,
 //!    or Pure-PQ mTLS 1.3 `zap+pq://`, streaming stdin/stdout/stderr and returning exit code.
 //!
@@ -46,7 +46,7 @@ pub const DEFAULT_PQ_TLS_DIR: &str = "/etc/hanzo/pq-zap-tls";
 pub const DEFAULT_ZAP_SERVER_NAME: &str = "hanzo-pq-zap.internal";
 
 /// Canonical `cloud` ZAP `op_id` for SSH Git authorization.
-pub const AUTHORIZE_OP_ID: &str = "POST /v1/git/ssh/authorize";
+pub const AUTHORIZE_OP_ID: &str = "POST /v1/ssh/authorize";
 
 /// Default `AF_VSOCK` port for `ssh-worker` control/accept proxy when vsock mode is used.
 pub const DEFAULT_SSH_VSOCK_PORT: u32 = 5253;
@@ -378,7 +378,7 @@ fn dial_pure_pq_stream(
 // Binary AuthorizeRequest / AuthorizeResponse codec (byte-exact with cloud/apps/git)
 // ---------------------------------------------------------------------------
 
-/// Binary `0x82` payload sent to `cloud` (`POST /v1/git/ssh/authorize`).
+/// Binary `0x82` payload sent to `cloud` (`POST /v1/ssh/authorize`).
 ///
 /// Exact byte layout:
 /// `[op_code: u8 (1=upload-pack, 2=receive-pack, 4=upload-archive)]`
@@ -442,7 +442,7 @@ impl AuthorizeRequest {
     }
 }
 
-/// Binary `0x83` payload returned by `cloud` (`POST /v1/git/ssh/authorize`).
+/// Binary `0x83` payload returned by `cloud` (`POST /v1/ssh/authorize`).
 ///
 /// Exact byte layout:
 /// `[allowed: u8 (0|1)][flags: u8]`
@@ -576,7 +576,7 @@ fn read_u32_bytes(raw: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
 // Authorizer & PackDispatcher traits + Pure-PQ ZAP implementations
 // ---------------------------------------------------------------------------
 
-/// Authorization decision returned by `cloud` `/v1/git/ssh/authorize`.
+/// Authorization decision returned by `cloud` `/v1/ssh/authorize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthGrant {
     pub repo_key: String,
@@ -608,7 +608,7 @@ pub trait PackDispatcher: Send + Sync {
     ) -> io::Result<i32>;
 }
 
-/// Pure-PQ binary ZAP v2 client for `cloud` `POST /v1/git/ssh/authorize`.
+/// Pure-PQ binary ZAP v2 client for `cloud` `POST /v1/ssh/authorize`.
 pub struct CloudZapAuthorizer {
     target: ZapTarget,
     server_name: String,
@@ -1174,7 +1174,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
 
-        // 1. Mock cloud /v1/git/ssh/authorize over ZAP v2 unix socket.
+        // 1. Mock cloud /v1/ssh/authorize over ZAP v2 unix socket.
         let auth_sock = dir.join("cloud-auth.sock");
         let auth_ln = UnixListener::bind(&auth_sock).expect("bind auth sock");
         let auth_thread = std::thread::spawn(move || {
