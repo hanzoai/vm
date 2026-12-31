@@ -23,11 +23,40 @@ pub(crate) struct Scopes {
 
 pub(crate) struct Leaf(PathBuf);
 
+const LEAF_RMDIR_ATTEMPTS: usize = 10;
+const LEAF_RMDIR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn remove_leaf_dir_with<F>(
+    attempts: usize,
+    delay: std::time::Duration,
+    mut rmdir: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    for attempt in 0..attempts {
+        match rmdir() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt + 1 < attempts => {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("attempts must be non-zero")
+}
+
 impl Drop for Leaf {
     fn drop(&mut self) {
-        // rmdir refuses a populated group. Leave it for the operator rather
-        // than killing or migrating any unexpected remaining processes.
-        if let Err(e) = fs::remove_dir(&self.0) {
+        // rmdir refuses a populated group. Retry briefly only on transient
+        // kernel EBUSY while exiting PID-namespace tasks drain; never kill
+        // or migrate unexpected remaining processes.
+        if let Err(e) = remove_leaf_dir_with(LEAF_RMDIR_ATTEMPTS, LEAF_RMDIR_RETRY_DELAY, || {
+            fs::remove_dir(&self.0)
+        }) {
             tracing::warn!(path = %self.0.display(), error = %e, "failed to remove workload cgroup");
         }
     }
@@ -244,6 +273,53 @@ mod tests {
         // successful target must never be launched when pre_exec fails.
         join_before_exec(&mut cmd, File::open("/dev/null").unwrap());
         assert_eq!(cmd.spawn().unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn remove_leaf_dir_retries_transient_ebusy_and_ignores_not_found() {
+        let mut calls = 0usize;
+        remove_leaf_dir_with(4, std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+
+        let mut not_found_calls = 0usize;
+        remove_leaf_dir_with(4, std::time::Duration::ZERO, || {
+            not_found_calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap();
+        assert_eq!(not_found_calls, 1);
+
+        let mut exhausted_calls = 0usize;
+        let err = remove_leaf_dir_with(3, std::time::Duration::ZERO, || {
+            exhausted_calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EBUSY))
+        })
+        .unwrap_err();
+        assert_eq!(exhausted_calls, 3);
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+
+        let mut other_calls = 0usize;
+        let err = remove_leaf_dir_with(4, std::time::Duration::ZERO, || {
+            other_calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        })
+        .unwrap_err();
+        assert_eq!(other_calls, 1);
+        assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+
+        let dir = tempfile::tempdir().unwrap();
+        let leaf_path = dir.path().join(ID);
+        fs::create_dir(&leaf_path).unwrap();
+        drop(Leaf(leaf_path.clone()));
+        assert!(!leaf_path.exists());
     }
 
     #[test]
