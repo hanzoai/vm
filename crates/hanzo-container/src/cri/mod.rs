@@ -627,6 +627,17 @@ impl CriService {
             .images
             .rootfs_dir(&config.image.image)
             .or_else(|| self.images.rootfs_dir(&image_ref));
+        let display_ref = {
+            let trimmed = config.image.image.trim();
+            if trimmed.is_empty() {
+                "<empty>"
+            } else {
+                trimmed
+            }
+        };
+        let Some(src_rootfs) = image_rootfs else {
+            bail!("image rootfs missing on disk for {display_ref}; re-pull required");
+        };
 
         let cname = if config.metadata.name.is_empty() {
             "container".to_string()
@@ -672,16 +683,12 @@ impl CriService {
         }
         write_oci_bundle(&bundle_dir, &spec)?;
 
-        let overlay_dir = if let Some(src_rootfs) = image_rootfs {
-            match materialize_rootfs(&src_rootfs, &bundle_dir.join("rootfs"), &container_id) {
-                Ok(ovl) => ovl,
-                Err(err) => {
-                    let _ = std::fs::remove_dir_all(&bundle_dir);
-                    return Err(err);
-                }
+        let overlay_dir = match materialize_rootfs(&src_rootfs, &bundle_dir.join("rootfs"), &container_id) {
+            Ok(ovl) => ovl,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&bundle_dir);
+                return Err(err);
             }
-        } else {
-            None
         };
 
         if let Err(err) = self.runtime.create(CreateParams {
@@ -1216,6 +1223,15 @@ fi
             tmp.path().join("records"),
         );
         let svc = CriService::with_cni(rt, tmp.path().to_path_buf(), cni);
+        svc.pull_image(
+            CriImageSpec {
+                image: "oci-local://busybox:1.36".into(),
+                annotations: BTreeMap::new(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
 
         let sb_res = svc
             .run_pod_sandbox(
@@ -1434,5 +1450,122 @@ fi
 
         fs::write(&release_flag, b"go").unwrap();
         stop_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn create_container_fails_closed_when_rootfs_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let svc = CriService::new(rt, tmp.path().to_path_buf());
+        let TaskRpcResult::CriRunPodSandbox(sb) = svc
+            .run_pod_sandbox(CriPodSandboxConfig::default(), "hanzo-vm".into())
+            .unwrap()
+        else {
+            panic!("expected sandbox result");
+        };
+        let sb_id = sb.pod_sandbox_id;
+
+        // 1. Un-pulled image fails closed without creating a container bundle.
+        let err = svc
+            .create_container(
+                sb_id.clone(),
+                CriContainerConfig {
+                    metadata: CriContainerMetadata {
+                        name: "missing".into(),
+                        attempt: 0,
+                    },
+                    image: CriImageSpec {
+                        image: "oci.hanzo.ai/hanzoai/runner:1.0.2".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "image rootfs missing on disk for oci.hanzo.ai/hanzoai/runner:1.0.2; re-pull required"
+            ),
+            "unexpected error: {err}"
+        );
+        let bundle_count = std::fs::read_dir(tmp.path().join("cri/bundles"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("ctr-"))
+            .count();
+        assert_eq!(bundle_count, 0);
+
+        // 2. Pulled image whose rootfs was removed from disk also fails closed and self-heals on ImageStatus + PullImage.
+        let image_spec = CriImageSpec {
+            image: "oci-local://ghost-ctr:1".into(),
+            ..Default::default()
+        };
+        let TaskRpcResult::CriPullImage(pulled) =
+            svc.pull_image(image_spec.clone(), None, None).unwrap()
+        else {
+            panic!("expected pull result");
+        };
+        let rootfs = svc.images.rootfs_dir(&pulled.image_ref).unwrap();
+        std::fs::remove_dir_all(&rootfs).unwrap();
+
+        let err = svc
+            .create_container(
+                sb_id.clone(),
+                CriContainerConfig {
+                    metadata: CriContainerMetadata {
+                        name: "ghost".into(),
+                        attempt: 0,
+                    },
+                    image: CriImageSpec {
+                        image: "ghost-ctr:1".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("image rootfs missing on disk for ghost-ctr:1; re-pull required"),
+            "unexpected error: {err}"
+        );
+
+        let TaskRpcResult::CriImageStatus(st) = svc
+            .image_status(
+                CriImageSpec {
+                    image: "ghost-ctr:1".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected image status result");
+        };
+        assert!(st.image.is_none());
+
+        svc.pull_image(image_spec, None, None).unwrap();
+        assert!(
+            svc.create_container(
+                sb_id,
+                CriContainerConfig {
+                    metadata: CriContainerMetadata {
+                        name: "recovered".into(),
+                        attempt: 0,
+                    },
+                    image: CriImageSpec {
+                        image: "ghost-ctr:1".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_ok()
+        );
     }
 }

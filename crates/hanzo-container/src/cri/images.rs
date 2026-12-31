@@ -81,6 +81,16 @@ impl ImageStore {
         Ok(())
     }
 
+    fn dir_for_id(&self, id: &str) -> Option<PathBuf> {
+        let hex = id.strip_prefix("sha256:")?;
+        (hex.len() >= 24).then(|| self.images_dir.join(&hex[..24]))
+    }
+
+    fn rootfs_exists(&self, id: &str) -> bool {
+        self.dir_for_id(id)
+            .is_some_and(|dir| dir.join("rootfs").is_dir())
+    }
+
     /// The image id for `raw_ref` when it is indexed and its rootfs is unpacked.
     fn cached(&self, raw_ref: &str, normalized: &str) -> Option<String> {
         let candidate = {
@@ -88,11 +98,7 @@ impl ImageStore {
             let existing = map
                 .values()
                 .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
-            let hex = existing.id.strip_prefix("sha256:")?;
-            if hex.len() < 24 {
-                return None;
-            }
-            (existing.id.clone(), self.images_dir.join(&hex[..24]).join("rootfs"))
+            (existing.id.clone(), self.dir_for_id(&existing.id)?.join("rootfs"))
         };
         candidate.1.is_dir().then_some(candidate.0)
     }
@@ -139,11 +145,7 @@ impl ImageStore {
     fn image_dir(&self, query: &str) -> Option<PathBuf> {
         let map = self.snapshot();
         let img = map.values().find(|img| image_matches(img, query))?;
-        let hex = img.id.strip_prefix("sha256:")?;
-        if hex.len() < 24 {
-            return None;
-        }
-        Some(self.images_dir.join(&hex[..24]))
+        self.dir_for_id(&img.id)
     }
 
     pub fn list(&self, filter: Option<CriImageFilter>) -> Result<CriListImagesResult> {
@@ -160,13 +162,41 @@ impl ImageStore {
         Ok(CriListImagesResult { images })
     }
 
+    fn evict_stale_matching(&self, query: &str) -> Result<Option<CriImage>> {
+        let _writer = self.writer.lock().unwrap();
+        let snapshot = self.snapshot();
+        let stale_ids: Vec<String> = snapshot
+            .values()
+            .filter(|img| image_matches(img, query) && !self.rootfs_exists(&img.id))
+            .map(|img| img.id.clone())
+            .collect();
+        let live = snapshot
+            .values()
+            .find(|img| image_matches(img, query) && self.rootfs_exists(&img.id))
+            .cloned();
+        if !stale_ids.is_empty() {
+            let mut next = (*snapshot).clone();
+            for id in &stale_ids {
+                next.remove(id);
+            }
+            self.publish(next)?;
+        }
+        Ok(live)
+    }
+
     pub fn status(&self, image: CriImageSpec, verbose: bool) -> Result<CriImageStatusResult> {
         ensure!(!image.image.is_empty(), "image reference must not be empty");
-        let map = self.snapshot();
-        let found = map
-            .values()
-            .find(|img| image_matches(img, &image.image))
-            .cloned();
+        let candidate = {
+            let map = self.snapshot();
+            map.values()
+                .find(|img| image_matches(img, &image.image))
+                .cloned()
+        };
+        let found = match candidate {
+            Some(img) if self.rootfs_exists(&img.id) => Some(img),
+            Some(_) => self.evict_stale_matching(&image.image)?,
+            None => None,
+        };
         let mut info = BTreeMap::new();
         if verbose {
             if let Some(ref img) = found {
@@ -850,5 +880,51 @@ mod tests {
         let measured = std::fs::metadata(&file).unwrap().blocks() * 512;
         assert_eq!(dir_usage(dir.path()).unwrap(), (measured, 1));
         assert!(dir_usage(&file).is_err());
+    }
+
+    #[test]
+    fn status_evicts_stale_entry_and_returns_none_when_rootfs_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path().to_owned());
+        let pulled = store.pull(local("ghost"), None, None).unwrap();
+        let spec_by_tag = CriImageSpec {
+            image: "ghost:1".into(),
+            ..Default::default()
+        };
+        let spec_by_id = CriImageSpec {
+            image: pulled.image_ref.clone(),
+            ..Default::default()
+        };
+
+        assert!(store.status(spec_by_tag.clone(), true).unwrap().image.is_some());
+
+        // Simulate an externally deleted rootfs directory while index.json still lists it.
+        let rootfs = store.rootfs_dir(&pulled.image_ref).unwrap();
+        std::fs::remove_dir_all(&rootfs).unwrap();
+
+        let status = store.status(spec_by_tag.clone(), true).unwrap();
+        assert!(status.image.is_none());
+        assert!(status.info.is_empty());
+        assert_eq!(store.count(), 0);
+        assert_eq!(ImageStore::open(dir.path().to_owned()).count(), 0);
+
+        // Also verify lookup by sha256 digest when the whole image directory is missing.
+        let pulled2 = store.pull(local("ghost2"), None, None).unwrap();
+        let img_dir2 = store.dir_for_id(&pulled2.image_ref).unwrap();
+        std::fs::remove_dir_all(&img_dir2).unwrap();
+        let spec_by_id2 = CriImageSpec {
+            image: pulled2.image_ref.clone(),
+            ..Default::default()
+        };
+        assert!(store.status(spec_by_id2.clone(), false).unwrap().image.is_none());
+        assert_eq!(store.count(), 0);
+
+        // A subsequent pull heals the entry and status reports it present again.
+        let repulled = store.pull(local("ghost"), None, None).unwrap();
+        assert_eq!(repulled.image_ref, pulled.image_ref);
+        assert_eq!(
+            store.status(spec_by_id, false).unwrap().image.unwrap().id,
+            pulled.image_ref
+        );
     }
 }
