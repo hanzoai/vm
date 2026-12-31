@@ -2821,6 +2821,15 @@ mod tests {
             dir.join("records"),
         );
         let svc = CriService::with_cni(rt.clone(), dir.to_owned(), cni);
+        svc.pull_image(
+            CriImageSpec {
+                image: "oci-local://db:1".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
         let create = |namespace: &str, uid: &str| {
             let pod = CriPodSandboxConfig {
                 metadata: CriPodSandboxMetadata {
