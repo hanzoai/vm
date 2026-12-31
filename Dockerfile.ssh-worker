@@ -1,0 +1,41 @@
+# Multi-arch production image for oci.hanzo.ai/hanzoai/ssh-worker
+# Packaging both isolated microVM Git workers:
+#   - ssh-worker (Pure-PQ SSH KEX mlkem768x25519-sha256 -> Pure-PQ ZAP /v1/ssh/authorize)
+#   - git-worker (AF_VSOCK / ZAP v2 sandbox pack executor + hardened git)
+#
+# Matches deploy/k3s-cloud/canary/ssh-worker-k3s.yaml:
+#   UID/GID 65500, read-only rootfs, zero capabilities, zero host credentials.
+
+FROM rust:1-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+ENV RUSTC_WRAPPER="" \
+    CARGO_BUILD_RUSTC_WRAPPER="" \
+    CARGO_INCREMENTAL=0
+
+RUN cargo build --release --locked -p ssh-worker -p git-worker && \
+    mkdir -p /out/bin && \
+    cp target/release/ssh-worker target/release/git-worker /out/bin/
+
+FROM debian:bookworm-slim AS runtime
+LABEL org.opencontainers.image.source="https://github.com/hanzoai/vm" \
+      org.opencontainers.image.title="hanzo-ssh-worker" \
+      org.opencontainers.image.description="Hardware-isolated on-demand Pure-PQ Git SSH & pack microVM workers"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates git && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 65500 hanzo-worker && \
+    useradd -u 65500 -g 65500 -M -d /nonexistent -s /usr/sbin/nologin hanzo-worker
+
+COPY --from=builder /out/bin/ssh-worker /usr/local/bin/ssh-worker
+COPY --from=builder /out/bin/git-worker /usr/local/bin/git-worker
+
+USER 65500:65500
+
+EXPOSE 2222
+
+ENTRYPOINT ["/usr/local/bin/ssh-worker"]

@@ -132,9 +132,10 @@ pub fn parse_git_command(raw: &str) -> Result<ParsedGitCommand, CommandError> {
         _ => return Err(CommandError::new("unsupported ssh command")),
     };
 
-    let unwrapped = if arg.len() >= 2 && arg.starts_with('\'') && arg.ends_with('\'') {
-        &arg[1..arg.len() - 1]
-    } else if arg.len() >= 2 && arg.starts_with('"') && arg.ends_with('"') {
+    let unwrapped = if arg.len() >= 2
+        && ((arg.starts_with('\'') && arg.ends_with('\''))
+            || (arg.starts_with('"') && arg.ends_with('"')))
+    {
         &arg[1..arg.len() - 1]
     } else {
         arg

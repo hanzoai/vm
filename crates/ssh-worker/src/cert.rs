@@ -470,6 +470,7 @@ pub(crate) fn put_ssh_u32(dst: &mut Vec<u8>, v: u32) {
     dst.extend_from_slice(&v.to_be_bytes());
 }
 
+#[cfg(test)]
 pub(crate) fn put_ssh_u64(dst: &mut Vec<u8>, v: u64) {
     dst.extend_from_slice(&v.to_be_bytes());
 }

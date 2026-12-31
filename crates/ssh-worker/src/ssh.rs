@@ -226,7 +226,7 @@ impl<R: Read> SshPacketReader<R> {
             self.inner.read_exact(&mut enc_len)?;
             let dec_len = opening.decrypt_packet_length(seq, enc_len);
             let pkt_len = u32::from_be_bytes(dec_len) as usize;
-            if !(8..=MAX_SSH_PACKET_LEN).contains(&pkt_len) || pkt_len % 8 != 0 {
+            if !(8..=MAX_SSH_PACKET_LEN).contains(&pkt_len) || !pkt_len.is_multiple_of(8) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "SSH packet length out of bounds",
@@ -253,7 +253,7 @@ impl<R: Read> SshPacketReader<R> {
             let mut len_buf = [0u8; 4];
             self.inner.read_exact(&mut len_buf)?;
             let pkt_len = u32::from_be_bytes(len_buf) as usize;
-            if !(8..=MAX_SSH_PACKET_LEN).contains(&pkt_len) || (4 + pkt_len) % 8 != 0 {
+            if !(8..=MAX_SSH_PACKET_LEN).contains(&pkt_len) || !(4 + pkt_len).is_multiple_of(8) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "cleartext SSH packet length out of bounds",
@@ -1518,7 +1518,6 @@ where
                 if let Some(h) = exec_handle.take() {
                     let _ = h.join();
                 }
-                active_peer_channel = None;
                 break;
             }
             _ => continue,

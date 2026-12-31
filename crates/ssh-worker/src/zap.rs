@@ -1346,12 +1346,20 @@ mod tests {
             let (mut s, _) = gw_ln.accept().expect("accept gw");
             let mut rbuf = Vec::new();
             assert!(read_zap_frame(&mut s, &mut rbuf).expect("read gw req"));
-            let op_req = decode_op_request(&rbuf).expect("decode gw op req");
-            let gw_req = GitWorkerRequest::decode(op_req.payload).expect("decode gw req");
-            assert_eq!(gw_req.op, GitOp::UploadPack);
-            assert_eq!(gw_req.repo_key, "acme/_/app");
-            assert!(gw_req.single_shot());
-            assert!(gw_req.has_stdin());
+            let (stream_id, is_upload, is_single_shot, has_stdin) = {
+                let op_req = decode_op_request(&rbuf).expect("decode gw op req");
+                let gw_req = GitWorkerRequest::decode(op_req.payload).expect("decode gw req");
+                assert_eq!(gw_req.repo_key, "acme/_/app");
+                (
+                    op_req.stream_id.to_owned(),
+                    gw_req.op == GitOp::UploadPack,
+                    gw_req.single_shot(),
+                    gw_req.has_stdin(),
+                )
+            };
+            assert!(is_upload);
+            assert!(is_single_shot);
+            assert!(has_stdin);
 
             let mut received_stdin = Vec::new();
             loop {
@@ -1365,7 +1373,7 @@ mod tests {
             assert_eq!(received_stdin, b"0000want-pack");
 
             let mut wbuf = Vec::new();
-            let out_sf = encode_stream_frame(op_req.stream_id, 0, STREAM_FLAG_DATA, b"PACK-BYTES");
+            let out_sf = encode_stream_frame(&stream_id, 0, STREAM_FLAG_DATA, b"PACK-BYTES");
             write_zap_frame(&mut s, &mut wbuf, &out_sf).expect("write stdout sf");
             let gw_resp = GitWorkerResponse {
                 exit_code: 0,
