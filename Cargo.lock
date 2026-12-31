@@ -1684,6 +1684,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ssh-worker"
+version = "2.2.22"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "git-worker",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sha2",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
