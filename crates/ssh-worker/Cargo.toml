@@ -1,6 +1,6 @@
 [package]
 name = "ssh-worker"
-version = "2.2.23"
+version = "2.2.24"
 edition = "2021"
 description = "Hardware-isolated on-demand Pure-PQ Git SSH worker and ZAP v2 dispatcher for Hanzo VM"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.22"
-git-worker = { version = "2.2.23", path = "../git-worker" }
+git-worker = { version = "2.2.24", path = "../git-worker" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs"] }
