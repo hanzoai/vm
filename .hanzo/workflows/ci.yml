@@ -10,10 +10,8 @@ on:
   pull_request:
   workflow_dispatch:
 
-concurrency:
-  group: vm-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+# No concurrency: here. The Factory gives a branch's queue to its newest commit;
+# a job that has started finishes, and every tag builds.
 env:
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
