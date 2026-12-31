@@ -216,7 +216,8 @@ fn load_host_key(path: Option<&Path>) -> io::Result<HostKey> {
     };
     let key = PrivateKeyDer::from_pem_file(p)
         .map_err(|e| io::Error::other(format!("load host key {}: {e}", p.display())))?;
-    HostKey::from_pkcs8_ed25519(key.secret_der())
+    HostKey::from_pkcs8_mldsa65(key.secret_der())
+        .or_else(|_| HostKey::from_pkcs8_ed25519(key.secret_der()))
 }
 
 fn load_user_cas(paths: &[PathBuf]) -> io::Result<Vec<SshPublicKey>> {
@@ -283,6 +284,7 @@ fn run(cli: CliArgs) -> io::Result<()> {
         }
         #[cfg(unix)]
         ListenTarget::Unix(path) => {
+            use std::os::unix::fs::PermissionsExt;
             if path.exists() {
                 let _ = fs::remove_file(&path);
             }
@@ -290,6 +292,7 @@ fn run(cli: CliArgs) -> io::Result<()> {
                 fs::create_dir_all(parent)?;
             }
             let ln = std::os::unix::net::UnixListener::bind(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             let res = ssh_worker::server::serve_unix_with_idle_timeout(
                 ln,
                 cfg,

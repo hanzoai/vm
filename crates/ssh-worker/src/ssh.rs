@@ -23,11 +23,11 @@ use aws_lc_rs::aead::chacha20_poly1305_openssh::{
     OpeningKey, SealingKey, KEY_LEN as CHACHA_KEY_LEN, PACKET_LENGTH_LEN, TAG_LEN,
 };
 use aws_lc_rs::agreement::{self, PrivateKey as X25519PrivateKey, UnparsedPublicKey, X25519};
-use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
+use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_1024, ML_KEM_768};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use git_worker::protocol::MAX_STDERR_BYTES;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 use crate::cert::{
     put_ssh_str, put_ssh_u32, IamCertVerifier, PublicKeyAlg, SshPublicKey, VerifiedIdentity,
@@ -39,12 +39,20 @@ use crate::zap::{Authorizer, PackDispatcher};
 /// SSH server identification banner.
 pub const SERVER_BANNER: &str = "SSH-2.0-hanzo-ssh-worker";
 
-/// Strictly enforced post-quantum hybrid KEX algorithm (OpenSSH 9.9+).
+/// Pure post-quantum ML-KEM-1024 SSH KEX (zero X25519) for Hanzo PQ SSH clients.
+pub const PURE_PQ_KEX_ALGORITHM: &str = "mlkem1024-sha384@hanzo.ai";
+
+/// Strictly enforced post-quantum hybrid KEX algorithm for external OpenSSH 9.9+/10 edge clients.
 pub const PQ_KEX_ALGORITHM: &str = "mlkem768x25519-sha256";
+
+/// Server KEXINIT advertisement: Pure-PQ ML-KEM-1024 preferred first, OpenSSH 10
+/// hybrid ML-KEM-768+X25519 second; zero classical fallback.
+pub const SERVER_PQ_KEX_ALGORITHMS: &str = "mlkem1024-sha384@hanzo.ai,mlkem768x25519-sha256";
 
 /// Strictly enforced AEAD cipher.
 pub const SSH_CIPHER_CHACHA20: &str = "chacha20-poly1305@openssh.com";
 
+const MLKEM1024_EK_LEN: usize = 1568;
 const MLKEM768_EK_LEN: usize = 1184;
 const X25519_PK_LEN: usize = 32;
 const HYBRID_C_INIT_LEN: usize = MLKEM768_EK_LEN + X25519_PK_LEN;
@@ -115,6 +123,13 @@ impl HostKey {
             io::Error::new(io::ErrorKind::InvalidData, "invalid Ed25519 PKCS#8 key")
         })?;
         Ok(Self::Ed25519(kp))
+    }
+
+    pub fn from_pkcs8_mldsa65(der: &[u8]) -> io::Result<Self> {
+        let kp = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, der).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid ML-DSA-65 PKCS#8 key")
+        })?;
+        Ok(Self::MlDsa65(kp))
     }
 
     pub fn from_seed_ed25519(seed: &[u8]) -> io::Result<Self> {
@@ -407,7 +422,7 @@ fn build_server_kexinit(host_key_alg: &str, rng: &SystemRandom) -> io::Result<Ve
     let mut pkt = Vec::with_capacity(256);
     pkt.push(SSH_MSG_KEXINIT);
     pkt.extend_from_slice(&cookie);
-    put_ssh_str(&mut pkt, PQ_KEX_ALGORITHM.as_bytes()); // kex_algorithms (PQ ONLY)
+    put_ssh_str(&mut pkt, SERVER_PQ_KEX_ALGORITHMS.as_bytes()); // kex_algorithms (Pure-PQ + OpenSSH PQ ONLY)
     put_ssh_str(&mut pkt, host_key_alg.as_bytes()); // server_host_key_algorithms
     put_ssh_str(&mut pkt, SSH_CIPHER_CHACHA20.as_bytes()); // encryption c->s
     put_ssh_str(&mut pkt, SSH_CIPHER_CHACHA20.as_bytes()); // encryption s->c
@@ -469,10 +484,10 @@ struct KexHashInput<'a> {
     k_s: &'a [u8],
     c_init: &'a [u8],
     s_reply: &'a [u8],
-    k_shared: &'a [u8; 32],
+    k_shared: &'a [u8],
 }
 
-fn compute_exchange_hash(input: &KexHashInput<'_>) -> [u8; 32] {
+fn encode_exchange_hash_input(input: &KexHashInput<'_>) -> Vec<u8> {
     let mut h_input = Vec::with_capacity(
         input.v_c.len()
             + input.v_s.len()
@@ -492,19 +507,24 @@ fn compute_exchange_hash(input: &KexHashInput<'_>) -> [u8; 32] {
     put_ssh_str(&mut h_input, input.s_reply);
     // draft-ietf-sshm-mlkem-hybrid-kex §3.2: K is encoded as SSH string, not mpint.
     put_ssh_str(&mut h_input, input.k_shared);
-    let digest = Sha256::digest(&h_input);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    h_input
 }
 
-fn derive_chacha_key(
-    k_shared: &[u8; 32],
-    h: &[u8; 32],
+fn compute_exchange_hash_sha256(input: &KexHashInput<'_>) -> Vec<u8> {
+    Sha256::digest(encode_exchange_hash_input(input)).to_vec()
+}
+
+fn compute_exchange_hash_sha384(input: &KexHashInput<'_>) -> Vec<u8> {
+    Sha384::digest(encode_exchange_hash_input(input)).to_vec()
+}
+
+fn derive_chacha_key_sha256(
+    k_shared: &[u8],
+    h: &[u8],
     letter: u8,
-    session_id: &[u8; 32],
+    session_id: &[u8],
 ) -> [u8; CHACHA_KEY_LEN] {
-    let mut prefix = Vec::with_capacity(4 + 32 + 32);
+    let mut prefix = Vec::with_capacity(4 + k_shared.len() + h.len());
     put_ssh_str(&mut prefix, k_shared);
     prefix.extend_from_slice(h);
 
@@ -525,11 +545,65 @@ fn derive_chacha_key(
     key
 }
 
+fn derive_chacha_key_sha384(
+    k_shared: &[u8],
+    h: &[u8],
+    letter: u8,
+    session_id: &[u8],
+) -> [u8; CHACHA_KEY_LEN] {
+    let mut prefix = Vec::with_capacity(4 + k_shared.len() + h.len());
+    put_ssh_str(&mut prefix, k_shared);
+    prefix.extend_from_slice(h);
+
+    let mut d1 = Sha384::new();
+    d1.update(&prefix);
+    d1.update([letter]);
+    d1.update(session_id);
+    let k1 = d1.finalize();
+
+    let mut d2 = Sha384::new();
+    d2.update(&prefix);
+    d2.update(k1);
+    let k2 = d2.finalize();
+
+    let mut key = [0u8; CHACHA_KEY_LEN];
+    key[..48].copy_from_slice(&k1);
+    key[48..].copy_from_slice(&k2[..CHACHA_KEY_LEN - 48]);
+    key
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NegotiatedKex {
+    PureMlKem1024Sha384,
+    HybridMlKem768X25519Sha256,
+}
+
+impl NegotiatedKex {
+    fn select(client_kex_list: &str) -> Option<Self> {
+        // RFC 4253 §7.1: pick the first algorithm in client's list that server supports.
+        for item in client_kex_list.split(',') {
+            match item.trim() {
+                PURE_PQ_KEX_ALGORITHM => return Some(Self::PureMlKem1024Sha384),
+                PQ_KEX_ALGORITHM => return Some(Self::HybridMlKem768X25519Sha256),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PureMlKem1024Sha384 => PURE_PQ_KEX_ALGORITHM,
+            Self::HybridMlKem768X25519Sha256 => PQ_KEX_ALGORITHM,
+        }
+    }
+}
+
 fn perform_pq_kex<R: Read, W: Write>(
     reader: &mut SshPacketReader<R>,
     writer: &mut SshPacketWriter<W>,
     host_key: &HostKey,
-) -> io::Result<[u8; 32]> {
+) -> io::Result<Vec<u8>> {
     // Exchange identification banners.
     writer
         .inner
@@ -537,24 +611,24 @@ fn perform_pq_kex<R: Read, W: Write>(
     writer.inner.flush()?;
     let client_banner = read_banner(&mut reader.inner)?;
 
-    // Send server KEXINIT (advertising mlkem768x25519-sha256 ONLY).
+    // Send server KEXINIT (advertising Pure-PQ ML-KEM-1024 and OpenSSH PQ hybrid ONLY).
     let server_kexinit = build_server_kexinit(host_key.alg_name(), &writer.rng)?;
     writer.write_packet(&server_kexinit)?;
 
     let client_kexinit = reader.read_packet()?;
     let parsed_ci = parse_kexinit(&client_kexinit)?;
 
-    // Strict PQ KEX enforcement — zero classical fallback.
-    if !name_list_contains(&parsed_ci.kex_algs, PQ_KEX_ALGORITHM) {
+    // Strict PQ KEX enforcement — zero classical fallback (rejects curve25519/ecdh/dh).
+    let Some(selected_kex) = NegotiatedKex::select(&parsed_ci.kex_algs) else {
         writer.send_disconnect(
             SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
-            "Pure-PQ SSH requires mlkem768x25519-sha256 key exchange",
+            "Pure-PQ SSH requires mlkem1024-sha384@hanzo.ai or mlkem768x25519-sha256 key exchange",
         );
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "client does not offer mlkem768x25519-sha256",
+            "client does not offer mlkem1024-sha384@hanzo.ai or mlkem768x25519-sha256",
         ));
-    }
+    };
     if !name_list_contains(&parsed_ci.host_key_algs, host_key.alg_name()) {
         writer.send_disconnect(
             SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
@@ -588,12 +662,12 @@ fn perform_pq_kex<R: Read, W: Write>(
             .next()
             .unwrap_or("")
             .trim();
-        if first_client_kex != PQ_KEX_ALGORITHM || first_client_hk != host_key.alg_name() {
+        if first_client_kex != selected_kex.as_str() || first_client_hk != host_key.alg_name() {
             let _ = reader.read_packet()?;
         }
     }
 
-    // Receive SSH_MSG_KEX_HYBRID_INIT (msg 30): string C_INIT (1184 B ML-KEM-768 EK || 32 B X25519 PK).
+    // Receive SSH_MSG_KEX_HYBRID_INIT (msg 30): string C_INIT.
     let init_pkt = reader.read_packet()?;
     if init_pkt.is_empty() || init_pkt[0] != SSH_MSG_KEX_HYBRID_INIT {
         writer.send_disconnect(
@@ -609,62 +683,93 @@ fn perform_pq_kex<R: Read, W: Write>(
     let c_init = r
         .read_bytes()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.message))?;
-    if c_init.len() != HYBRID_C_INIT_LEN {
-        writer.send_disconnect(
-            SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
-            "invalid mlkem768x25519 C_INIT length",
-        );
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid mlkem768x25519 C_INIT length",
-        ));
-    }
 
-    let (client_kem_ek_bytes, client_x25519_pk_bytes) = c_init.split_at(MLKEM768_EK_LEN);
+    let (k_shared, s_reply): (Vec<u8>, Vec<u8>) = match selected_kex {
+        NegotiatedKex::PureMlKem1024Sha384 => {
+            if c_init.len() != MLKEM1024_EK_LEN {
+                writer.send_disconnect(
+                    SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
+                    "invalid mlkem1024-sha384 C_INIT length",
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid mlkem1024-sha384 C_INIT length",
+                ));
+            }
+            let client_ek = EncapsulationKey::new(&ML_KEM_1024, c_init).map_err(|_| {
+                writer.send_disconnect(
+                    SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
+                    "invalid ML-KEM-1024 encapsulation key",
+                );
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ML-KEM-1024 encapsulation key",
+                )
+            })?;
+            let (kem_ct, kem_ss) = client_ek
+                .encapsulate()
+                .map_err(|_| io::Error::other("ML-KEM-1024 encapsulate failed"))?;
+            let k_digest = Sha384::digest(kem_ss.as_ref());
+            (k_digest.to_vec(), kem_ct.as_ref().to_vec())
+        }
+        NegotiatedKex::HybridMlKem768X25519Sha256 => {
+            if c_init.len() != HYBRID_C_INIT_LEN {
+                writer.send_disconnect(
+                    SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
+                    "invalid mlkem768x25519 C_INIT length",
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid mlkem768x25519 C_INIT length",
+                ));
+            }
+            let (client_kem_ek_bytes, client_x25519_pk_bytes) = c_init.split_at(MLKEM768_EK_LEN);
 
-    // ML-KEM-768 encapsulation.
-    let client_ek = EncapsulationKey::new(&ML_KEM_768, client_kem_ek_bytes).map_err(|_| {
-        writer.send_disconnect(
-            SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
-            "invalid ML-KEM-768 encapsulation key",
-        );
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid ML-KEM-768 encapsulation key",
-        )
-    })?;
-    let (kem_ct, kem_ss) = client_ek
-        .encapsulate()
-        .map_err(|_| io::Error::other("ML-KEM-768 encapsulate failed"))?;
+            // ML-KEM-768 encapsulation.
+            let client_ek =
+                EncapsulationKey::new(&ML_KEM_768, client_kem_ek_bytes).map_err(|_| {
+                    writer.send_disconnect(
+                        SSH_DISCONNECT_KEY_EXCHANGE_FAILED,
+                        "invalid ML-KEM-768 encapsulation key",
+                    );
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid ML-KEM-768 encapsulation key",
+                    )
+                })?;
+            let (kem_ct, kem_ss) = client_ek
+                .encapsulate()
+                .map_err(|_| io::Error::other("ML-KEM-768 encapsulate failed"))?;
 
-    // X25519 ephemeral key agreement.
-    let server_x25519 = X25519PrivateKey::generate(&X25519)
-        .map_err(|_| io::Error::other("X25519 keygen failed"))?;
-    let server_x25519_pub = server_x25519
-        .compute_public_key()
-        .map_err(|_| io::Error::other("X25519 pubkey failed"))?;
-    let x25519_ss = agreement::agree(
-        &server_x25519,
-        UnparsedPublicKey::new(&X25519, client_x25519_pk_bytes),
-        io::Error::new(io::ErrorKind::InvalidData, "X25519 key agreement failed"),
-        |ss| Ok(ss.to_vec()),
-    )?;
+            // X25519 ephemeral key agreement.
+            let server_x25519 = X25519PrivateKey::generate(&X25519)
+                .map_err(|_| io::Error::other("X25519 keygen failed"))?;
+            let server_x25519_pub = server_x25519
+                .compute_public_key()
+                .map_err(|_| io::Error::other("X25519 pubkey failed"))?;
+            let x25519_ss = agreement::agree(
+                &server_x25519,
+                UnparsedPublicKey::new(&X25519, client_x25519_pk_bytes),
+                io::Error::new(io::ErrorKind::InvalidData, "X25519 key agreement failed"),
+                |ss| Ok(ss.to_vec()),
+            )?;
 
-    // Shared secret K = SHA-256(kem_ss || x25519_ss).
-    let mut k_hasher = Sha256::new();
-    k_hasher.update(kem_ss.as_ref());
-    k_hasher.update(&x25519_ss);
-    let k_digest = k_hasher.finalize();
-    let mut k_shared = [0u8; 32];
-    k_shared.copy_from_slice(&k_digest);
+            // Shared secret K = SHA-256(kem_ss || x25519_ss).
+            let mut k_hasher = Sha256::new();
+            k_hasher.update(kem_ss.as_ref());
+            k_hasher.update(&x25519_ss);
+            let k_digest = k_hasher.finalize();
 
-    // S_REPLY = kem_ct (1088 B) || server_x25519_pub (32 B).
-    let mut s_reply = Vec::with_capacity(kem_ct.as_ref().len() + X25519_PK_LEN);
-    s_reply.extend_from_slice(kem_ct.as_ref());
-    s_reply.extend_from_slice(server_x25519_pub.as_ref());
+            // S_REPLY = kem_ct (1088 B) || server_x25519_pub (32 B).
+            let mut reply = Vec::with_capacity(kem_ct.as_ref().len() + X25519_PK_LEN);
+            reply.extend_from_slice(kem_ct.as_ref());
+            reply.extend_from_slice(server_x25519_pub.as_ref());
+            (k_digest.to_vec(), reply)
+        }
+    };
 
     let k_s = host_key.public_key().to_wire();
-    let exchange_hash = compute_exchange_hash(&KexHashInput {
+    let hash_input = KexHashInput {
         v_c: &client_banner,
         v_s: SERVER_BANNER,
         i_c: &client_kexinit,
@@ -673,7 +778,11 @@ fn perform_pq_kex<R: Read, W: Write>(
         c_init,
         s_reply: &s_reply,
         k_shared: &k_shared,
-    });
+    };
+    let exchange_hash = match selected_kex {
+        NegotiatedKex::PureMlKem1024Sha384 => compute_exchange_hash_sha384(&hash_input),
+        NegotiatedKex::HybridMlKem768X25519Sha256 => compute_exchange_hash_sha256(&hash_input),
+    };
     let sig_of_h = host_key.sign_ssh(&exchange_hash)?;
 
     let mut reply_pkt = Vec::with_capacity(16 + k_s.len() + s_reply.len() + sig_of_h.len());
@@ -694,8 +803,16 @@ fn perform_pq_kex<R: Read, W: Write>(
         ));
     }
 
-    let c2s_key = derive_chacha_key(&k_shared, &exchange_hash, b'C', &exchange_hash);
-    let s2c_key = derive_chacha_key(&k_shared, &exchange_hash, b'D', &exchange_hash);
+    let (c2s_key, s2c_key) = match selected_kex {
+        NegotiatedKex::PureMlKem1024Sha384 => (
+            derive_chacha_key_sha384(&k_shared, &exchange_hash, b'C', &exchange_hash),
+            derive_chacha_key_sha384(&k_shared, &exchange_hash, b'D', &exchange_hash),
+        ),
+        NegotiatedKex::HybridMlKem768X25519Sha256 => (
+            derive_chacha_key_sha256(&k_shared, &exchange_hash, b'C', &exchange_hash),
+            derive_chacha_key_sha256(&k_shared, &exchange_hash, b'D', &exchange_hash),
+        ),
+    };
     reader.enable_cipher(OpeningKey::new(&c2s_key));
     writer.enable_cipher(SealingKey::new(&s2c_key));
 
@@ -709,7 +826,7 @@ fn perform_pq_kex<R: Read, W: Write>(
 fn perform_userauth<R: Read, W: Write>(
     reader: &mut SshPacketReader<R>,
     writer: &mut SshPacketWriter<W>,
-    session_id: &[u8; 32],
+    session_id: &[u8],
     verifier: &IamCertVerifier,
     now_unix: u64,
 ) -> io::Result<VerifiedIdentity> {
@@ -896,7 +1013,7 @@ fn send_auth_failure<W: Write>(writer: &mut SshPacketWriter<W>) -> io::Result<()
 }
 
 fn build_userauth_signed_data(
-    session_id: &[u8; 32],
+    session_id: &[u8],
     user: &str,
     service: &str,
     pk_alg: &str,
@@ -1621,7 +1738,7 @@ mod tests {
     ) -> io::Result<(
         SshPacketReader<TcpStream>,
         SshPacketWriter<TcpStream>,
-        [u8; 32],
+        Vec<u8>,
     )> {
         let mut reader = SshPacketReader::new(stream.try_clone()?);
         let mut writer = SshPacketWriter::new(stream);
@@ -1638,7 +1755,7 @@ mod tests {
         writer.write_packet(&client_kexinit)?;
         let server_kexinit = reader.read_packet()?;
         let parsed_si = parse_kexinit(&server_kexinit)?;
-        assert_eq!(parsed_si.kex_algs, PQ_KEX_ALGORITHM);
+        assert_eq!(parsed_si.kex_algs, SERVER_PQ_KEX_ALGORITHMS);
 
         // Generate client ML-KEM-768 + X25519 ephemeral keys.
         let dk = DecapsulationKey::generate(&ML_KEM_768).expect("ml-kem-768 keygen");
@@ -1681,7 +1798,7 @@ mod tests {
         let mut k_shared = [0u8; 32];
         k_shared.copy_from_slice(&kh.finalize());
 
-        let h = compute_exchange_hash(&KexHashInput {
+        let h = compute_exchange_hash_sha256(&KexHashInput {
             v_c: client_banner,
             v_s: &server_banner,
             i_c: &client_kexinit,
@@ -1699,12 +1816,86 @@ mod tests {
         assert_eq!(srv_newkeys, [SSH_MSG_NEWKEYS]);
         writer.write_packet(&[SSH_MSG_NEWKEYS])?;
 
-        let c2s = derive_chacha_key(&k_shared, &h, b'C', &h);
-        let s2c = derive_chacha_key(&k_shared, &h, b'D', &h);
+        let c2s = derive_chacha_key_sha256(&k_shared, &h, b'C', &h);
+        let s2c = derive_chacha_key_sha256(&k_shared, &h, b'D', &h);
         writer.enable_cipher(SealingKey::new(&c2s));
         reader.enable_cipher(OpeningKey::new(&s2c));
 
         Ok((reader, writer, h))
+    }
+
+    #[test]
+    fn pure_pq_mlkem1024_kex_negotiates_without_x25519() {
+        let now = 1_760_000_000u64;
+        let ca = Ed25519KeyPair::generate().unwrap();
+        let ca_pub = SshPublicKey {
+            alg: PublicKeyAlg::Ed25519,
+            raw: ca.public_key().as_ref().to_vec(),
+        };
+        let (addr, host_pub, srv) = spawn_test_server(now, ca_pub);
+
+        let sock = TcpStream::connect(addr).unwrap();
+        let mut reader = SshPacketReader::new(sock.try_clone().unwrap());
+        let mut writer = SshPacketWriter::new(sock);
+
+        let client_banner = "SSH-2.0-hanzo-pure-pq-client";
+        writer
+            .inner
+            .write_all(format!("{client_banner}\r\n").as_bytes())
+            .unwrap();
+        writer.inner.flush().unwrap();
+        let server_banner = read_banner(&mut reader.inner).unwrap();
+        assert_eq!(server_banner, SERVER_BANNER);
+
+        let client_kexinit = build_client_kexinit(PURE_PQ_KEX_ALGORITHM);
+        writer.write_packet(&client_kexinit).unwrap();
+        let server_kexinit = reader.read_packet().unwrap();
+        let parsed_si = parse_kexinit(&server_kexinit).unwrap();
+        assert_eq!(parsed_si.kex_algs, SERVER_PQ_KEX_ALGORITHMS);
+
+        let dk = DecapsulationKey::generate(&ML_KEM_1024).expect("ml-kem-1024 keygen");
+        let ek = dk.encapsulation_key().expect("ek");
+        let ek_bytes = ek.key_bytes().expect("ek bytes");
+        assert_eq!(ek_bytes.as_ref().len(), MLKEM1024_EK_LEN);
+
+        let mut init_pkt = Vec::with_capacity(5 + MLKEM1024_EK_LEN);
+        init_pkt.push(SSH_MSG_KEX_HYBRID_INIT);
+        put_ssh_str(&mut init_pkt, ek_bytes.as_ref());
+        writer.write_packet(&init_pkt).unwrap();
+
+        let reply_pkt = reader.read_packet().unwrap();
+        assert_eq!(reply_pkt[0], SSH_MSG_KEX_HYBRID_REPLY);
+        let mut r = WireReader::new(&reply_pkt[1..]);
+        let k_s = r.read_bytes().unwrap();
+        let s_reply = r.read_bytes().unwrap();
+        let sig_h = r.read_bytes().unwrap();
+        assert_eq!(k_s, host_pub.to_wire());
+        assert_eq!(s_reply.len(), 1568);
+
+        let kem_ss = dk
+            .decapsulate(Ciphertext::from(s_reply))
+            .expect("ml-kem-1024 decapsulate");
+        let k_shared = Sha384::digest(kem_ss.as_ref()).to_vec();
+        let h = compute_exchange_hash_sha384(&KexHashInput {
+            v_c: client_banner,
+            v_s: &server_banner,
+            i_c: &client_kexinit,
+            i_s: &server_kexinit,
+            k_s,
+            c_init: ek_bytes.as_ref(),
+            s_reply,
+            k_shared: &k_shared,
+        });
+        host_pub
+            .verify_ssh_signature(&h, sig_h)
+            .expect("ML-KEM-1024 exchange hash host signature verified");
+
+        let srv_newkeys = reader.read_packet().unwrap();
+        assert_eq!(srv_newkeys, [SSH_MSG_NEWKEYS]);
+        writer.write_packet(&[SSH_MSG_NEWKEYS]).unwrap();
+        drop(writer);
+        drop(reader);
+        let _ = srv.join();
     }
 
     fn spawn_test_server(

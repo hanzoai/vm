@@ -271,6 +271,10 @@ pub mod unix_socket {
                 fs::create_dir_all(parent)?;
             }
             let listener = UnixListener::bind(&path)?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            }
             Ok(Self { listener, path })
         }
 

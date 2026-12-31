@@ -695,6 +695,16 @@ impl CloudZapAuthorizer {
             return Err(reason);
         }
 
+        let s3_lower = decoded.s3_endpoint.trim().to_ascii_lowercase();
+        for forbidden in ["http://", "tcp://", "zap://", "zap-http://", "zap+http://"] {
+            if s3_lower.starts_with(forbidden) {
+                return Err(format!(
+                    "authorize returned forbidden plaintext s3_endpoint {:?}",
+                    decoded.s3_endpoint
+                ));
+            }
+        }
+
         let repo_key = if decoded.repo_key.is_empty() {
             cmd.repo_key()
         } else {
