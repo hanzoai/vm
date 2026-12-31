@@ -1,6 +1,6 @@
 [package]
 name = "git-worker"
-version = "2.2.22"
+version = "2.2.23"
 edition = "2021"
 description = "Hardware-isolated on-demand Git pack worker and AF_VSOCK ZAP v2 dispatcher for Hanzo VM"
 license = "Apache-2.0"

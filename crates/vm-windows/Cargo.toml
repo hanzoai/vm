@@ -1,6 +1,6 @@
 [package]
 name = "vm-windows"
-version = "2.2.22"
+version = "2.2.23"
 edition = "2021"
 description = "Windows Hypervisor Platform (WHPX) backend for Hanzo VM"
 license = "Apache-2.0"

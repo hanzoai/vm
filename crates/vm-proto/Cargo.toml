@@ -1,6 +1,6 @@
 [package]
 name = "vm-proto"
-version = "2.2.22"
+version = "2.2.23"
 edition = "2021"
 description = "Shared binary protocol for Hanzo VM host/guest communication"
 license = "Apache-2.0"
