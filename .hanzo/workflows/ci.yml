@@ -19,7 +19,7 @@ env:
 jobs:
   linux-arm64:
     runs-on: linux-arm64
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
@@ -27,7 +27,7 @@ jobs:
 
   linux-amd64:
     runs-on: linux-amd64
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }

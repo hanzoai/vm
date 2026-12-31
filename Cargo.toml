@@ -33,6 +33,10 @@ default-members = [
     "crates/ssh-worker",
 ]
 
+# Tests and clippy need line numbers in a backtrace, not full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
 lto = true
