@@ -157,6 +157,7 @@ pub(crate) fn get(
     agent: &ureq::Agent,
     url: &str,
     accept: &str,
+    from: u64,
     token: &str,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     let expected = object(url)?;
@@ -166,7 +167,13 @@ pub(crate) fn get(
     if !accept.is_empty() {
         request = request.header("Accept", accept)
     }
+    if from > 0 {
+        request = request.header("Range", format!("bytes={from}-"))
+    }
     let response = request.call()?;
+    if from > 0 && response.status() == 206 {
+        return Ok(response); // the rest of an object whose whole digest its reader checks
+    }
     check(&response, expected)?;
     Ok(response)
 }

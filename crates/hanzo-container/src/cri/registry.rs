@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +28,8 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// What a transfer must gain within one budget to be given another.
+const LEAST_GAIN: u64 = 1024 * 1024;
 const DEFAULT_HANZO_PQ_CA_CERT: &str = "/etc/hanzo/pq-zap-tls/ca.crt";
 
 #[cfg(test)]
@@ -228,7 +230,27 @@ fn disconnected(err: &std::io::Error) -> bool {
     )
 }
 
-// One budget per object, shared by headers, authentication and the stream.
+fn timed_out(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::TimedOut
+        || err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ureq::Error>())
+            .is_some_and(|e| matches!(e, ureq::Error::Timeout(_)))
+}
+
+// Where a 206 response starts: `bytes 512-1023/1024` is 512.
+fn range_start(header: Option<&str>) -> Option<u64> {
+    header?
+        .trim()
+        .strip_prefix("bytes ")?
+        .split_once('-')?
+        .0
+        .parse()
+        .ok()
+}
+
+// One budget per object, shared by headers, authentication and the stream. A blob that
+// is still arriving when it ends is given another, and resumes.
 struct Retries {
     started: Instant,
     attempt: u32,
@@ -298,10 +320,12 @@ impl Retries {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_with_auth_retry(
     agent: &ureq::Agent,
     url: &str,
     accept: &str,
+    from: u64,
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
     mirror_base: Option<&str>,
@@ -313,7 +337,7 @@ fn get_with_auth_retry(
             mirror_base.is_none() && !a.registry_token.is_empty(),
             "Cloud OCI forbids mirror authentication"
         );
-        return cloud::get(agent, url, accept, &a.registry_token);
+        return cloud::get(agent, url, accept, from, &a.registry_token);
     }
     let send = |retries: &mut Retries, token: Option<&str>, basic: Option<&str>| {
         retries
@@ -325,6 +349,9 @@ fn get_with_auth_retry(
                     .build();
                 if !accept.is_empty() {
                     req = req.header("Accept", accept);
+                }
+                if from > 0 {
+                    req = req.header("Range", &format!("bytes={from}-"));
                 }
                 if let Some(t) = token {
                     req = req.header("Authorization", &format!("Bearer {t}"));
@@ -382,6 +409,7 @@ pub(crate) fn fetch_json_bytes(
         agent,
         url,
         accept,
+        0,
         auth,
         bearer_token,
         mirror_base,
@@ -431,10 +459,23 @@ pub(crate) fn download_and_verify_blob(
     ctrl: &PullControl,
 ) -> Result<u64> {
     let mut retries = Retries::with_control(ctrl.clone());
+    let mut out = File::create(dest_file)
+        .with_context(|| format!("creating temp blob {}", dest_file.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
     'download: loop {
         ctrl.check()?;
-        let resp =
-            get_with_auth_retry(agent, url, "", auth, bearer_token, mirror_base, &mut retries)?;
+        let resp = get_with_auth_retry(
+            agent,
+            url,
+            "",
+            total,
+            auth,
+            bearer_token,
+            mirror_base,
+            &mut retries,
+        )?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let snippet = resp
@@ -446,14 +487,29 @@ pub(crate) fn download_and_verify_blob(
             bail!("OCI blob GET {url} failed with HTTP {status}: {snippet}");
         }
 
-        // Reopen from byte zero. The registry may ignore Range and send HTTP 200.
-        let length = resp.body().content_length();
+        // A registry may ignore Range and send the whole blob with HTTP 200: start over,
+        // within the budget there is.
+        let restarted = total > 0 && status != 206;
+        if restarted {
+            out.set_len(0)?;
+            out.rewind()?;
+            hasher = Sha256::new();
+            total = 0;
+        } else if status == 206 {
+            let start = range_start(
+                resp.headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            ensure!(
+                start == Some(total),
+                "OCI blob GET {url} resumed at {start:?}, not {total}"
+            );
+        }
+
+        let from = total;
+        let length = resp.body().content_length().map(|n| from + n);
         let mut reader = resp.into_body().into_reader();
-        let mut out = File::create(dest_file)
-            .with_context(|| format!("creating temp blob {}", dest_file.display()))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0u64;
         loop {
             ctrl.check()?;
             let read = match reader.read(&mut buf) {
@@ -462,16 +518,17 @@ pub(crate) fn download_and_verify_blob(
                 }
                 other => other,
             };
-            if let Some(delay) = read
-                .as_ref()
-                .err()
-                .filter(|e| disconnected(e))
-                .and_then(|_| retries.next(None))
-            {
-                drop(reader);
-                drop(out);
-                retries.sleep(delay)?;
-                continue 'download;
+            if let Err(e) = &read {
+                let (cut, late) = (disconnected(e), timed_out(e));
+                if (cut || late) && !restarted && total - from >= LEAST_GAIN {
+                    retries = Retries::with_control(ctrl.clone());
+                    continue 'download;
+                }
+                if let Some(delay) = cut.then(|| retries.next(None)).flatten() {
+                    drop(reader);
+                    retries.sleep(delay)?;
+                    continue 'download;
+                }
             }
             let n = read?;
             if n == 0 {
@@ -849,6 +906,107 @@ mod tests {
             assert_eq!(retries.next(None), Some(Duration::from_secs(1 << attempt)));
         }
         assert_eq!(retries.next(None), None);
+    }
+
+    // Answers each connection with a status, headers and body, then closes it, and
+    // returns the Range each request asked for.
+    fn spawn_blob_server(
+        responses: Vec<(String, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for (head, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                ranges.push(
+                    request
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: ").map(str::to_string)),
+                );
+                let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+            ranges
+        });
+        (format!("http://{addr}/v2/a/blobs/b"), handle)
+    }
+
+    fn pull(url: &str, blob: &[u8]) -> (Result<u64>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("blob");
+        let got = download_and_verify_blob(
+            &build_http_agent().unwrap(),
+            url,
+            &format!("sha256:{:x}", Sha256::digest(blob)),
+            &dest,
+            None,
+            &mut None,
+            None,
+            &PullControl::default_uncancelled(),
+        );
+        (got, fs::read(&dest).unwrap())
+    }
+
+    #[test]
+    fn a_cut_blob_resumes_where_it_stopped() {
+        let blob: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let (url, srv) = spawn_blob_server(vec![
+            ("200 OK\r\nContent-Length: 3000".into(), blob[..1000].to_vec()),
+            (
+                "206 Partial Content\r\nContent-Length: 2000\r\nContent-Range: bytes 1000-2999/3000"
+                    .into(),
+                blob[1000..].to_vec(),
+            ),
+        ]);
+        let (got, file) = pull(&url, &blob);
+        assert_eq!(got.unwrap(), 3000);
+        assert_eq!(file, blob);
+        assert_eq!(srv.join().unwrap(), [None, Some("bytes=1000-".into())]);
+    }
+
+    #[test]
+    fn a_registry_that_ignores_range_starts_the_blob_over() {
+        let blob = vec![7u8; 3000];
+        let whole = "200 OK\r\nContent-Length: 3000";
+        let (url, srv) = spawn_blob_server(vec![
+            (whole.into(), blob[..1000].to_vec()),
+            (whole.into(), blob.clone()),
+        ]);
+        let (got, file) = pull(&url, &blob);
+        assert_eq!(got.unwrap(), 3000);
+        assert_eq!(file, blob);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn a_resume_from_another_offset_is_refused() {
+        let blob = vec![7u8; 3000];
+        let whole = "200 OK\r\nContent-Length: 3000";
+        let other = "206 Partial Content\r\nContent-Range: bytes 500-2999/3000";
+        let (url, srv) = spawn_blob_server(vec![
+            (whole.into(), blob[..1000].to_vec()),
+            (other.into(), blob[500..].to_vec()),
+        ]);
+        assert!(pull(&url, &blob).0.is_err());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn a_spent_budget_is_told_from_other_failures() {
+        let spent = ureq::Error::Timeout(ureq::Timeout::Global).into_io();
+        assert!(timed_out(&spent) && !disconnected(&spent));
+        assert!(!timed_out(&std::io::ErrorKind::UnexpectedEof.into()));
+        assert_eq!(range_start(Some("bytes 512-1023/1024")), Some(512));
+        assert_eq!(range_start(Some("bytes */1024")), None);
+        assert_eq!(range_start(None), None);
     }
 
     #[test]
