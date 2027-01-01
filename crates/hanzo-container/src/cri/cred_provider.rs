@@ -268,13 +268,15 @@ fn resolve_workload_assertion_with(
     Ok(trimmed.to_string())
 }
 
-/// Encode the RFC 7523 `jwt-bearer` form payload requesting `read:package`.
+/// Encode the RFC 7523 `jwt-bearer` form payload requesting `read:package`
+/// bound to the `oci.hanzo.ai` resource audience.
 pub fn build_token_exchange_form(assertion: &str) -> String {
     format!(
-        "grant_type={}&assertion={}&scope={}",
+        "grant_type={}&assertion={}&scope={}&resource={}",
         percent_encode_query_value(IAM_GRANT_TYPE_JWT_BEARER),
         percent_encode_query_value(assertion.trim()),
         percent_encode_query_value(IAM_OCI_PULL_SCOPE),
+        percent_encode_query_value(OCI_REGISTRY),
     )
 }
 
@@ -794,6 +796,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let expected_form = build_token_exchange_form(TEST_ASSERTION_JWT);
+        assert!(expected_form.contains("scope=read%3Apackage"));
+        assert!(expected_form.contains("resource=oci.hanzo.ai"));
         let expected_form_srv = expected_form.clone();
 
         let server = std::thread::spawn(move || {
