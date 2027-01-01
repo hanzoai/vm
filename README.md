@@ -150,12 +150,11 @@ labeled in both manifest metadata and CLI output.
 Both Linux backends need read/write access to `/dev/kvm` (membership in the
 `kvm` group, or an ACL).
 
-arm64 connects to the guest through the host's vhost-vsock device; grant
-access once with:
-
-```sh
-sudo setfacl -m u:$USER:rw /dev/vhost-vsock
-```
+arm64 connects to the guest through the host's vhost-vsock device. During
+one-time host provisioning, grant the unprivileged `hanzo` user (via the `kvm`
+group udev rule `KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"`) read/write
+access to `/dev/vhost-vsock` so `hanzo-vm` runs with zero `sudo` and zero root
+privileges.
 
 Each arm64 guest claims its own vsock address from the kernel before it boots,
 keeps it across device resets, and is dialed only while its device is active.
@@ -233,13 +232,15 @@ live guest's CID is the peer address `ss -H -A vsock` shows for a running
 request.
 
 x86_64 drives release binaries of cloud-hypervisor (verified with v53.0) and
-virtiofsd (verified with 1.10.0), looked up on `PATH` and in `~/.local/bin`:
+virtiofsd (verified with 1.10.0), looked up on `PATH` and in `~/.local/bin`
+for the unprivileged `hanzo` user (zero `sudo` at runtime):
 
 ```sh
 curl -fsSLo ~/.local/bin/cloud-hypervisor \
   https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v53.0/cloud-hypervisor-static
 chmod +x ~/.local/bin/cloud-hypervisor
-sudo apt install virtiofsd   # Debian/Ubuntu; installs /usr/libexec/virtiofsd
+# Pre-install virtiofsd in the host image (or copy /usr/libexec/virtiofsd into
+# ~/.local/bin owned by the hanzo user):
 install -m 755 /usr/libexec/virtiofsd ~/.local/bin/virtiofsd
 ```
 

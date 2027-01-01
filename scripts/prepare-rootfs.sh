@@ -4,9 +4,10 @@
 #
 # Runs natively on an arm64 Linux host. Needs: debootstrap, e2fsprogs
 # (mke2fs -d), busybox-static, pax-utils (lddtree), cpio, and for the kernel
-# build-essential bc flex bison libelf-dev libssl-dev curl xz-utils. debootstrap
-# needs root; sudo is used when not already root. On macOS the script re-runs
-# itself inside a Debian arm64 container, so only Docker is needed there.
+# build-essential bc flex bison libelf-dev libssl-dev curl xz-utils. Uses a
+# rootless user namespace (`unshare -r`), `fakeroot`, or an isolated build
+# container with zero `sudo`. On macOS the script re-runs itself inside a
+# Debian arm64 container, so only Docker is needed there.
 set -euo pipefail
 
 DEBIAN_RELEASE="trixie"
@@ -117,17 +118,38 @@ if [ "$(uname)" = "Darwin" ]; then
         "debian:${DEBIAN_RELEASE}-slim" /src/scripts/prepare-rootfs.sh
 fi
 
-SUDO=""
-[ "$(id -u)" = 0 ] || SUDO=sudo
+# Zero `sudo`: when invoked unprivileged on Linux, re-exec inside a rootless
+# user namespace (`unshare -r`) or `fakeroot`+`fakechroot`; otherwise fail clearly.
+if [ "$(id -u)" != 0 ] && [ -z "${HANZO_VM_ROOTLESS:-}" ]; then
+    if command -v unshare >/dev/null && unshare -r --map-auto true 2>/dev/null; then
+        exec env HANZO_VM_ROOTLESS=unshare unshare -r --map-auto "$0" "$@"
+    elif command -v unshare >/dev/null && unshare -r true 2>/dev/null; then
+        exec env HANZO_VM_ROOTLESS=unshare unshare -r "$0" "$@"
+    elif command -v fakeroot >/dev/null && command -v fakechroot >/dev/null; then
+        exec env HANZO_VM_ROOTLESS=fakeroot fakeroot fakechroot "$0" "$@"
+    else
+        echo "ERROR: building rootfs.ext4 without host root requires rootless user namespaces (unshare -r), fakeroot+fakechroot, or an isolated build container (zero sudo)." >&2
+        exit 1
+    fi
+fi
 
+missing_tools=()
 for tool in debootstrap mke2fs busybox lddtree cpio gcc bc flex bison curl xz; do
     if ! command -v "$tool" >/dev/null; then
-        $SUDO apt-get update -qq
-        $SUDO apt-get install -y -qq debootstrap e2fsprogs busybox-static pax-utils cpio \
-            build-essential bc flex bison libelf-dev libssl-dev curl xz-utils ca-certificates
-        break
+        missing_tools+=("$tool")
     fi
 done
+if [ "${#missing_tools[@]}" -gt 0 ]; then
+    if [ "$(id -u)" = 0 ] && [ -z "${HANZO_VM_ROOTLESS:-}" ] && command -v apt-get >/dev/null; then
+        apt-get update -qq
+        apt-get install -y -qq debootstrap e2fsprogs busybox-static pax-utils cpio \
+            build-essential bc flex bison libelf-dev libssl-dev curl xz-utils ca-certificates
+    else
+        echo "ERROR: missing required build tools: ${missing_tools[*]}" >&2
+        echo "       Pre-install debootstrap e2fsprogs busybox-static pax-utils cpio build-essential bc flex bison libelf-dev libssl-dev curl xz-utils ca-certificates in the build container." >&2
+        exit 1
+    fi
+fi
 
 if [ -f "${DATA_DIR}/Image" ]; then
     echo "==> Kernel already present."
@@ -144,7 +166,7 @@ if grep -aqE 'vsock[-_]loopback' "${DATA_DIR}/Image"; then
 fi
 
 WORK="$(mktemp -d)"
-trap '$SUDO rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"' EXIT
 
 if [ -f "${DATA_DIR}/initramfs.cpio.gz" ]; then
     echo "==> Initramfs already present."
@@ -191,10 +213,10 @@ if [ -f "${DATA_DIR}/rootfs.ext4" ]; then
 else
     echo "==> Building Debian ${DEBIAN_RELEASE} rootfs (${ROOTFS_SIZE_MB}MB)..."
     ROOT="${WORK}/rootfs"
-    $SUDO debootstrap --arch="$DEB_ARCH" --variant=minbase "$DEBIAN_RELEASE" "$ROOT" http://deb.debian.org/debian
+    debootstrap --arch="$DEB_ARCH" --variant=minbase "$DEBIAN_RELEASE" "$ROOT" http://deb.debian.org/debian
 
-    $SUDO mkdir -p "${ROOT}/etc/dpkg/dpkg.cfg.d"
-    cat <<'DPKG' | $SUDO tee "${ROOT}/etc/dpkg/dpkg.cfg.d/01-nodoc" > /dev/null
+    mkdir -p "${ROOT}/etc/dpkg/dpkg.cfg.d"
+    cat <<'DPKG' > "${ROOT}/etc/dpkg/dpkg.cfg.d/01-nodoc"
 path-exclude /usr/share/doc/*
 path-exclude /usr/share/man/*
 path-exclude /usr/share/info/*
@@ -202,48 +224,48 @@ path-exclude /usr/share/locale/*
 path-include /usr/share/locale/en*
 DPKG
 
-    $SUDO env DEBIAN_FRONTEND=noninteractive LC_ALL=C TMPDIR=/tmp chroot "$ROOT" apt-get update -qq
-    $SUDO env DEBIAN_FRONTEND=noninteractive LC_ALL=C TMPDIR=/tmp chroot "$ROOT" apt-get install -y -qq --no-install-recommends \
+    env DEBIAN_FRONTEND=noninteractive LC_ALL=C TMPDIR=/tmp chroot "$ROOT" apt-get update -qq
+    env DEBIAN_FRONTEND=noninteractive LC_ALL=C TMPDIR=/tmp chroot "$ROOT" apt-get install -y -qq --no-install-recommends \
         "${packages[@]}" > /dev/null
     if [ "$PROFILE" = coding ]; then
-        $SUDO chroot "$ROOT" /usr/bin/python3 -IB -c 'import numpy, pytest, resource, sys; assert sys.version_info.major == 3'
-        $SUDO chroot "$ROOT" /usr/bin/tmux -V
-        $SUDO chroot "$ROOT" /usr/bin/timeout 5 /bin/bash -c 'command -v git >/dev/null'
-        $SUDO chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
+        chroot "$ROOT" /usr/bin/python3 -IB -c 'import numpy, pytest, resource, sys; assert sys.version_info.major == 3'
+        chroot "$ROOT" /usr/bin/tmux -V
+        chroot "$ROOT" /usr/bin/timeout 5 /bin/bash -c 'command -v git >/dev/null'
+        chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
             | LC_ALL=C sort > "${DATA_DIR}/rootfs.ext4.packages.tsv"
     fi
     if [ "$PROFILE" = k3s ]; then
-        $SUDO chroot "$ROOT" /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        chroot "$ROOT" /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             sh -c 'for c in iptables nft conntrack socat ethtool ipset mount e2fsck fuse-overlayfs; do command -v "$c" >/dev/null; done'
-        $SUDO mkdir -p "${ROOT}/etc/rancher/k3s" "${ROOT}/var/lib/rancher/k3s" \
+        mkdir -p "${ROOT}/etc/rancher/k3s" "${ROOT}/var/lib/rancher/k3s" \
             "${ROOT}/var/lib/kubelet" "${ROOT}/etc/cni/net.d" "${ROOT}/opt/cni/bin" \
             "${ROOT}/sys/fs/bpf" "${ROOT}/var/lib/hanzo-zt"
         if [ -n "${K3S_BIN:-}" ]; then
-            $SUDO install -m 755 "$K3S_BIN" "${ROOT}/usr/local/bin/k3s"
+            install -m 755 "$K3S_BIN" "${ROOT}/usr/local/bin/k3s"
             for link in kubectl crictl ctr; do
-                $SUDO ln -sf k3s "${ROOT}/usr/local/bin/${link}"
+                ln -sf k3s "${ROOT}/usr/local/bin/${link}"
             done
         fi
         if [ -n "${ZT_BIN:-}" ]; then
-            $SUDO install -m 755 "$ZT_BIN" "${ROOT}/usr/local/bin/zt"
+            install -m 755 "$ZT_BIN" "${ROOT}/usr/local/bin/zt"
         fi
-        $SUDO chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
+        chroot "$ROOT" /usr/bin/dpkg-query -W -f='${binary:Package}\t${Version}\n' \
             | LC_ALL=C sort > "${DATA_DIR}/rootfs.ext4.packages.tsv"
     fi
-    $SUDO rm -rf "${ROOT}/usr/share/doc/"* "${ROOT}/usr/share/man/"* "${ROOT}/usr/share/info/"*
-    $SUDO find "${ROOT}/usr/share/locale" -mindepth 1 -maxdepth 1 ! -name "en*" -exec rm -rf {} + 2>/dev/null || true
-    $SUDO chroot "$ROOT" apt-get clean
-    $SUDO rm -rf "${ROOT}/var/lib/apt/lists/"*
+    rm -rf "${ROOT}/usr/share/doc/"* "${ROOT}/usr/share/man/"* "${ROOT}/usr/share/info/"*
+    find "${ROOT}/usr/share/locale" -mindepth 1 -maxdepth 1 ! -name "en*" -exec rm -rf {} + 2>/dev/null || true
+    chroot "$ROOT" apt-get clean
+    rm -rf "${ROOT}/var/lib/apt/lists/"*
 
-    $SUDO install -m 755 "$GUEST_BINARY" "${ROOT}/usr/bin/vm-guest"
-    $SUDO mkdir -p "${ROOT}/proc" "${ROOT}/sys" "${ROOT}/dev" "${ROOT}/tmp" "${ROOT}/run"
-    echo "hanzo-vm" | $SUDO tee "${ROOT}/etc/hostname" > /dev/null
-    printf '127.0.0.1\tlocalhost\n127.0.1.1\thanzo-vm\n::1\tlocalhost ip6-localhost ip6-loopback\n' | $SUDO tee "${ROOT}/etc/hosts" > /dev/null
-    echo "nameserver 8.8.8.8" | $SUDO tee "${ROOT}/etc/resolv.conf" > /dev/null
-    $SUDO install -m 644 /dev/null "${ROOT}/etc/machine-id"
+    install -m 755 "$GUEST_BINARY" "${ROOT}/usr/bin/vm-guest"
+    mkdir -p "${ROOT}/proc" "${ROOT}/sys" "${ROOT}/dev" "${ROOT}/tmp" "${ROOT}/run"
+    echo "hanzo-vm" > "${ROOT}/etc/hostname"
+    printf '127.0.0.1\tlocalhost\n127.0.1.1\thanzo-vm\n::1\tlocalhost ip6-localhost ip6-loopback\n' > "${ROOT}/etc/hosts"
+    echo "nameserver 8.8.8.8" > "${ROOT}/etc/resolv.conf"
+    install -m 644 /dev/null "${ROOT}/etc/machine-id"
 
     truncate -s "${ROOTFS_SIZE_MB}M" "${DATA_DIR}/rootfs.ext4"
-    $SUDO mke2fs -q -F -t ext4 -E lazy_itable_init=0 -d "$ROOT" "${DATA_DIR}/rootfs.ext4"
+    mke2fs -q -F -t ext4 -E lazy_itable_init=0 -d "$ROOT" "${DATA_DIR}/rootfs.ext4"
     echo "    Rootfs created: $(du -h "${DATA_DIR}/rootfs.ext4" | cut -f1)"
     printf '%s\n' "$PROFILE" > "${DATA_DIR}/rootfs.ext4.profile"
     echo "$GUEST_AUTH" > "${DATA_DIR}/rootfs.ext4.guest-auth"

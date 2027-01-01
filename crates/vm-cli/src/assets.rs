@@ -185,8 +185,12 @@ pub fn upgrade(data_dir: &str) -> Result<()> {
     // Atomic-ish replace: rename current -> .old, rename new -> current, remove .old
     let old_path = current_exe.with_extension("old");
     let _ = fs::remove_file(&old_path);
-    fs::rename(&current_exe, &old_path)
-        .context("failed to move current binary (try with sudo?)")?;
+    fs::rename(&current_exe, &old_path).with_context(|| {
+        format!(
+            "failed to move current binary {} (install hanzo-vm in a user-writable path such as ~/.local/bin owned by the hanzo user)",
+            current_exe.display()
+        )
+    })?;
     if let Err(e) = fs::rename(&tmp_path, &current_exe) {
         // Rollback
         let _ = fs::rename(&old_path, &current_exe);
