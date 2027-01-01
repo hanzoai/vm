@@ -1,12 +1,14 @@
-//! Native Kubelet `CredentialProvider` (`credentialprovider.kubelet.k8s.io/v1`)
-//! for `oci.hanzo.ai/*` backed by native Hanzo IAM over Pure-PQ ZAP.
+//! Kubelet `CredentialProvider` (`credentialprovider.kubelet.k8s.io/v1`)
+//! for `oci.hanzo.ai/*` over Pure-PQ ZAP (`iam.zt:9999`).
 //!
-//! Eliminates static PATs, `ghcr-secret`, `dockerconfigjson` Kubernetes Secrets,
-//! and refresh cronjobs: kubelet invokes `hanzo-container oci-cred-provider`,
-//! which exchanges a short-lived workload/node identity assertion (RFC 7523
-//! `jwt-bearer`) at Hanzo IAM `POST /v1/iam/oauth/token` for a least-privilege
-//! `read:package` IAM JWT and returns a short-lived (`15m`, `Registry`-scoped)
-//! `CredentialProviderResponse`.
+//! Exchanges a rotated workload/node JWT assertion (RFC 7523 `jwt-bearer`)
+//! at `POST /v1/iam/oauth/token` for a short-lived `read:package` IAM JWT
+//! and emits a `Registry`-scoped (`15m`) `CredentialProviderResponse`.
+//!
+//! Configuration (only three optional env vars):
+//! - `IAM_ADDR`: ZAP target (default `zap://iam.zt` -> `iam.zt:9999`, or `unix:///path`)
+//! - `TLS_DIR`: Pure-PQ mTLS bundle directory (default `/etc/pq-zap-tls`)
+//! - `TOKEN_FILE`: fallback assertion file when kubelet omits `serviceAccountToken`
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,19 +16,17 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 
 use crate::cri::oci::{parse_image_ref, OciImageRef};
 use crate::cri::oci_zap::{
     build_pure_pq_client_config, decode_op_response, decode_stream_frame, dial_pure_pq_tls_stream,
-    discover_pq_tls_bundle_with, encode_op_request, normalize_zap_addr, parse_truthy,
-    percent_encode_query_value, read_zap_frame, write_zap_frame, PqTlsBundle, ZapConnectError,
-    DEFAULT_PQ_TLS_DIR, DEFAULT_ZAP_SERVER_NAME, EDGE_FLAG_STREAMING, STREAM_FLAG_CANCEL,
-    STREAM_FLAG_END,
+    encode_op_request, percent_encode_query_value, read_zap_frame, write_zap_frame, PqTlsBundle,
+    ZapConnectError, DEFAULT_PQ_TLS_DIR, DEFAULT_ZAP_SERVER_NAME, EDGE_FLAG_STREAMING,
+    STREAM_FLAG_CANCEL, STREAM_FLAG_END,
 };
-use crate::cri::registry::build_https_strict_agent;
 use crate::cri::registry::cloud::{is_valid_jwt_format, is_valid_repository};
 
 /// Kubernetes kubelet external credential provider API version.
@@ -47,40 +47,34 @@ pub const DEFAULT_CACHE_DURATION_SECS: u64 = 15 * 60;
 /// Minimum kubelet credential cache TTL when IAM returns a shorter lifetime.
 const MIN_CACHE_DURATION_SECS: u64 = 60;
 
-/// Only registry authorized by this credential provider (fail-closed elsewhere).
-pub const OCI_HANZO_REGISTRY: &str = "oci.hanzo.ai";
+/// Only registry served by this credential provider (fail-closed elsewhere).
+pub const OCI_REGISTRY: &str = "oci.hanzo.ai";
 
-/// Canonical Hanzo IAM OAuth token endpoint path and ZAP operation ID.
-pub const IAM_TOKEN_PATH: &str = "/v1/iam/oauth/token";
+/// Default Pure-PQ ZAP port for `host.zt` IAM mapping.
+pub const DEFAULT_IAM_ZAP_PORT: u16 = 9999;
+
+/// Default IAM ZAP address (`host.zt` maps to `:9999`).
+pub const DEFAULT_IAM_ADDR: &str = "zap://iam.zt";
+
+/// Default Pure-PQ mTLS bundle directory.
+pub const DEFAULT_TLS_DIR: &str = "/etc/pq-zap-tls";
+
+/// Default workload/node assertion path when kubelet omits `serviceAccountToken`.
+pub const DEFAULT_TOKEN_FILE: &str = "/var/run/secrets/iam/token";
+
+/// ZAP operation ID for RFC 7523 workload token exchange.
 pub const IAM_TOKEN_OP_ID: &str = "POST /v1/iam/oauth/token";
 
-/// RFC 7523 workload identity grant type (zero static client secrets or PATs).
+/// RFC 7523 workload identity grant type (zero static secrets or PATs).
 pub const IAM_GRANT_TYPE_JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-/// Least-privilege OCI pull scope requested from Hanzo IAM.
+/// Least-privilege OCI pull scope.
 pub const IAM_OCI_PULL_SCOPE: &str = "read:package";
 
-/// Default Host header presented to Hanzo IAM over ZAP.
-pub const DEFAULT_IAM_HOST: &str = "hanzo.id";
+/// Username carried alongside the IAM JWT in `CredentialProviderResponse`.
+pub const CREDENTIAL_USERNAME: &str = "iam";
 
-/// Default local Unix domain socket for native Hanzo IAM ZAP.
-pub const DEFAULT_IAM_UDS_PATH: &str = "/run/hanzo/iam.sock";
-
-/// Default internal `.zt` Pure-PQ mTLS 1.3 ZAP addresses for Hanzo IAM.
-pub const DEFAULT_IAM_ZAP_ADDRS: [&str; 2] = ["iam.zt:9653", "iam.hanzo.zt:9653"];
-
-/// Default rotated workload/node assertion paths (matches `hanzoai/iam/pkg/workload`).
-const DEFAULT_ASSERTION_PATHS: [&str; 2] = [
-    "/var/run/secrets/hanzo/iam/token",
-    "/etc/hanzo/iam/node-assertion.jwt",
-];
-
-/// Standard non-marker username carried alongside the IAM JWT in `CredentialProviderResponse`.
-pub const DEFAULT_CREDENTIAL_USERNAME: &str = "hanzo-iam";
-
-/// Sentinel username for the K3s exclusive-`RegistryToken` adapter (`cloud.rs`).
-pub const CLOUD_IAM_MARKER_USERNAME: &str = "hanzo-cloud-iam-v1";
-
+const DEFAULT_IAM_HOST: &str = "iam.zt";
 const MAX_STDIN_BYTES: u64 = 256 * 1024;
 const MAX_IAM_RESPONSE_BYTES: usize = 1024 * 1024;
 const IAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -120,37 +114,28 @@ pub struct CredentialProviderResponse {
     pub auth: BTreeMap<String, CredentialProviderAuthConfig>,
 }
 
-/// Runtime options for `hanzo-container oci-cred-provider`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CredentialProviderOptions {
-    /// Emit `hanzo-cloud-iam-v1` as `username` for the K3s exclusive-`RegistryToken` adapter.
-    pub cloud_iam_marker: bool,
-}
-
-/// Short-lived IAM JWT returned by Hanzo IAM `/v1/iam/oauth/token`.
+/// Short-lived IAM JWT returned by `/v1/iam/oauth/token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IamToken {
     pub access_token: String,
     pub expires_in: Option<u64>,
 }
 
-/// Transport selected for contacting native Hanzo IAM (zero plaintext HTTP).
+/// Pure-PQ ZAP transport for IAM token exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IamTransport {
-    /// Native Hanzo IAM over local Unix domain socket speaking binary ZAP (`0x82`/`0x83`).
+    /// Local Unix domain socket speaking binary ZAP (`0x82`/`0x83`).
     UnixZap {
         socket_path: PathBuf,
         host_header: String,
     },
-    /// Native Hanzo IAM over `.zt` Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`) binary ZAP.
-    PqTcpZap {
-        addrs: Vec<String>,
+    /// Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`) binary ZAP (`host.zt:9999`).
+    PqZap {
+        addr: String,
         host_header: String,
         server_name: String,
         tls: PqTlsBundle,
     },
-    /// Explicit HTTPS-only (`MLKEM1024` preferred, no redirects, no proxy) fallback.
-    Https { token_url: String },
 }
 
 /// Parse a kubelet `CredentialProviderRequest` JSON payload.
@@ -189,14 +174,14 @@ pub fn validate_request(req: &CredentialProviderRequest) -> Result<OciImageRef> 
         parsed.registry
     );
     ensure!(
-        parsed.registry.eq_ignore_ascii_case(OCI_HANZO_REGISTRY)
-            && parsed.api_host.eq_ignore_ascii_case(OCI_HANZO_REGISTRY),
-        "oci-cred-provider only serves {OCI_HANZO_REGISTRY}/* (refusing '{}')",
+        parsed.registry.eq_ignore_ascii_case(OCI_REGISTRY)
+            && parsed.api_host.eq_ignore_ascii_case(OCI_REGISTRY),
+        "oci-cred-provider only serves {OCI_REGISTRY}/* (refusing '{}')",
         parsed.registry
     );
     ensure!(
         is_valid_repository(&parsed.repository),
-        "invalid {OCI_HANZO_REGISTRY} repository '{}'",
+        "invalid {OCI_REGISTRY} repository '{}'",
         parsed.repository
     );
     Ok(parsed)
@@ -219,24 +204,16 @@ pub fn format_cache_duration(expires_in: Option<u64>) -> String {
 
 /// Build a `credentialprovider.kubelet.k8s.io/v1` `CredentialProviderResponse`
 /// scoped to `Registry` (`oci.hanzo.ai`).
-pub fn build_response(
-    token: &IamToken,
-    options: CredentialProviderOptions,
-) -> Result<CredentialProviderResponse> {
+pub fn build_response(token: &IamToken) -> Result<CredentialProviderResponse> {
     ensure!(
         is_valid_jwt_format(&token.access_token),
         "IAM returned an invalid access token format"
     );
-    let username = if options.cloud_iam_marker {
-        CLOUD_IAM_MARKER_USERNAME
-    } else {
-        DEFAULT_CREDENTIAL_USERNAME
-    };
     let mut auth = BTreeMap::new();
     auth.insert(
-        OCI_HANZO_REGISTRY.to_string(),
+        OCI_REGISTRY.to_string(),
         CredentialProviderAuthConfig {
-            username: username.to_string(),
+            username: CREDENTIAL_USERNAME.to_string(),
             password: token.access_token.clone(),
         },
     );
@@ -249,17 +226,20 @@ pub fn build_response(
     })
 }
 
-/// Resolve the short-lived workload/node JWT assertion from the kubelet request or
-/// rotated assertion file (zero static PATs or K8s Secrets).
+/// Resolve the short-lived workload/node JWT assertion from kubelet `serviceAccountToken`
+/// or `TOKEN_FILE` (default `/var/run/secrets/iam/token`).
 pub fn resolve_workload_assertion(req: &CredentialProviderRequest) -> Result<String> {
-    let defaults: Vec<PathBuf> = DEFAULT_ASSERTION_PATHS.iter().map(PathBuf::from).collect();
-    resolve_workload_assertion_with(req, |k| std::env::var(k).ok(), &defaults)
+    resolve_workload_assertion_with(
+        req,
+        std::env::var("TOKEN_FILE").ok().as_deref(),
+        Path::new(DEFAULT_TOKEN_FILE),
+    )
 }
 
 fn resolve_workload_assertion_with(
     req: &CredentialProviderRequest,
-    env: impl Fn(&str) -> Option<String>,
-    default_paths: &[PathBuf],
+    token_file_env: Option<&str>,
+    default_path: &Path,
 ) -> Result<String> {
     if let Some(ref raw) = req.service_account_token {
         let trimmed = raw.trim();
@@ -272,59 +252,30 @@ fn resolve_workload_assertion_with(
         }
     }
 
-    for var in ["HANZO_IAM_ASSERTION_FILE", "HANZO_SA_TOKEN"] {
-        if let Some(path_str) = env(var)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            let path = Path::new(&path_str);
-            let raw = fs::read_to_string(path).with_context(|| {
-                format!("reading workload assertion from {var} ({})", path.display())
-            })?;
-            let trimmed = raw.trim();
-            ensure!(
-                is_valid_jwt_format(trimmed),
-                "workload assertion in {var} ({}) is not a valid JWT",
-                path.display()
-            );
-            return Ok(trimmed.to_string());
-        }
-    }
-
-    for path in default_paths {
-        if path.is_file() {
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("reading workload assertion from {}", path.display()))?;
-            let trimmed = raw.trim();
-            ensure!(
-                is_valid_jwt_format(trimmed),
-                "workload assertion in {} is not a valid JWT",
-                path.display()
-            );
-            return Ok(trimmed.to_string());
-        }
-    }
-
-    bail!(
-        "no workload/node IAM assertion found (provide kubelet serviceAccountToken, \
-         HANZO_IAM_ASSERTION_FILE, HANZO_SA_TOKEN, or {})",
-        DEFAULT_ASSERTION_PATHS[0]
-    )
+    let path = token_file_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_path.to_path_buf());
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("reading workload assertion from {}", path.display()))?;
+    let trimmed = raw.trim();
+    ensure!(
+        is_valid_jwt_format(trimmed),
+        "workload assertion in {} is not a valid JWT",
+        path.display()
+    );
+    Ok(trimmed.to_string())
 }
 
 /// Encode the RFC 7523 `jwt-bearer` form payload requesting `read:package`.
-pub fn build_token_exchange_form(assertion: &str, resource: Option<&str>) -> String {
-    let mut form = format!(
+pub fn build_token_exchange_form(assertion: &str) -> String {
+    format!(
         "grant_type={}&assertion={}&scope={}",
         percent_encode_query_value(IAM_GRANT_TYPE_JWT_BEARER),
         percent_encode_query_value(assertion.trim()),
         percent_encode_query_value(IAM_OCI_PULL_SCOPE),
-    );
-    if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
-        form.push_str("&resource=");
-        form.push_str(&percent_encode_query_value(res));
-    }
-    form
+    )
 }
 
 #[derive(Deserialize)]
@@ -339,14 +290,14 @@ struct RawIamTokenResponse {
 pub fn parse_iam_token_response(status: u32, body: &[u8]) -> Result<IamToken> {
     ensure!(
         status == 200,
-        "Hanzo IAM workload token exchange refused with status {status}"
+        "IAM workload token exchange refused with status {status}"
     );
     let parsed: RawIamTokenResponse = serde_json::from_slice(body)
-        .map_err(|_| anyhow::anyhow!("Hanzo IAM returned malformed JSON token response"))?;
+        .map_err(|_| anyhow::anyhow!("IAM returned malformed JSON token response"))?;
     let token = parsed.access_token.trim().to_string();
     ensure!(
         is_valid_jwt_format(&token),
-        "Hanzo IAM workload token exchange returned no valid JWT"
+        "IAM workload token exchange returned no valid JWT"
     );
     Ok(IamToken {
         access_token: token,
@@ -354,111 +305,22 @@ pub fn parse_iam_token_response(status: u32, body: &[u8]) -> Result<IamToken> {
     })
 }
 
-/// Plan the native Hanzo IAM transport (UDS ZAP -> Pure-PQ mTLS 1.3 ZAP -> strict HTTPS).
-/// Plaintext `http://` is unconditionally rejected.
-pub fn plan_iam_transport() -> Result<IamTransport> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    plan_iam_transport_with(
-        |k| std::env::var(k).ok(),
-        home.as_deref(),
-        Path::new(DEFAULT_PQ_TLS_DIR),
-        Path::new(DEFAULT_IAM_UDS_PATH),
-    )
+fn find_first_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
-fn plan_iam_transport_with(
-    env: impl Fn(&str) -> Option<String>,
-    home: Option<&Path>,
-    default_pq_dir: &Path,
-    default_uds_path: &Path,
-) -> Result<IamTransport> {
-    let get = |k: &str| -> Option<String> {
-        env(k)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let host_header = get("HANZO_IAM_HOST").unwrap_or_else(|| DEFAULT_IAM_HOST.to_string());
-    let server_name = get("HANZO_IAM_ZAP_SERVER_NAME")
-        .or_else(|| get("ZAP_TLS_SERVER_NAME"))
-        .unwrap_or_else(|| DEFAULT_ZAP_SERVER_NAME.to_string());
-    let zap_only = parse_truthy(get("HANZO_ZAP_ONLY").as_deref());
-
-    if let Some(raw_zap) = get("HANZO_IAM_ZAP_ADDR") {
-        if let Some(path) = parse_unix_zap_path(&raw_zap) {
-            return Ok(IamTransport::UnixZap {
-                socket_path: path,
-                host_header,
-            });
-        }
-        let mut addrs = Vec::new();
-        for item in raw_zap.split(',') {
-            if let Some(addr) = normalize_zap_addr(item).filter(|a| !addrs.contains(a)) {
-                addrs.push(addr);
-            }
-        }
-        ensure!(
-            !addrs.is_empty(),
-            "HANZO_IAM_ZAP_ADDR did not contain any valid address"
-        );
-        let tls = discover_pq_tls_bundle_with(&env, home, default_pq_dir).ok_or_else(|| {
-            anyhow::anyhow!(
-                "HANZO_IAM_ZAP_ADDR requires Pure-PQ mTLS certificates in HANZO_PQ_TLS_DIR, \
-                 ZAP_TLS_DIR, or {DEFAULT_PQ_TLS_DIR}"
-            )
-        })?;
-        return Ok(IamTransport::PqTcpZap {
-            addrs,
-            host_header,
-            server_name,
-            tls,
-        });
-    }
-
-    if default_uds_path.exists() {
-        return Ok(IamTransport::UnixZap {
-            socket_path: default_uds_path.to_path_buf(),
-            host_header,
-        });
-    }
-
-    if let Some(tls) = discover_pq_tls_bundle_with(&env, home, default_pq_dir) {
-        return Ok(IamTransport::PqTcpZap {
-            addrs: DEFAULT_IAM_ZAP_ADDRS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            host_header,
-            server_name,
-            tls,
-        });
-    }
-
-    if let Some(raw_url) = get("HANZO_IAM_URL") {
-        ensure!(
-            !zap_only,
-            "HANZO_ZAP_ONLY=1 forbids HTTPS fallback; configure HANZO_IAM_ZAP_ADDR or PQ mTLS certs"
-        );
-        let rest = raw_url.strip_prefix("https://").ok_or_else(|| {
-            anyhow::anyhow!("HANZO_IAM_URL must use https:// (plaintext http:// is forbidden)")
-        })?;
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        ensure!(!host.is_empty(), "HANZO_IAM_URL is missing a host");
-        let base = raw_url.trim_end_matches('/');
-        let token_url = if base.ends_with(IAM_TOKEN_PATH) {
-            base.to_string()
-        } else {
-            format!("{base}{IAM_TOKEN_PATH}")
-        };
-        return Ok(IamTransport::Https { token_url });
-    }
-
-    bail!(
-        "no native Hanzo IAM transport available (expected {DEFAULT_IAM_UDS_PATH}, \
-         Pure-PQ mTLS bundle in {DEFAULT_PQ_TLS_DIR}, HANZO_IAM_ZAP_ADDR, or https:// HANZO_IAM_URL)"
-    )
+fn load_tls_bundle(dir: &Path) -> Option<PqTlsBundle> {
+    let cert_path = find_first_file(dir, &["tls.crt", "client.crt", "cert.pem"])?;
+    let key_path = find_first_file(dir, &["tls.key", "client.key", "key.pem"])?;
+    let ca_path = find_first_file(dir, &["ca.crt", "ca.pem"])?;
+    Some(PqTlsBundle {
+        cert_path,
+        key_path,
+        ca_path,
+    })
 }
 
-fn parse_unix_zap_path(raw: &str) -> Option<PathBuf> {
+fn parse_unix_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
         .strip_prefix("zap+unix://")
@@ -467,10 +329,112 @@ fn parse_unix_zap_path(raw: &str) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(rest));
     }
-    if trimmed.starts_with('/') {
-        return Some(PathBuf::from(trimmed));
+    trimmed.starts_with('/').then(|| PathBuf::from(trimmed))
+}
+
+fn normalize_iam_zap_addr(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    ensure!(!trimmed.is_empty(), "IAM_ADDR must not be empty");
+    ensure!(
+        !trimmed.starts_with("http://") && !trimmed.starts_with("https://"),
+        "IAM_ADDR must be a Pure-PQ ZAP or unix:// address (HTTP is forbidden)"
+    );
+    let mut s = trimmed;
+    for prefix in [
+        "zap+native+pq+zt://",
+        "zap+purepq+zt://",
+        "zap+purepq://",
+        "zap+pq://",
+        "zap+tcp://",
+        "zap://",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
     }
-    None
+    ensure!(!s.is_empty(), "IAM_ADDR missing host");
+    ensure!(
+        !s.contains(['/', '?', '#']) && !s.chars().any(char::is_whitespace),
+        "invalid IAM_ADDR '{raw}'"
+    );
+
+    if let Some(bracket_end) = s.strip_prefix('[').and_then(|r| r.find(']')) {
+        let host = &s[1..=bracket_end];
+        let rest = &s[bracket_end + 2..];
+        let addr = if let Some(port) = rest.strip_prefix(':') {
+            ensure!(
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+                "invalid port in IAM_ADDR '{raw}'"
+            );
+            s.to_string()
+        } else {
+            ensure!(rest.is_empty(), "invalid IAM_ADDR '{raw}'");
+            format!("{s}:{DEFAULT_IAM_ZAP_PORT}")
+        };
+        return Ok((addr, host.to_string()));
+    }
+
+    if let Some((host, port)) = s.rsplit_once(':') {
+        ensure!(
+            !host.is_empty()
+                && !host.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()),
+            "invalid IAM_ADDR '{raw}'"
+        );
+        return Ok((s.to_string(), host.to_string()));
+    }
+
+    Ok((format!("{s}:{DEFAULT_IAM_ZAP_PORT}"), s.to_string()))
+}
+
+/// Plan the Pure-PQ ZAP transport from `IAM_ADDR` (default `zap://iam.zt` -> `iam.zt:9999`)
+/// and `TLS_DIR` (default `/etc/pq-zap-tls`, falling back to `/etc/hanzo/pq-zap-tls`).
+pub fn plan_iam_transport() -> Result<IamTransport> {
+    plan_iam_transport_with(
+        std::env::var("IAM_ADDR").ok().as_deref(),
+        std::env::var("TLS_DIR").ok().as_deref(),
+        &[Path::new(DEFAULT_TLS_DIR), Path::new(DEFAULT_PQ_TLS_DIR)],
+    )
+}
+
+fn plan_iam_transport_with(
+    iam_addr: Option<&str>,
+    tls_dir_env: Option<&str>,
+    default_tls_dirs: &[&Path],
+) -> Result<IamTransport> {
+    let raw = iam_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_IAM_ADDR);
+
+    if let Some(socket_path) = parse_unix_path(raw) {
+        return Ok(IamTransport::UnixZap {
+            socket_path,
+            host_header: DEFAULT_IAM_HOST.to_string(),
+        });
+    }
+
+    let (addr, host_header) = normalize_iam_zap_addr(raw)?;
+    let tls = if let Some(explicit_dir) = tls_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        load_tls_bundle(Path::new(explicit_dir))
+            .with_context(|| format!("missing Pure-PQ mTLS bundle in TLS_DIR ({explicit_dir})"))?
+    } else {
+        default_tls_dirs
+            .iter()
+            .find_map(|d| load_tls_bundle(d))
+            .context(
+                "missing Pure-PQ mTLS bundle (set TLS_DIR or install tls.crt/tls.key/ca.crt in /etc/pq-zap-tls)",
+            )?
+    };
+
+    Ok(IamTransport::PqZap {
+        addr,
+        host_header,
+        server_name: DEFAULT_ZAP_SERVER_NAME.to_string(),
+        tls,
+    })
 }
 
 /// Exchange an RFC 7523 workload assertion over a binary ZAP (`0x82`/`0x83`) stream.
@@ -500,7 +464,7 @@ pub fn exchange_iam_token_over_zap_stream<S: Read + Write>(
     write_zap_frame(stream, &mut wbuf, &req_bytes).context("writing IAM ZAP token request")?;
     ensure!(
         read_zap_frame(stream, &mut rbuf).context("reading IAM ZAP token response")?,
-        "Hanzo IAM closed ZAP connection before OpResponse"
+        "IAM closed ZAP connection before OpResponse"
     );
 
     let op_resp = decode_op_response(&rbuf)?;
@@ -512,7 +476,7 @@ pub fn exchange_iam_token_over_zap_stream<S: Read + Write>(
     let edge_flags = op_resp.edge_flags;
     ensure!(
         op_resp.payload.len() <= MAX_IAM_RESPONSE_BYTES,
-        "Hanzo IAM ZAP token response exceeded size limit"
+        "IAM ZAP token response exceeded size limit"
     );
     let mut body = op_resp.payload.to_vec();
 
@@ -520,16 +484,16 @@ pub fn exchange_iam_token_over_zap_stream<S: Read + Write>(
         loop {
             ensure!(
                 read_zap_frame(stream, &mut rbuf)?,
-                "Hanzo IAM truncated streaming ZAP token response"
+                "IAM truncated streaming ZAP token response"
             );
             let frame = decode_stream_frame(&rbuf)?;
             ensure!(
                 frame.flags & STREAM_FLAG_CANCEL == 0,
-                "Hanzo IAM cancelled streaming ZAP token response"
+                "IAM cancelled streaming ZAP token response"
             );
             ensure!(
                 body.len().saturating_add(frame.data.len()) <= MAX_IAM_RESPONSE_BYTES,
-                "Hanzo IAM ZAP token response exceeded size limit"
+                "IAM ZAP token response exceeded size limit"
             );
             body.extend_from_slice(frame.data);
             if frame.flags & STREAM_FLAG_END != 0 {
@@ -550,9 +514,8 @@ fn exchange_iam_token(transport: &IamTransport, form_body: &str) -> Result<IamTo
             #[cfg(unix)]
             {
                 use std::os::unix::net::UnixStream;
-                let mut stream = UnixStream::connect(socket_path).with_context(|| {
-                    format!("connecting to Hanzo IAM UDS {}", socket_path.display())
-                })?;
+                let mut stream = UnixStream::connect(socket_path)
+                    .with_context(|| format!("connecting to IAM UDS {}", socket_path.display()))?;
                 let _ = stream.set_read_timeout(Some(IAM_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(IAM_IO_TIMEOUT));
                 exchange_iam_token_over_zap_stream(&mut stream, host_header, form_body.as_bytes())
@@ -560,69 +523,25 @@ fn exchange_iam_token(transport: &IamTransport, form_body: &str) -> Result<IamTo
             #[cfg(not(unix))]
             {
                 let _ = (socket_path, host_header);
-                bail!("Unix domain socket Hanzo IAM ZAP transport is only supported on Unix")
+                anyhow::bail!("Unix domain socket ZAP transport is only supported on Unix")
             }
         }
-        IamTransport::PqTcpZap {
-            addrs,
+        IamTransport::PqZap {
+            addr,
             host_header,
             server_name,
             tls,
         } => {
             let tls_cfg = build_pure_pq_client_config(tls)?;
-            let sni = ServerName::try_from(server_name.clone()).map_err(|_| {
-                anyhow::anyhow!("invalid Hanzo IAM Pure-PQ ZAP server name '{server_name}'")
-            })?;
-            let mut last_err: Option<anyhow::Error> = None;
-            for addr in addrs {
-                match dial_pure_pq_tls_stream(
-                    addr,
-                    &sni,
-                    &tls_cfg,
-                    IAM_CONNECT_TIMEOUT,
-                    IAM_IO_TIMEOUT,
-                ) {
-                    Ok(mut stream) => {
-                        return exchange_iam_token_over_zap_stream(
-                            &mut stream,
-                            host_header,
-                            form_body.as_bytes(),
-                        );
-                    }
-                    Err(ZapConnectError::Fatal(err)) => {
-                        return Err(err).with_context(|| {
-                            format!("Pure-PQ mTLS handshake to Hanzo IAM {addr} failed closed")
-                        });
-                    }
-                    Err(ZapConnectError::Unreachable(err)) => {
-                        last_err = Some(err);
-                    }
-                }
-            }
-            Err(last_err.unwrap_or_else(|| {
-                anyhow::anyhow!("no reachable Hanzo IAM Pure-PQ ZAP endpoint in {addrs:?}")
-            }))
-        }
-        IamTransport::Https { token_url } => {
-            ensure!(
-                token_url.starts_with("https://"),
-                "plaintext http:// Hanzo IAM endpoint is forbidden"
-            );
-            let agent = build_https_strict_agent(IAM_CONNECT_TIMEOUT, IAM_IO_TIMEOUT)?;
-            let resp = agent
-                .post(token_url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .header("Accept", "application/json")
-                .send(form_body.as_bytes())
-                .context("Hanzo IAM workload exchange unreachable")?;
-            let status = u32::from(resp.status().as_u16());
-            let body = resp
-                .into_body()
-                .with_config()
-                .limit(MAX_IAM_RESPONSE_BYTES as u64)
-                .read_to_vec()
-                .context("reading Hanzo IAM token response")?;
-            parse_iam_token_response(status, &body)
+            let sni = ServerName::try_from(server_name.clone())
+                .map_err(|_| anyhow::anyhow!("invalid Pure-PQ ZAP server name '{server_name}'"))?;
+            let mut stream =
+                dial_pure_pq_tls_stream(addr, &sni, &tls_cfg, IAM_CONNECT_TIMEOUT, IAM_IO_TIMEOUT)
+                    .map_err(|e| match e {
+                        ZapConnectError::Fatal(err) | ZapConnectError::Unreachable(err) => err,
+                    })
+                    .with_context(|| format!("Pure-PQ ZAP dial to IAM {addr} failed"))?;
+            exchange_iam_token_over_zap_stream(&mut stream, host_header, form_body.as_bytes())
         }
     }
 }
@@ -630,17 +549,16 @@ fn exchange_iam_token(transport: &IamTransport, form_body: &str) -> Result<IamTo
 /// Process a raw JSON request using an injected token exchanger (used by both stdio and tests).
 pub fn handle_request_with_exchanger(
     raw_stdin: &[u8],
-    options: CredentialProviderOptions,
     exchange: impl FnOnce(&OciImageRef, &CredentialProviderRequest) -> Result<IamToken>,
 ) -> Result<CredentialProviderResponse> {
     let req = parse_request(raw_stdin)?;
     let image = validate_request(&req)?;
     let token = exchange(&image, &req)?;
-    build_response(&token, options)
+    build_response(&token)
 }
 
 /// Execute the kubelet `CredentialProvider` plugin reading stdin and writing stdout JSON.
-pub fn run_from_stdio(options: CredentialProviderOptions) -> Result<()> {
+pub fn run_from_stdio() -> Result<()> {
     let mut raw = Vec::new();
     io::stdin()
         .take(MAX_STDIN_BYTES + 1)
@@ -651,15 +569,10 @@ pub fn run_from_stdio(options: CredentialProviderOptions) -> Result<()> {
         "CredentialProviderRequest exceeded {MAX_STDIN_BYTES} byte limit"
     );
 
-    let resource = std::env::var("HANZO_IAM_RESOURCE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let response = handle_request_with_exchanger(&raw, options, |_image, req| {
+    let response = handle_request_with_exchanger(&raw, |_image, req| {
         let assertion = resolve_workload_assertion(req)?;
         let transport = plan_iam_transport()?;
-        let form = build_token_exchange_form(&assertion, resource.as_deref());
+        let form = build_token_exchange_form(&assertion);
         exchange_iam_token(&transport, &form)
     })?;
 
@@ -674,11 +587,11 @@ pub fn run_from_stdio(options: CredentialProviderOptions) -> Result<()> {
 mod tests {
     use super::*;
     use crate::cri::oci_zap::{decode_op_request, encode_op_response, encode_stream_frame};
-    use std::collections::HashMap;
     use std::net::{TcpListener, TcpStream};
 
-    const TEST_ASSERTION_JWT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6aGFuem86bm9kZSJ9.sig_assertion";
-    const TEST_IAM_JWT: &str = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhZG1pbi9oYW56by1yZWFkZXIiLCJzY29wZSI6InJlYWQ6cGFja2FnZSJ9.sig_iam";
+    const TEST_ASSERTION_JWT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6ZGVmYXVsdDpub2RlIn0.sig_assertion";
+    const TEST_IAM_JWT: &str =
+        "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhZG1pbi9yZWFkZXIiLCJzY29wZSI6InJlYWQ6cGFja2FnZSJ9.sig_iam";
 
     fn sample_request_json(image: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
@@ -690,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_oci_hanzo_requests_and_emits_registry_cached_response() {
+    fn parses_valid_oci_requests_and_emits_registry_cached_response() {
         for image in [
             "oci.hanzo.ai/hanzo-inc/cloud:1.2.3",
             "oci.hanzo.ai/hanzo-inc/cloud@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -698,18 +611,14 @@ mod tests {
             "oci.hanzo.ai/hanzoai/kv:9.2.2",
         ] {
             let raw = sample_request_json(image);
-            let resp = handle_request_with_exchanger(
-                &raw,
-                CredentialProviderOptions::default(),
-                |parsed, _| {
-                    assert_eq!(parsed.registry, OCI_HANZO_REGISTRY);
-                    assert_eq!(parsed.scheme, "https");
-                    Ok(IamToken {
-                        access_token: TEST_IAM_JWT.to_string(),
-                        expires_in: Some(3600),
-                    })
-                },
-            )
+            let resp = handle_request_with_exchanger(&raw, |parsed, _| {
+                assert_eq!(parsed.registry, OCI_REGISTRY);
+                assert_eq!(parsed.scheme, "https");
+                Ok(IamToken {
+                    access_token: TEST_IAM_JWT.to_string(),
+                    expires_in: Some(3600),
+                })
+            })
             .unwrap();
 
             assert_eq!(resp.api_version, CREDENTIAL_PROVIDER_API_VERSION);
@@ -717,8 +626,8 @@ mod tests {
             assert_eq!(resp.cache_key_type, CACHE_KEY_TYPE_REGISTRY);
             assert_eq!(resp.cache_duration, "15m");
             assert_eq!(resp.auth.len(), 1);
-            let entry = resp.auth.get(OCI_HANZO_REGISTRY).unwrap();
-            assert_eq!(entry.username, DEFAULT_CREDENTIAL_USERNAME);
+            let entry = resp.auth.get(OCI_REGISTRY).unwrap();
+            assert_eq!(entry.username, CREDENTIAL_USERNAME);
             assert_eq!(entry.password, TEST_IAM_JWT);
 
             let serialized: serde_json::Value = serde_json::to_value(&resp).unwrap();
@@ -726,32 +635,10 @@ mod tests {
             assert_eq!(serialized["kind"], CREDENTIAL_PROVIDER_RESPONSE_KIND);
             assert_eq!(serialized["cacheKeyType"], "Registry");
             assert_eq!(serialized["cacheDuration"], "15m");
-            assert_eq!(serialized["auth"]["oci.hanzo.ai"]["username"], "hanzo-iam");
+            assert_eq!(serialized["auth"]["oci.hanzo.ai"]["username"], "iam");
             assert_eq!(serialized["auth"]["oci.hanzo.ai"]["password"], TEST_IAM_JWT);
         }
-    }
 
-    #[test]
-    fn cloud_iam_marker_option_emits_sentinel_username_and_clamps_short_ttl() {
-        let raw = sample_request_json("oci.hanzo.ai/hanzo-inc/cloud:1.0.0");
-        let resp = handle_request_with_exchanger(
-            &raw,
-            CredentialProviderOptions {
-                cloud_iam_marker: true,
-            },
-            |_, _| {
-                Ok(IamToken {
-                    access_token: TEST_IAM_JWT.to_string(),
-                    expires_in: Some(360),
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(resp.cache_duration, "5m");
-        assert_eq!(
-            resp.auth[OCI_HANZO_REGISTRY].username,
-            CLOUD_IAM_MARKER_USERNAME
-        );
         assert_eq!(format_cache_duration(None), "15m");
         assert_eq!(format_cache_duration(Some(1200)), "15m");
         assert_eq!(format_cache_duration(Some(360)), "5m");
@@ -760,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_on_non_oci_hanzo_registries_and_invalid_requests() {
+    fn fails_closed_on_non_oci_registries_and_invalid_requests() {
         for forbidden_image in [
             "docker.io/library/alpine:latest",
             "alpine:latest",
@@ -775,20 +662,15 @@ mod tests {
             "",
         ] {
             let raw = sample_request_json(forbidden_image);
-            let res = handle_request_with_exchanger(
-                &raw,
-                CredentialProviderOptions::default(),
-                |_, _| {
-                    panic!("token exchanger must never run for rejected image '{forbidden_image}'")
-                },
-            );
+            let res = handle_request_with_exchanger(&raw, |_, _| {
+                panic!("token exchanger must never run for rejected image '{forbidden_image}'")
+            });
             assert!(
                 res.is_err(),
                 "expected fail-closed rejection for '{forbidden_image}'"
             );
         }
 
-        // Wrong apiVersion / kind fail closed.
         let wrong_version = serde_json::to_vec(&serde_json::json!({
             "apiVersion": "credentialprovider.kubelet.k8s.io/v1alpha1",
             "kind": CREDENTIAL_PROVIDER_REQUEST_KIND,
@@ -807,14 +689,13 @@ mod tests {
     }
 
     #[test]
-    fn resolves_workload_assertion_with_strict_precedence_and_no_secret_leaks() {
+    fn resolves_workload_assertion_from_kubelet_or_token_file() {
         let dir = tempfile::tempdir().unwrap();
         let env_file = dir.path().join("env.jwt");
         let default_file = dir.path().join("default.jwt");
         fs::write(&env_file, format!("{TEST_ASSERTION_JWT}\n")).unwrap();
         fs::write(&default_file, "header.default_payload.sig\n").unwrap();
 
-        // 1. Kubelet projected serviceAccountToken wins when present.
         let req_with_sa = CredentialProviderRequest {
             api_version: CREDENTIAL_PROVIDER_API_VERSION.into(),
             kind: CREDENTIAL_PROVIDER_REQUEST_KIND.into(),
@@ -823,121 +704,96 @@ mod tests {
             service_account_annotations: BTreeMap::new(),
         };
         assert_eq!(
-            resolve_workload_assertion_with(
-                &req_with_sa,
-                |_| None,
-                std::slice::from_ref(&default_file)
-            )
-            .unwrap(),
+            resolve_workload_assertion_with(&req_with_sa, None, &default_file).unwrap(),
             "hdr.kubelet_sa.sig"
         );
 
-        // 2. HANZO_IAM_ASSERTION_FILE / HANZO_SA_TOKEN overrides default path.
         let req_no_sa = CredentialProviderRequest {
             service_account_token: None,
             ..req_with_sa
         };
-        let mut env_map = HashMap::new();
-        env_map.insert("HANZO_SA_TOKEN".to_string(), env_file.display().to_string());
         assert_eq!(
             resolve_workload_assertion_with(
                 &req_no_sa,
-                |k| env_map.get(k).cloned(),
-                std::slice::from_ref(&default_file)
+                Some(&env_file.display().to_string()),
+                &default_file
             )
             .unwrap(),
             TEST_ASSERTION_JWT
         );
-
-        // 3. Default file used when no env var is set.
         assert_eq!(
-            resolve_workload_assertion_with(
-                &req_no_sa,
-                |_| None,
-                std::slice::from_ref(&default_file)
-            )
-            .unwrap(),
+            resolve_workload_assertion_with(&req_no_sa, None, &default_file).unwrap(),
             "header.default_payload.sig"
         );
 
-        // 4. Malformed token fails closed without leaking the secret value.
         let bad_file = dir.path().join("bad.jwt");
         fs::write(&bad_file, "not-a-jwt-secret-value").unwrap();
-        let err = resolve_workload_assertion_with(&req_no_sa, |_| None, &[bad_file]).unwrap_err();
+        let err = resolve_workload_assertion_with(&req_no_sa, None, &bad_file).unwrap_err();
         assert!(!format!("{err:#}").contains("not-a-jwt-secret-value"));
-
-        // 5. Missing assertion fails closed.
-        assert!(resolve_workload_assertion_with(&req_no_sa, |_| None, &[]).is_err());
     }
 
     #[test]
-    fn plans_zap_first_and_forbids_plaintext_http_iam_url() {
+    fn maps_host_zt_to_port_9999_and_forbids_http() {
         let dir = tempfile::tempdir().unwrap();
-        let uds = dir.path().join("iam.sock");
         let pq_dir = dir.path().join("pq");
         fs::create_dir_all(&pq_dir).unwrap();
         fs::write(pq_dir.join("tls.crt"), b"c").unwrap();
         fs::write(pq_dir.join("tls.key"), b"k").unwrap();
         fs::write(pq_dir.join("ca.crt"), b"ca").unwrap();
 
-        // 1. Explicit unix:// HANZO_IAM_ZAP_ADDR selects UnixZap.
-        let mut env = HashMap::new();
-        env.insert(
-            "HANZO_IAM_ZAP_ADDR".to_string(),
-            format!("unix://{}", uds.display()),
-        );
+        // Default IAM_ADDR -> zap://iam.zt -> iam.zt:9999.
         assert!(matches!(
-            plan_iam_transport_with(|k| env.get(k).cloned(), None, &pq_dir, &uds).unwrap(),
-            IamTransport::UnixZap { socket_path, .. } if socket_path == uds
+            plan_iam_transport_with(None, None, &[pq_dir.as_path()]).unwrap(),
+            IamTransport::PqZap { addr, host_header, .. }
+                if addr == "iam.zt:9999" && host_header == "iam.zt"
         ));
 
-        // 2. Existing PQ bundle without UDS selects PqTcpZap (iam.zt:9653, iam.hanzo.zt:9653).
-        let absent_uds = dir.path().join("missing.sock");
+        // Explicit port-less host.zt maps to :9999.
         assert!(matches!(
-            plan_iam_transport_with(|_| None, None, &pq_dir, &absent_uds).unwrap(),
-            IamTransport::PqTcpZap { addrs, .. } if addrs == vec!["iam.zt:9653", "iam.hanzo.zt:9653"]
+            plan_iam_transport_with(
+                Some("zap://auth.zt"),
+                Some(&pq_dir.display().to_string()),
+                &[]
+            )
+            .unwrap(),
+            IamTransport::PqZap { addr, host_header, .. }
+                if addr == "auth.zt:9999" && host_header == "auth.zt"
+        ));
+        assert!(matches!(
+            plan_iam_transport_with(Some("iam.zt"), None, &[pq_dir.as_path()]).unwrap(),
+            IamTransport::PqZap { addr, .. } if addr == "iam.zt:9999"
         ));
 
-        // 3. Plaintext http:// HANZO_IAM_URL is unconditionally rejected.
-        let empty_dir = dir.path().join("empty");
-        fs::create_dir_all(&empty_dir).unwrap();
-        let mut http_env = HashMap::new();
-        http_env.insert("HANZO_IAM_URL".to_string(), "http://hanzo.id".to_string());
-        assert!(plan_iam_transport_with(
-            |k| http_env.get(k).cloned(),
-            None,
-            &empty_dir,
-            &absent_uds
-        )
-        .is_err());
+        // Optional UDS unix:// transport.
+        assert!(matches!(
+            plan_iam_transport_with(Some("unix:///run/iam.sock"), None, &[]).unwrap(),
+            IamTransport::UnixZap { socket_path, .. } if socket_path == Path::new("/run/iam.sock")
+        ));
 
-        // 4. https:// HANZO_IAM_URL allowed when no ZAP transport and HANZO_ZAP_ONLY is unset.
-        let mut https_env = HashMap::new();
-        https_env.insert("HANZO_IAM_URL".to_string(), "https://hanzo.id".to_string());
-        assert_eq!(
-            plan_iam_transport_with(|k| https_env.get(k).cloned(), None, &empty_dir, &absent_uds)
-                .unwrap(),
-            IamTransport::Https {
-                token_url: "https://hanzo.id/v1/iam/oauth/token".to_string(),
-            }
-        );
+        // HTTP/HTTPS endpoints are rejected; ZAP only.
+        for bad in [
+            "http://iam.zt",
+            "https://iam.zt",
+            "http://127.0.0.1:8000",
+            "iam.zt/path",
+        ] {
+            assert!(
+                plan_iam_transport_with(Some(bad), None, &[pq_dir.as_path()]).is_err(),
+                "expected error for IAM_ADDR={bad}"
+            );
+        }
 
-        // 5. HANZO_ZAP_ONLY=1 forbids HTTPS fallback.
-        https_env.insert("HANZO_ZAP_ONLY".to_string(), "1".to_string());
-        assert!(plan_iam_transport_with(
-            |k| https_env.get(k).cloned(),
-            None,
-            &empty_dir,
-            &absent_uds
-        )
-        .is_err());
+        // Missing TLS bundle fails closed.
+        let empty = dir.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(plan_iam_transport_with(None, None, &[empty.as_path()]).is_err());
     }
 
     #[test]
     fn exchanges_read_package_iam_jwt_over_binary_zap_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let expected_form = build_token_exchange_form(TEST_ASSERTION_JWT, Some("oci.hanzo.ai"));
+        let expected_form = build_token_exchange_form(TEST_ASSERTION_JWT);
         let expected_form_srv = expected_form.clone();
 
         let server = std::thread::spawn(move || {
@@ -952,7 +808,6 @@ mod tests {
             assert!(hdrs.contains(&("Content-Type", "application/x-www-form-urlencoded")));
             assert_eq!(req.payload, expected_form_srv.as_bytes());
 
-            // Split the JSON response across 0x83 head + 0x84 stream frame to exercise both.
             let json_body = format!(
                 r#"{{"access_token":"{TEST_IAM_JWT}","token_type":"Bearer","expires_in":900}}"#
             );
@@ -985,7 +840,6 @@ mod tests {
         assert_eq!(tok.access_token, TEST_IAM_JWT);
         assert_eq!(tok.expires_in, Some(900));
 
-        // Refusal never leaks response body credentials.
         let secret_err_body = br#"{"error":"invalid_grant","leak":"super-secret-value"}"#;
         let err = parse_iam_token_response(401, secret_err_body).unwrap_err();
         let msg = format!("{err:#}");

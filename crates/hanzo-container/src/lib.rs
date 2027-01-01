@@ -40,12 +40,12 @@ impl<T> Held<T> for std::sync::Mutex<T> {
 
 pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
 pub use cri::{
-    CniAttachment, CniConfig, CniManager, CredentialProviderAuthConfig, CredentialProviderOptions,
-    CredentialProviderRequest, CredentialProviderResponse, CriAuthConfig, CriContainer,
-    CriContainerConfig, CriContainerFilter, CriContainerMetadata, CriContainerState,
-    CriContainerStatus, CriContainerStatusResult, CriCreateContainerResult, CriDnsConfig,
-    CriExecSyncResult, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
-    CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
+    CniAttachment, CniConfig, CniManager, CredentialProviderAuthConfig, CredentialProviderRequest,
+    CredentialProviderResponse, CriAuthConfig, CriContainer, CriContainerConfig,
+    CriContainerFilter, CriContainerMetadata, CriContainerState, CriContainerStatus,
+    CriContainerStatusResult, CriCreateContainerResult, CriDnsConfig, CriExecSyncResult,
+    CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter, CriImageFsInfoResult,
+    CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
     CriLinuxContainerSecurityContext, CriLinuxPodSandboxConfig, CriLinuxResources,
     CriListContainersResult, CriListImagesResult, CriListPodSandboxResult, CriMount, CriPodSandbox,
     CriPodSandboxConfig, CriPodSandboxFilter, CriPodSandboxMetadata, CriPodSandboxNetworkStatus,

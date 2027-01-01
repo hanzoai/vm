@@ -30,15 +30,13 @@ or imagePullSecrets.
 `hanzo-container oci-cred-provider` implements
 `credentialprovider.kubelet.k8s.io/v1`. It reads `CredentialProviderRequest`
 JSON from stdin, fails closed on any non-`oci.hanzo.ai` registry, exchanges a
-rotated workload/node JWT assertion (`serviceAccountToken`,
-`HANZO_IAM_ASSERTION_FILE`, `HANZO_SA_TOKEN`, or
-`/var/run/secrets/hanzo/iam/token`) at Hanzo IAM `POST /v1/iam/oauth/token`
-over Pure-PQ ZAP (`unix:///run/hanzo/iam.sock` or `iam.zt:9653` mTLS 1.3
-ML-KEM-1024 + ML-DSA-65/87; never plaintext HTTP) for a short-lived
-`read:package` IAM JWT, and writes `CredentialProviderResponse` JSON with
-`cacheKeyType: Registry` and `cacheDuration: 15m` (clamped below token expiry).
-Pass `--cloud-iam-marker` (`HANZO_OCI_CLOUD_IAM_MARKER=1`) when paired with
-the K3s exclusive-`RegistryToken` adapter.
+rotated workload/node JWT assertion (`serviceAccountToken` or `TOKEN_FILE`,
+default `/var/run/secrets/iam/token`) at `POST /v1/iam/oauth/token` over
+Pure-PQ ZAP (`IAM_ADDR`, default `zap://iam.zt` -> `iam.zt:9999`, or
+`unix:///...`; mTLS bundle from `TLS_DIR`, default `/etc/pq-zap-tls`) for a
+short-lived `read:package` IAM JWT, and writes `CredentialProviderResponse`
+JSON with `cacheKeyType: Registry` and `cacheDuration: 15m` (clamped below
+token expiry).
 
 The direct client permits only HTTPS to oci.hanzo.ai using TLS 1.3,
 ML-KEM-1024, ML-DSA-65 handshake signatures and ML-DSA-65/87 certificate

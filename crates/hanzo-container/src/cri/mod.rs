@@ -16,8 +16,8 @@ pub mod types;
 
 pub use cni::{CniAttachment, CniConfig, CniManager, ManagedNetns};
 pub use cred_provider::{
-    CredentialProviderAuthConfig, CredentialProviderOptions, CredentialProviderRequest,
-    CredentialProviderResponse, IamToken, IamTransport, CREDENTIAL_PROVIDER_API_VERSION,
+    CredentialProviderAuthConfig, CredentialProviderRequest, CredentialProviderResponse, IamToken,
+    IamTransport, CREDENTIAL_PROVIDER_API_VERSION,
 };
 pub use images::{normalize_image_ref, ImageStore, OCI_LOCAL_SCHEME};
 pub use layers::{

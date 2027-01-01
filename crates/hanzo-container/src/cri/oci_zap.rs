@@ -166,7 +166,7 @@ pub fn is_zt_registry(registry: &str) -> bool {
     host.len() > 3 && host[host.len() - 3..].eq_ignore_ascii_case(".zt")
 }
 
-pub(crate) fn parse_truthy(val: Option<&str>) -> bool {
+fn parse_truthy(val: Option<&str>) -> bool {
     let Some(raw) = val else {
         return false;
     };
@@ -203,7 +203,7 @@ pub fn discover_pq_tls_bundle() -> Option<PqTlsBundle> {
     )
 }
 
-pub(crate) fn discover_pq_tls_bundle_with(
+fn discover_pq_tls_bundle_with(
     env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
     default_pq_dir: &Path,
@@ -253,7 +253,7 @@ pub(crate) fn discover_pq_tls_bundle_with(
     })
 }
 
-pub(crate) fn normalize_zap_addr(raw: &str) -> Option<String> {
+fn normalize_zap_addr(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     for prefix in [
         "zap+native+pq+zt://",
