@@ -31,9 +31,9 @@ env:
 
 jobs:
   gate:
-    name: verify tag & tests
-    runs-on: [linux-amd64]
-    timeout-minutes: 45
+    name: verify tag
+    runs-on: linux-arm64
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,9 +46,10 @@ jobs:
           [ "v$cli_v" = "$TAG" ] || { echo "::error::Tag $TAG != crates/vm-cli/Cargo.toml v$cli_v"; exit 1; }
           sdk_v=$(jq -r '.version' packages/sdk/package.json)
           [ "v$sdk_v" = "$TAG" ] || { echo "::error::Tag $TAG != packages/sdk/package.json v$sdk_v"; exit 1; }
-      - uses: ./.hanzo/actions/linux-rust
-        with: { windows: 'true' }
 
+  # Each architecture tests, builds and uploads its own files to the draft release, so
+  # one without a free runner does not hold back another. `release` publishes the draft
+  # once every file is there.
   cli-darwin:
     needs: gate
     runs-on: darwin-arm64
@@ -88,8 +89,10 @@ jobs:
         include:
           - runner: linux-arm64
             arch: aarch64
+            windows: 'false'
           - runner: linux-amd64
             arch: x86_64
+            windows: 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -98,7 +101,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 1
       - uses: ./.hanzo/actions/linux-rust
-        with: { build-cli: 'true' }
+        with: { build-cli: 'true', windows: '${{ matrix.windows }}' }
       - name: Package linux-${{ matrix.arch }}
         run: |
           set -euo pipefail
