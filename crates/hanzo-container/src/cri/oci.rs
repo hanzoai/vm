@@ -55,6 +55,21 @@ pub(crate) fn oci_pull_progress_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_OCI_PULL_PROGRESS_TIMEOUT_SECS))
 }
 
+#[derive(Debug)]
+struct PullCancelled;
+
+impl std::fmt::Display for PullCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OCI image pull cancelled")
+    }
+}
+
+impl std::error::Error for PullCancelled {}
+
+fn is_pull_cancelled(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<PullCancelled>())
+}
+
 /// Shared cancellation, overall wall-clock deadline, and per-stream stall budget for an OCI pull.
 #[derive(Clone)]
 pub(crate) struct PullControl {
@@ -116,7 +131,9 @@ impl PullControl {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        ensure!(!self.is_cancelled(), "OCI image pull cancelled");
+        if self.is_cancelled() {
+            return Err(anyhow::Error::new(PullCancelled));
+        }
         ensure!(!self.remaining().is_zero(), "OCI image pull timed out");
         Ok(())
     }
@@ -1052,8 +1069,8 @@ fn download_and_unpack_layers<T: OciTransport>(
                         }
                         Err(err) => {
                             let _ = fs::remove_file(&tmp_blob);
-                            worker_ctrl.cancel();
                             let _ = tx.send(Err(err));
+                            worker_ctrl.cancel();
                             break;
                         }
                     }
@@ -1066,25 +1083,34 @@ fn download_and_unpack_layers<T: OciTransport>(
         let mut next_unpack = 0usize;
         let mut total_bytes = 0u64;
         let mut first_err: Option<anyhow::Error> = None;
+        let mut cancel_err: Option<anyhow::Error> = None;
 
-        while next_unpack < layers.len() {
-            if let Err(err) = layer_ctrl.check() {
+        'pipeline: while next_unpack < layers.len() {
+            if let Err(err) = ctrl.check() {
                 layer_ctrl.cancel();
-                first_err = Some(err);
+                cancel_err.get_or_insert(err);
                 break;
             }
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(Ok((idx, bytes))) => {
+                    if layer_ctrl.is_cancelled() {
+                        let _ = fs::remove_file(staging_dir.join(format!("layer-{idx}.blob")));
+                        continue;
+                    }
                     total_bytes += bytes;
                     ready.insert(idx, bytes);
                     while ready.remove(&next_unpack).is_some() {
-                        if let Err(err) = layer_ctrl.check() {
+                        if let Err(err) = ctrl.check() {
                             layer_ctrl.cancel();
-                            first_err = Some(err);
+                            cancel_err.get_or_insert(err);
+                            break 'pipeline;
+                        }
+                        let tmp_blob = staging_dir.join(format!("layer-{next_unpack}.blob"));
+                        if layer_ctrl.is_cancelled() {
+                            let _ = fs::remove_file(&tmp_blob);
                             break;
                         }
                         let layer = &layers[next_unpack];
-                        let tmp_blob = staging_dir.join(format!("layer-{next_unpack}.blob"));
                         let res = unpack_oci_layer(&tmp_blob, &layer.media_type, staging_rootfs)
                             .with_context(|| {
                                 format!("unpacking layer {next_unpack} ({})", layer.digest)
@@ -1093,18 +1119,19 @@ fn download_and_unpack_layers<T: OciTransport>(
                         if let Err(err) = res {
                             layer_ctrl.cancel();
                             first_err = Some(err);
-                            break;
+                            break 'pipeline;
                         }
                         next_unpack += 1;
-                    }
-                    if first_err.is_some() {
-                        break;
                     }
                 }
                 Ok(Err(err)) => {
                     layer_ctrl.cancel();
-                    first_err = Some(err);
-                    break;
+                    if is_pull_cancelled(&err) {
+                        cancel_err.get_or_insert(err);
+                    } else {
+                        first_err = Some(err);
+                        break;
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1113,8 +1140,11 @@ fn download_and_unpack_layers<T: OciTransport>(
 
         drop(rx);
 
-        if let Some(err) = first_err {
+        if let Some(err) = first_err.or(cancel_err) {
             return Err(err);
+        }
+        if next_unpack < layers.len() {
+            ctrl.check()?;
         }
         ensure!(
             next_unpack == layers.len(),
