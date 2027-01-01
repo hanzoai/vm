@@ -43,6 +43,61 @@ fn give_bytes(writer: &mut ResponseWriter, bytes: &[u8]) -> Result<u32> {
     Ok(bytes.len() as u32)
 }
 
+fn id_translation() -> Option<(u32, u32, u32, u32)> {
+    static MAP: std::sync::OnceLock<Option<(u32, u32, u32, u32)>> = std::sync::OnceLock::new();
+    *MAP.get_or_init(|| {
+        let host_uid = unsafe { libc::geteuid() };
+        let host_gid = unsafe { libc::getegid() };
+        let env_uid = std::env::var("HANZO_VM_GUEST_UID").ok();
+        let env_gid = std::env::var("HANZO_VM_GUEST_GID").ok();
+        if let Some(ref v) = env_uid {
+            if matches!(v.trim(), "none" | "host" | "off") {
+                return None;
+            }
+        }
+        let guest_uid = env_uid
+            .as_deref()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .or_else(|| {
+                let is_hanzo_jail = std::env::var("HOME").ok().as_deref() == Some("/home/hanzo");
+                (is_hanzo_jail && host_uid != 0 && host_uid != 1000).then_some(1000)
+            })?;
+        let guest_gid = env_gid
+            .as_deref()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(guest_uid);
+        Some((host_uid, guest_uid, host_gid, guest_gid))
+    })
+}
+
+fn host_to_guest_uid(u: u32) -> u32 {
+    match id_translation() {
+        Some((h, g, _, _)) if u == h => g,
+        _ => u,
+    }
+}
+
+fn host_to_guest_gid(g: u32) -> u32 {
+    match id_translation() {
+        Some((_, _, h, gg)) if g == h => gg,
+        _ => g,
+    }
+}
+
+fn guest_to_host_uid(u: u32) -> u32 {
+    match id_translation() {
+        Some((h, g, _, _)) if u == g => h,
+        _ => u,
+    }
+}
+
+fn guest_to_host_gid(g: u32) -> u32 {
+    match id_translation() {
+        Some((_, _, h, gg)) if g == gg => h,
+        _ => g,
+    }
+}
+
 fn attr(meta: &Metadata) -> FuseAttr {
     FuseAttr {
         ino: meta.ino(),
@@ -56,39 +111,44 @@ fn attr(meta: &Metadata) -> FuseAttr {
         ctimensec: meta.ctime_nsec() as u32,
         mode: meta.mode(),
         nlink: meta.nlink() as u32,
-        uid: meta.uid(),
-        gid: meta.gid(),
+        uid: host_to_guest_uid(meta.uid()),
+        gid: host_to_guest_gid(meta.gid()),
         rdev: meta.rdev() as u32,
         blksize: meta.blksize() as u32,
         padding: 0,
     }
 }
 
-fn entry(nodeid: u64, meta: &Metadata) -> FuseEntryOut {
+fn entry(nodeid: u64, meta: &Metadata, direct_io: bool) -> FuseEntryOut {
+    let valid = if direct_io { 0 } else { 1 };
     FuseEntryOut {
         nodeid,
         generation: 0,
-        entry_valid: 1,
-        attr_valid: 1,
+        entry_valid: valid,
+        attr_valid: valid,
         entry_valid_nsec: 0,
         attr_valid_nsec: 0,
         attr: attr(meta),
     }
 }
 
-fn attr_out(meta: &Metadata) -> FuseAttrOut {
+fn attr_out(meta: &Metadata, direct_io: bool) -> FuseAttrOut {
     FuseAttrOut {
-        attr_valid: 1,
+        attr_valid: if direct_io { 0 } else { 1 },
         attr_valid_nsec: 0,
         dummy: 0,
         attr: attr(meta),
     }
 }
 
-fn open_out(fh: u64) -> FuseOpenOut {
+fn open_out(fh: u64, direct_io: bool) -> FuseOpenOut {
     FuseOpenOut {
         fh,
-        open_flags: 0,
+        open_flags: if direct_io {
+            FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES
+        } else {
+            0
+        },
         padding: 0,
     }
 }
@@ -100,10 +160,11 @@ fn give_entry(
     dir: &File,
     name: &CStr,
     writer: &mut ResponseWriter,
+    direct_io: bool,
 ) -> Result<u32> {
     let meta = at(dir, name)?.metadata()?;
     let id = inodes.intern(parent, name, &meta);
-    give(writer, &entry(id, &meta)).inspect_err(|_| inodes.forget(id, 1))
+    give(writer, &entry(id, &meta, direct_io)).inspect_err(|_| inodes.forget(id, 1))
 }
 
 /// Open the regular file behind an `O_PATH` handle. The guest opens pipes, sockets and
@@ -138,13 +199,26 @@ impl VirtioFsBackend {
         writer: &mut ResponseWriter,
     ) -> Result<u32> {
         let init: FuseInitIn = take(reader)?;
-        // Only advertise what we support.
-        let allowed = FUSE_ASYNC_READ
+        let req_flags2: Option<u32> = if init.flags & FUSE_INIT_EXT != 0 {
+            reader.read_struct()
+        } else {
+            None
+        };
+        // Negotiate FUSE_INIT_EXT + FUSE_DIRECT_IO_ALLOW_MMAP so Linux 6.6+ guests
+        // support MAP_SHARED mmap() on FOPEN_DIRECT_IO (:nocache) mounts.
+        let mut allowed = FUSE_ASYNC_READ
             | FUSE_BIG_WRITES
             | FUSE_DONT_MASK
             | FUSE_DO_READDIRPLUS
             | FUSE_READDIRPLUS_AUTO
             | FUSE_ASYNC_DIO;
+        let flags2 = match req_flags2 {
+            Some(f2) => {
+                allowed |= FUSE_INIT_EXT;
+                f2 & FUSE_DIRECT_IO_ALLOW_MMAP_F2
+            }
+            None => 0,
+        };
         give(
             writer,
             &FuseInitOut {
@@ -158,7 +232,8 @@ impl VirtioFsBackend {
                 time_gran: 1,
                 max_pages: (MAX_WRITE / 4096) as u16,
                 padding: 0,
-                unused: [0; 8],
+                flags2,
+                unused: [0; 7],
             },
         )
     }
@@ -191,7 +266,7 @@ impl VirtioFsBackend {
         let name = take_name(reader)?;
         let mut inodes = self.inodes.lock().unwrap();
         let dir = inodes.node(parent)?;
-        give_entry(&mut inodes, parent, &dir, &name, writer)
+        give_entry(&mut inodes, parent, &dir, &name, writer, self.direct_io)
     }
 
     pub(super) fn op_getattr(
@@ -203,11 +278,11 @@ impl VirtioFsBackend {
         let req: FuseGetattrIn = take(reader)?;
         if req.getattr_flags & FUSE_GETATTR_FH != 0 {
             if let Some(file) = self.fhs.lock().unwrap().get(req.fh) {
-                return give(writer, &attr_out(&file.metadata()?));
+                return give(writer, &attr_out(&file.metadata()?, self.direct_io));
             }
         }
         let node = self.inodes.lock().unwrap().node(nodeid)?;
-        give(writer, &attr_out(&node.metadata()?))
+        give(writer, &attr_out(&node.metadata()?, self.direct_io))
     }
 
     pub(super) fn op_setattr(
@@ -227,8 +302,16 @@ impl VirtioFsBackend {
         // host would not let us act for. The owner comes first: changing it
         // clears the set-user-ID bit.
         let now = node.metadata()?;
-        let uid = if has(FATTR_UID) { req.uid } else { now.uid() };
-        let gid = if has(FATTR_GID) { req.gid } else { now.gid() };
+        let uid = if has(FATTR_UID) {
+            guest_to_host_uid(req.uid)
+        } else {
+            now.uid()
+        };
+        let gid = if has(FATTR_GID) {
+            guest_to_host_gid(req.gid)
+        } else {
+            now.gid()
+        };
         if (uid, gid) != (now.uid(), now.gid()) {
             check(unsafe {
                 libc::fchownat(
@@ -270,7 +353,7 @@ impl VirtioFsBackend {
             ];
             check(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) })?;
         }
-        give(writer, &attr_out(&node.metadata()?))
+        give(writer, &attr_out(&node.metadata()?, self.direct_io))
     }
 
     pub(super) fn op_readlink(&self, nodeid: u64, writer: &mut ResponseWriter) -> Result<u32> {
@@ -374,7 +457,7 @@ impl VirtioFsBackend {
         inodes.writable()?;
         let dir = inodes.node(parent)?;
         check(call(dir.as_raw_fd()))?;
-        give_entry(&mut inodes, parent, &dir, name, writer)
+        give_entry(&mut inodes, parent, &dir, name, writer, self.direct_io)
     }
 
     pub(super) fn op_unlink(
@@ -415,7 +498,7 @@ impl VirtioFsBackend {
         let node = self.inodes.lock().unwrap().node(nodeid)?;
         let dir = reopen(&node, libc::O_RDONLY | libc::O_DIRECTORY)?;
         let fh = self.fhs.lock().unwrap().insert(dir);
-        give(writer, &open_out(fh))
+        give(writer, &open_out(fh, false))
     }
 
     /// One buffer of entries. An offset is the host filesystem's own position after an
@@ -482,7 +565,7 @@ impl VirtioFsBackend {
                     _ => at(dir, name).and_then(|f| f.metadata()).ok(),
                 };
                 let out = found.map_or_else(FuseEntryOut::default, |meta| {
-                    entry(inodes.intern(nodeid, name, &meta), &meta)
+                    entry(inodes.intern(nodeid, name, &meta), &meta, self.direct_io)
                 });
                 give(writer, &out)?;
             }
@@ -516,7 +599,7 @@ impl VirtioFsBackend {
         }
         let file = open_regular(&inodes.node(nodeid)?, req.flags)?;
         let fh = self.fhs.lock().unwrap().insert(file);
-        give(writer, &open_out(fh))
+        give(writer, &open_out(fh, self.direct_io))
     }
 
     pub(super) fn op_create(
@@ -550,7 +633,7 @@ impl VirtioFsBackend {
         let meta = file.metadata()?;
         let id = inodes.intern(parent, &name, &meta);
         let fh = self.fhs.lock().unwrap().insert(file);
-        Ok(give(writer, &entry(id, &meta))? + give(writer, &open_out(fh))?)
+        Ok(give(writer, &entry(id, &meta, self.direct_io))? + give(writer, &open_out(fh, self.direct_io))?)
     }
 
     pub(super) fn op_read(

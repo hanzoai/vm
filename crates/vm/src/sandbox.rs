@@ -56,6 +56,7 @@ pub struct MountConfig {
     pub host_path: String,
     pub guest_path: String,
     pub read_only: bool,
+    pub direct_io: bool,
 }
 
 /// Secondary virtio-blk disk attached alongside the rootfs (/dev/vdb, /dev/vdc, ...).
@@ -355,7 +356,7 @@ impl VmConfigBuilder {
 
         for (i, m) in self.mounts.iter().enumerate() {
             let tag = format!("mount{}", i);
-            let shared_dir = SharedDirectory::new(&m.host_path, m.read_only);
+            let shared_dir = SharedDirectory::new(&m.host_path, m.read_only).with_direct_io(m.direct_io);
             fs_devices.push(VirtioFileSystemDevice::new(&tag, &shared_dir));
             mount_requests.push(MountRequest {
                 tag,

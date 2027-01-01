@@ -31,7 +31,7 @@ pub(crate) struct ConfigData {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_socket: bool,
-    pub mounts: Vec<(String, String, bool)>, // (tag, host_path, read_only)
+    pub mounts: Vec<(String, String, bool, bool)>, // (tag, host_path, read_only, direct_io)
 }
 
 pub struct VirtualMachineConfiguration {
@@ -123,9 +123,12 @@ impl VirtualMachineConfiguration {
     pub fn set_directory_sharing_devices(&self, devices: &[VirtioFileSystemDevice]) {
         let mut inner = self.inner.borrow_mut();
         for dev in devices {
-            inner
-                .mounts
-                .push((dev.tag.clone(), dev.host_path.clone(), dev.read_only));
+            inner.mounts.push((
+                dev.tag.clone(),
+                dev.host_path.clone(),
+                dev.read_only,
+                dev.direct_io,
+            ));
         }
     }
 

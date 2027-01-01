@@ -395,4 +395,9 @@ impl InodeTable {
         assert_eq!(self.by_id.len(), self.by_key.len());
         self.by_id.len()
     }
+
+    #[cfg(test)]
+    pub(super) fn held_fds(&self) -> usize {
+        self.by_id.values().filter(|i| i.held.is_some()).count()
+    }
 }

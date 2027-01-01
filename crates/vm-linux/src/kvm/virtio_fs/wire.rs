@@ -4,9 +4,9 @@
 #![allow(dead_code)]
 
 pub(super) const FUSE_KERNEL_VERSION: u32 = 7;
-// Pick a protocol minor old enough to be widely supported but new enough for
-// READDIRPLUS / batch forget (>= 7.21). 7.31 matches Linux ~5.1+.
-pub(super) const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
+// 7.39 adds FUSE_INIT_EXT (7.36), FOPEN_PARALLEL_DIRECT_WRITES (7.38), and
+// FUSE_DIRECT_IO_ALLOW_MMAP (7.39, Linux 6.6+) for MAP_SHARED mmap() on :nocache.
+pub(super) const FUSE_KERNEL_MINOR_VERSION: u32 = 39;
 
 // opcodes
 pub(super) const FUSE_LOOKUP: u32 = 1;
@@ -53,6 +53,13 @@ pub(super) const FUSE_DONT_MASK: u32 = 1 << 6;
 pub(super) const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
 pub(super) const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
 pub(super) const FUSE_ASYNC_DIO: u32 = 1 << 15;
+pub(super) const FUSE_INIT_EXT: u32 = 1 << 30;
+// flags2 bit 4 (FUSE_DIRECT_IO_ALLOW_MMAP = 1 << 36)
+pub(super) const FUSE_DIRECT_IO_ALLOW_MMAP_F2: u32 = 1 << 4;
+
+// Open response flags
+pub(super) const FOPEN_DIRECT_IO: u32 = 1 << 0;
+pub(super) const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 5;
 
 pub(super) const MAX_WRITE: u32 = 128 * 1024;
 
@@ -103,7 +110,8 @@ pub(super) struct FuseInitOut {
     pub(super) time_gran: u32,
     pub(super) max_pages: u16,
     pub(super) padding: u16,
-    pub(super) unused: [u32; 8],
+    pub(super) flags2: u32,
+    pub(super) unused: [u32; 7],
 }
 
 #[repr(C)]

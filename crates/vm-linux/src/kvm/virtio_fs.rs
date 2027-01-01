@@ -289,6 +289,7 @@ pub struct VirtioFsBackend {
     tag: String,
     inodes: Arc<Mutex<InodeTable>>,
     fhs: Arc<Mutex<FhTable>>,
+    direct_io: bool,
 }
 
 impl VirtioFsBackend {
@@ -299,7 +300,13 @@ impl VirtioFsBackend {
             tag: tag.to_string(),
             inodes: Arc::new(Mutex::new(inodes)),
             fhs: Arc::new(Mutex::new(FhTable::new())),
+            direct_io: false,
         })
+    }
+
+    pub fn with_direct_io(mut self, direct_io: bool) -> Self {
+        self.direct_io = direct_io;
+        self
     }
 }
 
@@ -406,6 +413,22 @@ impl VirtioFsBackend {
             None => return 0,
         };
 
+        // FUSE_FORGET and FUSE_BATCH_FORGET are one-way notifications: Linux's
+        // virtiofs driver queues them with zero writable descriptors (no reply
+        // buffer). Dispatch them before reserving FuseOutHeader or every guest
+        // forget is silently dropped and InodeTable / deleted O_PATH FDs leak.
+        match hdr.opcode {
+            FUSE_FORGET => {
+                self.op_forget(hdr.nodeid, &mut reader);
+                return 0;
+            }
+            FUSE_BATCH_FORGET => {
+                self.op_batch_forget(&mut reader);
+                return 0;
+            }
+            _ => {}
+        }
+
         // Reserve space for the response header; it's rewritten at the end.
         let placeholder = FuseOutHeader::default();
         if !writer.write_struct(&placeholder) {
@@ -415,14 +438,6 @@ impl VirtioFsBackend {
         let done = match hdr.opcode {
             FUSE_INIT => self.op_init(&mut reader, &mut writer),
             FUSE_DESTROY | FUSE_ACCESS | FUSE_FLUSH => Ok(0),
-            FUSE_FORGET => {
-                self.op_forget(hdr.nodeid, &mut reader);
-                return 0; // no reply
-            }
-            FUSE_BATCH_FORGET => {
-                self.op_batch_forget(&mut reader);
-                return 0;
-            }
             FUSE_LOOKUP => self.op_lookup(hdr.nodeid, &mut reader, &mut writer),
             FUSE_GETATTR => self.op_getattr(hdr.nodeid, &mut reader, &mut writer),
             FUSE_SETATTR => self.op_setattr(hdr.nodeid, &mut reader, &mut writer),

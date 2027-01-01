@@ -1,47 +1,36 @@
-# Canonical CI for hanzoai/vm — runs natively on Hanzo Factory (ci.hanzo.ai / git.hanzo.ai).
-# GitHub is a mirror only; there are no .github/workflows files so jobs never duplicate.
-# Runner labels come from hanzoai/.github/RUNNERS.md. The Factory has no
-# darwin-arm64 pool, so macOS runs from macos.yml when one is attached.
+# This line serves machines whose guest image is hanzo-vm-guest-auth/2.
+# It tests and builds linux-arm64 and keeps the program on a draft release.
 name: ci
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: ['fix/**']
   workflow_dispatch:
-
-concurrency:
-  group: vm-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   linux-arm64:
     runs-on: linux-arm64
-    timeout-minutes: 60
+    timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - run: cargo clippy --locked --workspace --exclude vm-ch --exclude vm-darwin --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --exclude vm-ch --exclude vm-darwin
-
-  linux-amd64:
-    runs-on: linux-amd64
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-          targets: x86_64-pc-windows-gnu
-      - run: cargo clippy --locked --workspace --exclude vm-linux --exclude vm-darwin --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --exclude vm-linux --exclude vm-darwin
-      # The hanzo CLI links vm-measure on all five targets it ships, including Windows.
-      - run: cargo check --locked -p vm-measure --target x86_64-pc-windows-gnu
-      - run: python3 -m unittest scripts/test_benchmark_boot.py scripts/test_image_profiles.py scripts/test_benchmark_hanzo_container_vs_kvm.py scripts/test_qualify_hanzo_container_r9.py
+      - run: bash .hanzo/scripts/factory-rust.sh
+      - name: Package
+        run: |
+          set -euo pipefail
+          ./target/release/hanzo-vm --version
+          mkdir -p dist
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+            -czf dist/hanzo-vm-guest2-linux-aarch64.tar.gz -C target/release hanzo-vm
+          (cd dist && sha256sum hanzo-vm-guest2-linux-aarch64.tar.gz > hanzo-vm-guest2-linux-aarch64.tar.gz.sha256)
+          sha256sum target/release/hanzo-vm dist/*.tar.gz
+      - name: Keep
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+        run: bash .hanzo/scripts/publish.sh dist v2.2.25-guest2

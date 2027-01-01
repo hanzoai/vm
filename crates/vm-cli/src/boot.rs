@@ -933,15 +933,47 @@ fn parse_mount_parts(host: &str, guest: &str, mode: Option<&str>) -> Result<Moun
     if !guest.starts_with('/') {
         bail!("guest path must be absolute (start with /): '{}'", guest);
     }
-    let read_only = match mode {
-        None | Some("ro") => true,
-        Some("rw") => false,
-        Some(other) => bail!("invalid mount mode '{}': expected 'ro' or 'rw'", other),
-    };
+    let mut read_only: Option<bool> = None;
+    let mut direct_io: Option<bool> = None;
+    if let Some(opts) = mode {
+        for opt in opts.split(':') {
+            match opt {
+                "ro" => {
+                    if read_only.is_some() {
+                        bail!("duplicate access mode option '{}'", opt);
+                    }
+                    read_only = Some(true);
+                }
+                "rw" => {
+                    if read_only.is_some() {
+                        bail!("duplicate access mode option '{}'", opt);
+                    }
+                    read_only = Some(false);
+                }
+                "nocache" | "cache=never" => {
+                    if direct_io.is_some() {
+                        bail!("duplicate cache option '{}'", opt);
+                    }
+                    direct_io = Some(true);
+                }
+                "cache=auto" | "cache=always" => {
+                    if direct_io.is_some() {
+                        bail!("duplicate cache option '{}'", opt);
+                    }
+                    direct_io = Some(false);
+                }
+                other => bail!(
+                    "invalid mount option '{}': expected 'ro', 'rw', 'nocache', or 'cache=never|auto|always'",
+                    other
+                ),
+            }
+        }
+    }
     Ok(MountConfig {
         host_path: host.to_string(),
         guest_path: guest.to_string(),
-        read_only,
+        read_only: read_only.unwrap_or(true),
+        direct_io: direct_io.unwrap_or(false),
     })
 }
 
@@ -1212,6 +1244,20 @@ mod tests {
     }
 
     #[test]
+    fn mount_parses_nocache_options() {
+        let m1 = parse_mount_parts("/host/logs", "/var/log/app", Some("rw:nocache")).unwrap();
+        assert!(!m1.read_only);
+        assert!(m1.direct_io);
+        let m2 = parse_mount_parts("/host/bulk", "/mnt/bulk", Some("nocache")).unwrap();
+        assert!(m2.read_only);
+        assert!(m2.direct_io);
+        let m3 = parse_mount_parts("/host/a", "/mnt/a", Some("rw:cache=auto")).unwrap();
+        assert!(!m3.read_only);
+        assert!(!m3.direct_io);
+        assert!(parse_mount_parts("/host/a", "/mnt/a", Some("nocache:cache=auto")).is_err());
+    }
+
+    #[test]
     fn mount_defaults_to_read_only() {
         let mc = parse_mount_parts("/some/host", "/workspace", None).unwrap();
         assert!(mc.read_only);
@@ -1247,6 +1293,7 @@ mod tests {
             host_path: cwd.to_string_lossy().to_string(),
             guest_path: "/workspace".to_string(),
             read_only: false,
+            direct_io: false,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, &cwd).unwrap_err();
         assert!(err.to_string().contains("--allow-host-writes"));
@@ -1259,6 +1306,7 @@ mod tests {
             host_path: cwd.to_string_lossy().to_string(),
             guest_path: "/workspace".to_string(),
             read_only: false,
+            direct_io: false,
         }];
         assert!(validate_mounts_with_cwd(&mounts, true, &cwd).is_ok());
     }
@@ -1270,6 +1318,7 @@ mod tests {
             host_path: cwd.to_string_lossy().to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            direct_io: false,
         }];
         assert!(validate_mounts_with_cwd(&mounts, false, &cwd).is_ok());
     }
@@ -1281,6 +1330,7 @@ mod tests {
             host_path: "/tmp".to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            direct_io: false,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, cwd).unwrap_err();
         assert!(err
@@ -1295,6 +1345,7 @@ mod tests {
             host_path: "/".to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            direct_io: false,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, cwd).unwrap_err();
         assert!(err.to_string().contains("mounting '/'"));
@@ -1312,6 +1363,7 @@ mod tests {
             host_path: "/usr".to_string(),
             guest_path: "/workspace".to_string(),
             read_only: true,
+            direct_io: false,
         }];
         let err = validate_mounts_with_cwd(&mounts, false, std::path::Path::new("/")).unwrap_err();
         assert!(err.to_string().contains("current working directory is '/'"));
@@ -1396,6 +1448,7 @@ mod tests {
             host_path: "/var/lib/hanzo/tls".to_string(),
             guest_path: "/etc/hanzo/tls".to_string(),
             read_only: true,
+            direct_io: false,
         }];
         let cwd = std::path::Path::new("/srv/app");
         assert!(validate_mounts_policy(&mounts, false, false, cwd).is_err());
@@ -1407,6 +1460,7 @@ mod tests {
             host_path: "/".to_string(),
             guest_path: "/host".to_string(),
             read_only: true,
+            direct_io: false,
         }];
         assert!(validate_mounts_policy(&root_mount, false, true, cwd).is_err());
 
@@ -1415,6 +1469,7 @@ mod tests {
             host_path: "/var/lib/hanzo/data".to_string(),
             guest_path: "/var/lib/data".to_string(),
             read_only: false,
+            direct_io: false,
         }];
         assert!(validate_mounts_policy(&rw_mount, false, true, cwd).is_err());
         assert!(validate_mounts_policy(&rw_mount, true, true, cwd).is_ok());

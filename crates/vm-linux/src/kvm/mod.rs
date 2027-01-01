@@ -1,6 +1,7 @@
 pub mod devices;
 pub mod layout;
 pub mod virtio_fs;
+pub mod virtio_balloon;
 mod virtio_mmio;
 mod vsock;
 
@@ -71,8 +72,8 @@ pub struct VmCreateConfig {
     pub network_tap: Option<String>,
     pub network_mac: Option<[u8; 6]>,
     pub has_vsock: bool,
-    /// Virtio-fs mounts: (tag, host_path, read_only).
-    pub mounts: Vec<(String, String, bool)>,
+    /// Virtio-fs mounts: (tag, host_path, read_only, direct_io).
+    pub mounts: Vec<(String, String, bool, bool)>,
 }
 
 impl KvmVm {
@@ -197,8 +198,10 @@ impl KvmVm {
         };
 
         // Virtio-fs mounts (one device per mount)
-        for (tag, host_path, read_only) in &config.mounts {
-            let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only).map_err(|e| {
+        for (tag, host_path, read_only, direct_io) in &config.mounts {
+            let fs = virtio_fs::VirtioFsBackend::new(tag, host_path, *read_only)
+                .map(|fs| fs.with_direct_io(*direct_io))
+                .map_err(|e| {
                 VzError::new(format!(
                     "failed to set up virtio-fs for tag '{}': {}",
                     tag, e
@@ -254,6 +257,23 @@ impl KvmVm {
                 VIRTIO_MMIO_SIZE,
                 virtio_device(VirtioMmioDevice::new(
                     Box::new(NetBackend::new(net_fd, mac)),
+                    spi,
+                    vm_fd.clone(),
+                    mem.clone(),
+                ))?,
+            );
+            virtio_idx += 1;
+        }
+
+        // Virtio memory balloon (free-page reporting -> host MADV_DONTNEED)
+        {
+            let spi = VIRTIO_SPI_BASE + virtio_idx;
+            let base = VIRTIO_MMIO_BASE + (virtio_idx as u64) * VIRTIO_MMIO_GAP;
+            bus.add(
+                base,
+                VIRTIO_MMIO_SIZE,
+                virtio_device(VirtioMmioDevice::new(
+                    Box::new(virtio_balloon::VirtioBalloonBackend::new()),
                     spi,
                     vm_fd.clone(),
                     mem.clone(),

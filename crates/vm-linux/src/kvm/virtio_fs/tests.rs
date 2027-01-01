@@ -217,8 +217,33 @@ impl Guest {
         std::fs::read_to_string(self.dir.join(name)).unwrap()
     }
 
+    /// Send a one-way FUSE request with zero writable descriptors, matching
+    /// Linux's `virtiofs` hiprio queue layout for `FUSE_FORGET`/`FUSE_BATCH_FORGET`.
+    fn notify(&self, opcode: u32, nodeid: u64, body: &[u8]) {
+        let head = FuseInHeader {
+            len: (std::mem::size_of::<FuseInHeader>() + body.len()) as u32,
+            opcode,
+            unique: 7,
+            nodeid,
+            ..Default::default()
+        };
+        let ask = [bytes(&head), body.to_vec()].concat();
+        self.mem.write_slice(&ask, GuestAddress(ASK)).unwrap();
+        let spans = [DescSpan {
+            addr: ASK,
+            len: ask.len() as u32,
+            writable: false,
+        }];
+        let len = self.fs.handle_request(&self.mem, &spans);
+        assert_eq!(len, 0);
+    }
+
     fn known(&self) -> usize {
         self.fs.inodes.lock().unwrap().len()
+    }
+
+    fn held_fds(&self) -> usize {
+        self.fs.inodes.lock().unwrap().held_fds()
     }
 }
 
@@ -766,4 +791,81 @@ fn a_renamed_file_and_its_directory_fsync() {
     g.call(FUSE_FSYNCDIR, dir, &bytes(&req)).unwrap();
     assert_eq!(g.host("pg_wal/000000010000000000000001"), "segment");
     g.release(fh);
+}
+
+#[test]
+fn direct_io_negotiates_allow_mmap_and_sets_fopen_direct_io() {
+    let mut g = Guest::new();
+    g.fs = VirtioFsBackend::new("t", g.dir.to_str().unwrap(), false).unwrap().with_direct_io(true);
+    std::fs::write(g.dir.join("pg"), b"hello").unwrap();
+
+    // FUSE_INIT with FUSE_INIT_EXT + flags2 = FUSE_DIRECT_IO_ALLOW_MMAP_F2
+    let init = FuseInitIn {
+        major: FUSE_KERNEL_VERSION,
+        minor: 39,
+        max_readahead: 131072,
+        flags: FUSE_ASYNC_READ | FUSE_INIT_EXT,
+    };
+    let mut body = bytes(&init);
+    body.extend_from_slice(&FUSE_DIRECT_IO_ALLOW_MMAP_F2.to_ne_bytes());
+    let init_out: FuseInitOut = parse(&g.call(FUSE_INIT, 0, &body).unwrap());
+    assert_eq!(init_out.minor, 39);
+    assert_ne!(init_out.flags & FUSE_INIT_EXT, 0);
+    assert_ne!(init_out.flags2 & FUSE_DIRECT_IO_ALLOW_MMAP_F2, 0);
+
+    // LOOKUP returns 0 cache TTLs in direct_io mode
+    let ent = g.entry(FUSE_LOOKUP, ROOT, &cstr("pg")).unwrap();
+    assert_eq!(ent.entry_valid, 0);
+    assert_eq!(ent.attr_valid, 0);
+
+    // OPEN returns FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES
+    let open_in = FuseOpenIn {
+        flags: libc::O_RDONLY as u32,
+        unused: 0,
+    };
+    let open_resp: FuseOpenOut = parse(&g.call(FUSE_OPEN, ent.nodeid, &bytes(&open_in)).unwrap());
+    assert_eq!(
+        open_resp.open_flags,
+        FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES
+    );
+}
+
+#[test]
+fn forget_and_batch_forget_reap_inodes_and_deleted_fds_without_reply_span() {
+    let g = Guest::new();
+
+    // Unlink keeps a held O_PATH FD until the guest sends FUSE_FORGET with
+    // zero writable descriptors (the real Linux virtiofs wire format).
+    let single = g.create(ROOT, "ephemeral-one", "payload").unwrap();
+    g.unlink(ROOT, "ephemeral-one").unwrap();
+    assert_eq!(g.known(), 2);
+    assert_eq!(g.held_fds(), 1);
+
+    g.notify(FUSE_FORGET, single, &bytes(&FuseForgetIn { nlookup: 1 }));
+    assert_eq!(g.known(), 1);
+    assert_eq!(g.held_fds(), 0);
+
+    // Same for FUSE_BATCH_FORGET across multiple unlinked files.
+    let a = g.create(ROOT, "batch-a", "a").unwrap();
+    let b = g.create(ROOT, "batch-b", "b").unwrap();
+    g.unlink(ROOT, "batch-a").unwrap();
+    g.unlink(ROOT, "batch-b").unwrap();
+    assert_eq!(g.known(), 3);
+    assert_eq!(g.held_fds(), 2);
+
+    let batch = FuseBatchForgetIn { count: 2, dummy: 0 };
+    let ones = [
+        FuseForgetOne {
+            nodeid: a,
+            nlookup: 1,
+        },
+        FuseForgetOne {
+            nodeid: b,
+            nlookup: 1,
+        },
+    ];
+    let body = [bytes(&batch), bytes(&ones[0]), bytes(&ones[1])].concat();
+    g.notify(FUSE_BATCH_FORGET, 0, &body);
+    assert_eq!(g.known(), 1);
+    assert_eq!(g.held_fds(), 0);
 }
