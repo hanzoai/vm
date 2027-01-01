@@ -77,6 +77,19 @@ impl ManagedNetns {
     }
 }
 
+/// Record lock held while the attachment's owner lives.
+///
+/// Explicitly unlocks on drop so a short-lived `fork()..execve()` child in
+/// another thread cannot keep the BSD `flock` alive past owner drop.
+#[derive(Debug)]
+struct AttachmentLock(fs::File);
+
+impl Drop for AttachmentLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Active CNI attachment stored on a sandbox record for reverse-order `DEL` teardown.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CniAttachment {
@@ -89,7 +102,7 @@ pub struct CniAttachment {
     pub last_result: Option<Value>,
     /// Lock on this attachment's record, released when the owner is gone.
     #[serde(skip)]
-    lock: Option<Arc<fs::File>>,
+    lock: Option<Arc<AttachmentLock>>,
 }
 
 /// CNI plugin executor and netns manager.
@@ -448,7 +461,7 @@ impl CniManager {
         };
         let file =
             write().with_context(|| format!("recording CNI attachment {}", path.display()))?;
-        attachment.lock = Some(Arc::new(file));
+        attachment.lock = Some(Arc::new(AttachmentLock(file)));
         Ok(())
     }
 
@@ -1055,14 +1068,18 @@ fi
                 .unwrap(),
         );
         fs::write(dir.join("hang-sb-1"), "").unwrap();
-        let mut cni = leasing(dir);
-        cni.timeout = Duration::from_secs(2);
+        let live_cni = leasing(dir);
+        let mut reclaim_cni = live_cni.clone();
+        reclaim_cni.timeout = Duration::from_secs(6);
 
         let began = std::time::Instant::now();
-        let service = start(dir, cni.clone());
+        let service = start(dir, reclaim_cni.clone());
         let reclaim = service.reclaim();
-        let new = cni.setup_sandbox("sb-2", "web", "ns", false).unwrap();
-        assert!(began.elapsed() < cni.timeout, "startup waited on a plugin");
+        let new = live_cni.setup_sandbox("sb-2", "web", "ns", false).unwrap();
+        assert!(
+            began.elapsed() < reclaim_cni.timeout,
+            "startup waited on a plugin"
+        );
         assert!(new.is_some());
 
         reclaim.join().unwrap();
@@ -1078,6 +1095,31 @@ fi
         restart(dir);
         assert!(!dir.join("held-sb-1").exists());
         assert!(!dir.join("records/sb-1.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_unlocks_record_even_when_open_file_description_was_cloned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let att = leasing(dir)
+            .setup_sandbox("sb-1", "web", "ns", false)
+            .unwrap()
+            .unwrap();
+        // Mirrors a concurrent thread's fork()..execve() holding the duplicated OFD.
+        let duplicated_ofd = att.lock.as_ref().unwrap().0.try_clone().unwrap();
+
+        restart(dir);
+        assert!(
+            dir.join("held-sb-1").exists(),
+            "a live owner keeps its address"
+        );
+
+        drop(att);
+        restart(dir);
+        assert!(!dir.join("held-sb-1").exists());
+        assert!(!dir.join("records/sb-1.json").exists());
+        drop(duplicated_ofd);
     }
 
     #[cfg(unix)]
