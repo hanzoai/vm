@@ -6,6 +6,7 @@
 
 mod bundle;
 pub mod cni;
+pub mod cred_provider;
 pub mod images;
 pub mod layers;
 pub mod oci;
@@ -14,6 +15,10 @@ mod registry;
 pub mod types;
 
 pub use cni::{CniAttachment, CniConfig, CniManager, ManagedNetns};
+pub use cred_provider::{
+    CredentialProviderAuthConfig, CredentialProviderOptions, CredentialProviderRequest,
+    CredentialProviderResponse, IamToken, IamTransport, CREDENTIAL_PROVIDER_API_VERSION,
+};
 pub use images::{normalize_image_ref, ImageStore, OCI_LOCAL_SCHEME};
 pub use layers::{
     cleanup_bundle_rootfs, copy_rootfs_dir, materialize_rootfs, sweep_bundles, unpack_oci_layer,

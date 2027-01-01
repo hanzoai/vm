@@ -1,17 +1,44 @@
-# Staged OCI delivery for the Hanzo Cloud image
+# Staged OCI delivery for `oci.hanzo.ai` via native Hanzo IAM
 
-Disabled unless the trusted service environment sets
-`HANZO_OCI_CLOUD_IAM=oci.hanzo.ai/hanzo-inc/cloud` in both K3s and the
-runtime. A present, empty or invalid setting refuses this image. The runtime
+Disabled unless the trusted service environment sets `HANZO_OCI_CLOUD_IAM`
+in both K3s and the runtime to one of:
+
+* `oci.hanzo.ai/hanzo-inc/cloud` (or another exact `oci.hanzo.ai/<repo>`):
+  strict digest-only pulls pinned to `https://oci.hanzo.ai/v2/<repo>`.
+* `oci.hanzo.ai/<prefix>/*` (for example `oci.hanzo.ai/hanzo-inc/*`):
+  repositories under the opted-in namespace on `oci.hanzo.ai`.
+* `oci.hanzo.ai` (or `oci.hanzo.ai/*`): all valid repositories under
+  `oci.hanzo.ai` (`hanzo-inc/*`, `hanzoai/*`), eliminating static
+  `imagePullSecrets` (`ghcr-secret`) and refresh cronjobs.
+
+A present, empty or invalid setting refuses `oci.hanzo.ai` images. The runtime
 also requires `HANZO_OCI_CLOUD_IAM_CA` pointing to an absolute, protected PEM
 file containing the approved public CA. No ambient trust roots are added.
 
-With the feature active, every explicit CRI PullImage for the repository must
-name a sha256 digest. Only the existing ZAP1 RegistryToken field may carry
-the dedicated IAM access token. ServerAddress must be exactly
-`https://oci.hanzo.ai/v2/hanzo-inc/cloud`. The marker and compact wire
-format select transport only. Git must verify IAM authorization on every
-object. Never install the token in registries.yaml or imagePullSecrets.
+With the feature active, every explicit CRI PullImage in exact-repository mode
+must name a sha256 digest (registry/prefix modes also accept valid OCI tags
+while still requiring canonical sha256 digests on all blobs and responses).
+Only the existing ZAP1 RegistryToken field may carry the dedicated IAM access
+token. ServerAddress must be `https://oci.hanzo.ai/v2/<repo>` (or, in
+registry/prefix mode, `https://oci.hanzo.ai` / `https://oci.hanzo.ai/v2`).
+The marker and compact wire format select transport only. Git must verify IAM
+authorization on every object. Never install static tokens in registries.yaml
+or imagePullSecrets.
+
+## Kubelet CredentialProvider (`hanzo-container oci-cred-provider`)
+
+`hanzo-container oci-cred-provider` implements
+`credentialprovider.kubelet.k8s.io/v1`. It reads `CredentialProviderRequest`
+JSON from stdin, fails closed on any non-`oci.hanzo.ai` registry, exchanges a
+rotated workload/node JWT assertion (`serviceAccountToken`,
+`HANZO_IAM_ASSERTION_FILE`, `HANZO_SA_TOKEN`, or
+`/var/run/secrets/hanzo/iam/token`) at Hanzo IAM `POST /v1/iam/oauth/token`
+over Pure-PQ ZAP (`unix:///run/hanzo/iam.sock` or `iam.zt:9653` mTLS 1.3
+ML-KEM-1024 + ML-DSA-65/87; never plaintext HTTP) for a short-lived
+`read:package` IAM JWT, and writes `CredentialProviderResponse` JSON with
+`cacheKeyType: Registry` and `cacheDuration: 15m` (clamped below token expiry).
+Pass `--cloud-iam-marker` (`HANZO_OCI_CLOUD_IAM_MARKER=1`) when paired with
+the K3s exclusive-`RegistryToken` adapter.
 
 The direct client permits only HTTPS to oci.hanzo.ai using TLS 1.3,
 ML-KEM-1024, ML-DSA-65 handshake signatures and ML-DSA-65/87 certificate

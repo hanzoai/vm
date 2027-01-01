@@ -166,7 +166,7 @@ pub fn is_zt_registry(registry: &str) -> bool {
     host.len() > 3 && host[host.len() - 3..].eq_ignore_ascii_case(".zt")
 }
 
-fn parse_truthy(val: Option<&str>) -> bool {
+pub(crate) fn parse_truthy(val: Option<&str>) -> bool {
     let Some(raw) = val else {
         return false;
     };
@@ -203,7 +203,7 @@ pub fn discover_pq_tls_bundle() -> Option<PqTlsBundle> {
     )
 }
 
-fn discover_pq_tls_bundle_with(
+pub(crate) fn discover_pq_tls_bundle_with(
     env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
     default_pq_dir: &Path,
@@ -253,7 +253,7 @@ fn discover_pq_tls_bundle_with(
     })
 }
 
-fn normalize_zap_addr(raw: &str) -> Option<String> {
+pub(crate) fn normalize_zap_addr(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     for prefix in [
         "zap+native+pq+zt://",
@@ -409,7 +409,7 @@ fn plan_internal_zap_pull_with(
 // WWW-Authenticate `realm` internal ZAP rewrite
 // ---------------------------------------------------------------------------
 
-fn percent_encode_query_value(input: &str) -> String {
+pub(crate) fn percent_encode_query_value(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
@@ -1422,6 +1422,21 @@ fn dial_pure_pq_conn(
         rbuf: Vec::with_capacity(64 * 1024),
         wbuf: Vec::with_capacity(4096),
     })
+}
+
+/// Dial a single verified Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`, zero ALPN)
+/// binary ZAP stream with `io_timeout` applied to both reads and writes.
+pub(crate) fn dial_pure_pq_tls_stream(
+    addr: &str,
+    server_name: &ServerName<'static>,
+    tls_config: &Arc<ClientConfig>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> std::result::Result<StreamOwned<ClientConnection, TcpStream>, ZapConnectError> {
+    let conn = dial_pure_pq_conn(addr, server_name, tls_config, connect_timeout)?;
+    let _ = conn.stream.sock.set_read_timeout(Some(io_timeout));
+    let _ = conn.stream.sock.set_write_timeout(Some(io_timeout));
+    Ok(conn.stream)
 }
 
 /// Thread-safe, connection-pooled Pure-PQ mTLS 1.3 binary ZAP client for internal OCI pulls.

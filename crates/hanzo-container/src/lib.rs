@@ -40,17 +40,19 @@ impl<T> Held<T> for std::sync::Mutex<T> {
 
 pub use capabilities::{current_capabilities, Hip1146Features, RuntimeCapabilities, VmmBackend};
 pub use cri::{
-    CniAttachment, CniConfig, CniManager, CriAuthConfig, CriContainer, CriContainerConfig,
-    CriContainerFilter, CriContainerMetadata, CriContainerState, CriContainerStatus,
-    CriContainerStatusResult, CriCreateContainerResult, CriDnsConfig, CriExecSyncResult,
-    CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter, CriImageFsInfoResult,
-    CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
-    CriLinuxContainerSecurityContext, CriLinuxPodSandboxConfig, CriLinuxResources, CriListContainersResult, CriListImagesResult,
-    CriListPodSandboxResult, CriMount, CriPodSandbox, CriPodSandboxConfig, CriPodSandboxFilter,
-    CriPodSandboxMetadata, CriPodSandboxNetworkStatus, CriPodSandboxState, CriPodSandboxStatus,
-    CriPodSandboxStatusResult, CriPullImageResult, CriRunPodSandboxResult, CriRuntimeCondition,
-    CriService, CriStatusResult, CriVersionResult, ImageStore, ManagedNetns, OciImageConfig,
-    OciImageRef, PulledOciImage, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, OCI_LOCAL_SCHEME,
+    CniAttachment, CniConfig, CniManager, CredentialProviderAuthConfig, CredentialProviderOptions,
+    CredentialProviderRequest, CredentialProviderResponse, CriAuthConfig, CriContainer,
+    CriContainerConfig, CriContainerFilter, CriContainerMetadata, CriContainerState,
+    CriContainerStatus, CriContainerStatusResult, CriCreateContainerResult, CriDnsConfig,
+    CriExecSyncResult, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
+    CriImageFsInfoResult, CriImageSpec, CriImageStatusResult, CriKeyValue, CriLinuxContainerConfig,
+    CriLinuxContainerSecurityContext, CriLinuxPodSandboxConfig, CriLinuxResources,
+    CriListContainersResult, CriListImagesResult, CriListPodSandboxResult, CriMount, CriPodSandbox,
+    CriPodSandboxConfig, CriPodSandboxFilter, CriPodSandboxMetadata, CriPodSandboxNetworkStatus,
+    CriPodSandboxState, CriPodSandboxStatus, CriPodSandboxStatusResult, CriPullImageResult,
+    CriRunPodSandboxResult, CriRuntimeCondition, CriService, CriStatusResult, CriVersionResult,
+    IamToken, IamTransport, ImageStore, ManagedNetns, OciImageConfig, OciImageRef, PulledOciImage,
+    CREDENTIAL_PROVIDER_API_VERSION, CRI_API_VERSION, CRI_RUNTIME_API_VERSION, OCI_LOCAL_SCHEME,
 };
 pub use netns::{NetworkAttachmentPlan, NetworkPolicy, NetworkTeardownPlan, TapConfig};
 pub use oci::{

@@ -105,6 +105,33 @@ pub(crate) fn build_http_agent() -> Result<ureq::Agent> {
     Ok(config.new_agent())
 }
 
+pub(crate) fn build_https_strict_agent(
+    connect_timeout: Duration,
+    global_timeout: Duration,
+) -> Result<ureq::Agent> {
+    let certs = load_trust_root_certs();
+    let root_certs = if certs.is_empty() {
+        RootCerts::WebPki
+    } else {
+        RootCerts::new_with_certs(&certs)
+    };
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(oci_https_crypto_provider())
+        .root_certs(root_certs)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(global_timeout))
+        .build();
+    Ok(config.new_agent())
+}
+
 fn load_trust_root_certs() -> Vec<Certificate<'static>> {
     let mut certs = Vec::new();
     let mut sys_candidates: Vec<PathBuf> = Vec::new();
@@ -337,7 +364,7 @@ fn get_with_auth_retry(
             mirror_base.is_none() && !a.registry_token.is_empty(),
             "Cloud OCI forbids mirror authentication"
         );
-        return cloud::get(agent, url, accept, from, &a.registry_token);
+        return cloud::get(agent, url, accept, from, a);
     }
     let send = |retries: &mut Retries, token: Option<&str>, basic: Option<&str>| {
         retries

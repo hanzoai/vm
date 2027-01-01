@@ -137,6 +137,14 @@ enum Commands {
         /// OCI image reference (e.g. `oci.hanzo.ai/hanzoai/kv:9.2.2@sha256:...`).
         image: String,
     },
+    /// Kubelet CredentialProvider (`credentialprovider.kubelet.k8s.io/v1`) for `oci.hanzo.ai/*`
+    /// backed by native Hanzo IAM over Pure-PQ ZAP (zero static PATs, zero imagePullSecrets).
+    #[command(name = "oci-cred-provider")]
+    OciCredProvider {
+        /// Emit the `hanzo-cloud-iam-v1` sentinel username for the K3s exclusive-RegistryToken adapter.
+        #[arg(long, env = "HANZO_OCI_CLOUD_IAM_MARKER")]
+        cloud_iam_marker: bool,
+    },
     /// Internal safe chroot + chdir + uid/gid/groups exec trampoline (zero unsafe).
     #[command(name = "__chroot-exec", hide = true)]
     ChrootExec {
@@ -240,6 +248,11 @@ fn main() -> Result<()> {
                 None,
             )?;
             println!("{}", res.image_ref);
+        }
+        Some(Commands::OciCredProvider { cloud_iam_marker }) => {
+            hanzo_container::cri::cred_provider::run_from_stdio(
+                hanzo_container::CredentialProviderOptions { cloud_iam_marker },
+            )?;
         }
         Some(Commands::ChrootExec { .. }) => unreachable!("handled before tracing init"),
         None => {
@@ -1060,6 +1073,24 @@ mod cli_tests {
         assert!(matches!(
             pull_cli.command,
             Some(Commands::Pull { image }) if image == "oci.hanzo.ai/hanzoai/kv:9.2.2"
+        ));
+
+        let cred_cli = Cli::try_parse_from(["hanzo-container", "oci-cred-provider"]).unwrap();
+        assert!(matches!(
+            cred_cli.command,
+            Some(Commands::OciCredProvider {
+                cloud_iam_marker: false,
+            })
+        ));
+
+        let cred_marker_cli =
+            Cli::try_parse_from(["hanzo-container", "oci-cred-provider", "--cloud-iam-marker"])
+                .unwrap();
+        assert!(matches!(
+            cred_marker_cli.command,
+            Some(Commands::OciCredProvider {
+                cloud_iam_marker: true,
+            })
         ));
 
         let serve_cli = Cli::try_parse_from([

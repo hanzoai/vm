@@ -357,7 +357,8 @@ impl ImageStore {
         // A warm rootfs does not prove access. Recheck the grant on every explicit Cloud pull.
         if let Some(image_ref) = self.cached(raw_ref, &normalized) {
             if let Some(token) = cloud_token {
-                cloud::cached(token, &parsed_ref)?;
+                let cloud_auth = auth.as_ref().context("Cloud IAM provider required")?;
+                cloud::cached(token, &parsed_ref, cloud_auth)?;
             }
             return Ok(CriPullImageResult { image_ref });
         }
