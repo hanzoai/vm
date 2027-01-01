@@ -23,7 +23,7 @@ pub use types::*;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,6 +47,7 @@ fn now_unix_ns() -> i64 {
 
 struct CriSandboxRecord {
     _active: Arc<()>,
+    cancel: Arc<AtomicBool>,
     id: String,
     metadata: CriPodSandboxMetadata,
     state: CriPodSandboxState,
@@ -93,6 +94,9 @@ struct CriState {
     sandboxes: BTreeMap<String, CriSandboxRecord>,
     containers: BTreeMap<String, CriContainerRecord>,
     owners: BTreeMap<Workload, String>,
+    /// Per-pod-UID cancellation flags flipped on `StopPodSandbox`/`RemovePodSandbox`
+    /// so in-flight `PullImage` RPCs for terminating pods abort immediately.
+    pod_cancels: BTreeMap<String, Arc<AtomicBool>>,
 }
 
 impl CriState {
@@ -335,8 +339,11 @@ impl CriService {
         } else {
             runtime_handler
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pod_uid = config.metadata.uid.clone();
         let record = CriSandboxRecord {
             _active: active,
+            cancel: Arc::clone(&cancel),
             id: sandbox_id.clone(),
             metadata: config.metadata,
             state: CriPodSandboxState::SandboxReady,
@@ -351,11 +358,11 @@ impl CriService {
             bundle_dir,
             resolv_conf_path,
         };
-        self.state
-            .lock()
-            .unwrap()
-            .sandboxes
-            .insert(sandbox_id.clone(), record);
+        let mut st = self.state.lock().unwrap();
+        st.sandboxes.insert(sandbox_id.clone(), record);
+        if !pod_uid.is_empty() {
+            st.pod_cancels.insert(pod_uid, cancel);
+        }
 
         Ok(TaskRpcResult::CriRunPodSandbox(CriRunPodSandboxResult {
             pod_sandbox_id: sandbox_id,
@@ -385,6 +392,7 @@ impl CriService {
                 bail!("sandbox '{pod_sandbox_id}' not found");
             };
             sb.state = CriPodSandboxState::SandboxNotready;
+            sb.cancel.store(true, Ordering::Release);
             st.containers
                 .values()
                 .filter(|c| c.pod_sandbox_id == pod_sandbox_id)
@@ -432,6 +440,7 @@ impl CriService {
                 return Ok(TaskRpcResult::Empty);
             };
             sb.state = CriPodSandboxState::SandboxNotready;
+            sb.cancel.store(true, Ordering::Release);
             let att = Arc::clone(&sb.cni_attachment);
             let bundle = sb.bundle_dir.clone();
             let children: Vec<(String, PathBuf, Option<PathBuf>)> = st
@@ -456,7 +465,15 @@ impl CriService {
         for (cid, _, _) in &child_ids {
             st.forget(cid);
         }
-        st.sandboxes.remove(pod_sandbox_id);
+        let removed_uid = st.sandboxes.remove(pod_sandbox_id).and_then(|sb| {
+            st.pod_cancels
+                .get(&sb.metadata.uid)
+                .is_some_and(|c| Arc::ptr_eq(c, &sb.cancel))
+                .then_some(sb.metadata.uid)
+        });
+        if let Some(uid) = removed_uid {
+            st.pod_cancels.remove(&uid);
+        }
         Ok(TaskRpcResult::Empty)
     }
 
@@ -1042,11 +1059,36 @@ impl CriService {
         auth: Option<CriAuthConfig>,
         sandbox_config: Option<CriPodSandboxConfig>,
     ) -> Result<TaskRpcResult> {
-        let _active = self.runtime.admit()?;
-        Ok(TaskRpcResult::CriPullImage(self.images.pull(
+        static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+        self.pull_image_cancellable(image, auth, sandbox_config, &NO_CANCEL)
+    }
+
+    pub(crate) fn pull_image_cancellable(
+        &self,
+        image: CriImageSpec,
+        auth: Option<CriAuthConfig>,
+        sandbox_config: Option<CriPodSandboxConfig>,
+        conn_cancel: &AtomicBool,
+    ) -> Result<TaskRpcResult> {
+        let active = self.runtime.admit()?;
+        let sb_cancel = sandbox_config
+            .as_ref()
+            .map(|sc| sc.metadata.uid.as_str())
+            .filter(|uid| !uid.is_empty())
+            .and_then(|uid| self.state.lock().unwrap().pod_cancels.get(uid).cloned());
+        let is_cancelled = || {
+            conn_cancel.load(Ordering::Acquire)
+                || self.runtime.is_shutdown()
+                || sb_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+        };
+        Ok(TaskRpcResult::CriPullImage(self.images.pull_with_cancel(
             image,
             auth,
             sandbox_config,
+            Some(active),
+            &is_cancelled,
         )?))
     }
 
@@ -1459,7 +1501,13 @@ fi
             digest_cache_path: None,
             ..Default::default()
         }));
-        let svc = CriService::new(rt, tmp.path().to_path_buf());
+        let cni = CniManager::new(
+            tmp.path().join("no-cni"),
+            vec![],
+            tmp.path().join("netns"),
+            tmp.path().join("records"),
+        );
+        let svc = CriService::with_cni(rt, tmp.path().to_path_buf(), cni);
         let TaskRpcResult::CriRunPodSandbox(sb) = svc
             .run_pod_sandbox(CriPodSandboxConfig::default(), "hanzo-vm".into())
             .unwrap()
@@ -1567,5 +1615,70 @@ fi
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn stopped_sandbox_or_closed_connection_cancels_pull_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(RuntimeManager::simulated(RuntimeConfig {
+            digest_cache_path: None,
+            ..Default::default()
+        }));
+        let cni = CniManager::new(
+            tmp.path().join("no-cni"),
+            vec![],
+            tmp.path().join("netns"),
+            tmp.path().join("records"),
+        );
+        let svc = CriService::with_cni(rt, tmp.path().to_path_buf(), cni);
+        let sb_cfg = CriPodSandboxConfig {
+            metadata: CriPodSandboxMetadata {
+                name: "ci-runner-1".into(),
+                uid: "pod-uid-ci-1".into(),
+                namespace: "hanzo-ci".into(),
+                attempt: 0,
+            },
+            ..Default::default()
+        };
+        let TaskRpcResult::CriRunPodSandbox(sb) =
+            svc.run_pod_sandbox(sb_cfg.clone(), "hanzo-vm".into()).unwrap()
+        else {
+            panic!("expected sandbox result");
+        };
+
+        // Connection-level cancellation rejects pull immediately.
+        let closed = AtomicBool::new(true);
+        let err = svc
+            .pull_image_cancellable(
+                CriImageSpec {
+                    image: "oci.hanzo.ai/hanzoai/runner:1.0.8".into(),
+                    ..Default::default()
+                },
+                None,
+                Some(sb_cfg.clone()),
+                &closed,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "got: {err}");
+
+        // Stopping the pod sandbox marks its pod UID cancelled so pulls abort immediately.
+        svc.stop_pod_sandbox(&sb.pod_sandbox_id).unwrap();
+        let open = AtomicBool::new(false);
+        let err = svc
+            .pull_image_cancellable(
+                CriImageSpec {
+                    image: "oci.hanzo.ai/hanzoai/runner:1.0.8".into(),
+                    ..Default::default()
+                },
+                None,
+                Some(sb_cfg),
+                &open,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "got: {err}");
+
+        // Removing the sandbox cleans up its pod_cancels entry.
+        svc.remove_pod_sandbox(&sb.pod_sandbox_id).unwrap();
+        assert!(svc.state.lock().unwrap().pod_cancels.is_empty());
     }
 }

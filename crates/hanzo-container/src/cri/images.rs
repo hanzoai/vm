@@ -5,16 +5,19 @@
 //! [`OciImageConfig`] in `config.json`, and supports an explicit `oci-local://`
 //! offline scheme for deterministic local/air-gapped tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::cri::oci::{parse_image_ref, pull_oci_image, OciImageConfig};
+use crate::cri::oci::{
+    oci_pull_progress_timeout, oci_pull_timeout, parse_image_ref, pull_oci_image_with_control,
+    OciImageConfig, OciImageRef, PullControl,
+};
 use crate::cri::registry::{cloud, load_registries_yaml_auth};
 use crate::cri::types::{
     CriAuthConfig, CriFilesystemIdentifier, CriFilesystemUsage, CriImage, CriImageFilter,
@@ -41,18 +44,66 @@ struct FsScan {
     done: Condvar,
 }
 
+type InflightKey = (String, String); // (normalized_ref, auth_fingerprint)
+type DirUsageCache = Mutex<HashMap<(String, u64, u64), (u64, u64)>>;
+
+struct InflightPullState {
+    waiters: usize,
+    result: Option<std::result::Result<String, String>>,
+}
+
+struct InflightPull {
+    cancel: Arc<AtomicBool>,
+    state: Mutex<InflightPullState>,
+    done: Condvar,
+}
+
+impl InflightPull {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(InflightPullState {
+                waiters: 1,
+                result: None,
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn finish(
+        &self,
+        inflight: &Mutex<BTreeMap<InflightKey, Arc<InflightPull>>>,
+        key: &InflightKey,
+        this: &Arc<InflightPull>,
+        outcome: std::result::Result<String, String>,
+    ) {
+        {
+            let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, this)) {
+                map.remove(key);
+            }
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.result = Some(outcome);
+        drop(st);
+        self.done.notify_all();
+    }
+}
+
 /// Thread-safe local image metadata and unpacked rootfs store for `hanzo-vm` CRI.
 pub struct ImageStore {
     images_dir: PathBuf,
     // Serialize samples independently of the image index and per-pull locks.
     fs_sample: Mutex<Option<Arc<FsScan>>>,
-    fs_generation: AtomicU64,
+    fs_generation: Arc<AtomicU64>,
+    dir_usage_cache: Arc<DirUsageCache>,
     // Writers serialize index replacement. Readers retain the last published snapshot.
-    writer: Mutex<()>,
-    images: Mutex<Arc<BTreeMap<String, CriImage>>>,
-    /// One pull per image reference: a second pull of the same image waits for
-    /// the first and reuses its rootfs instead of downloading it again.
-    inflight: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    writer: Arc<Mutex<()>>,
+    images: Arc<Mutex<Arc<BTreeMap<String, CriImage>>>>,
+    /// Single-flight in-flight pulls keyed by `(normalized_ref, auth_fingerprint)`.
+    /// Concurrent callers share one pull (both success and failure) and can cancel
+    /// independently without triggering serial retry storms.
+    inflight: Arc<Mutex<BTreeMap<InflightKey, Arc<InflightPull>>>>,
 }
 
 impl ImageStore {
@@ -61,10 +112,11 @@ impl ImageStore {
         Self {
             images_dir,
             fs_sample: Mutex::new(None),
-            fs_generation: AtomicU64::new(0),
-            writer: Mutex::new(()),
-            images: Mutex::new(Arc::new(loaded)),
-            inflight: Mutex::new(BTreeMap::new()),
+            fs_generation: Arc::new(AtomicU64::new(0)),
+            dir_usage_cache: Arc::new(Mutex::new(HashMap::new())),
+            writer: Arc::new(Mutex::new(())),
+            images: Arc::new(Mutex::new(Arc::new(loaded))),
+            inflight: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -75,10 +127,7 @@ impl ImageStore {
     // Hold writer from the initial snapshot through publication. Neither serialization
     // nor the atomic rename may hold the mutex used by inventory requests.
     fn publish(&self, next: BTreeMap<String, CriImage>) -> Result<()> {
-        save_image_index(&self.images_dir.join("index.json"), &next)?;
-        *self.images.lock().unwrap() = Arc::new(next);
-        self.fs_generation.fetch_add(1, Ordering::Release);
-        Ok(())
+        publish_index_into(&self.images_dir, &self.images, &self.fs_generation, next)
     }
 
     fn dir_for_id(&self, id: &str) -> Option<PathBuf> {
@@ -93,24 +142,83 @@ impl ImageStore {
 
     /// The image id for `raw_ref` when it is indexed and its rootfs is unpacked.
     fn cached(&self, raw_ref: &str, normalized: &str) -> Option<String> {
-        let candidate = {
-            let map = self.snapshot();
-            let existing = map
-                .values()
-                .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
-            (existing.id.clone(), self.dir_for_id(&existing.id)?.join("rootfs"))
-        };
-        candidate.1.is_dir().then_some(candidate.0)
+        cached_in(&self.images_dir, &self.images, raw_ref, normalized)
     }
 
-    /// The gate serialising pulls of one image reference.
-    fn gate(&self, normalized: &str) -> Arc<Mutex<()>> {
-        self.inflight
-            .lock()
-            .unwrap()
-            .entry(normalized.to_string())
-            .or_default()
-            .clone()
+    fn run_singleflight_pull<F>(
+        &self,
+        key: InflightKey,
+        timeout: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+        spawn_leader: F,
+    ) -> Result<String>
+    where
+        F: FnOnce(Arc<InflightPull>, InflightKey) -> Result<()>,
+    {
+        ensure!(!is_cancelled(), "image pull cancelled");
+        let (pull, is_leader) = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.result.is_none() && !existing.cancel.load(Ordering::Acquire) {
+                    st.waiters += 1;
+                    (Arc::clone(existing), false)
+                } else {
+                    drop(st);
+                    let fresh = Arc::new(InflightPull::new());
+                    map.insert(key.clone(), Arc::clone(&fresh));
+                    (fresh, true)
+                }
+            } else {
+                let fresh = Arc::new(InflightPull::new());
+                map.insert(key.clone(), Arc::clone(&fresh));
+                (fresh, true)
+            }
+        };
+
+        if is_leader {
+            if let Err(err) = spawn_leader(Arc::clone(&pull), key.clone()) {
+                pull.finish(&self.inflight, &key, &pull, Err(format!("{err:#}")));
+                let mut st = pull.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.waiters = st.waiters.saturating_sub(1);
+                return Err(err);
+            }
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut st = pull.state.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = loop {
+            if let Some(ref res) = st.result {
+                break res.clone();
+            }
+            if is_cancelled() {
+                break Err("image pull cancelled".to_string());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break Err(format!(
+                    "image pull timed out after {}s for '{}'",
+                    timeout.as_secs(),
+                    key.0
+                ));
+            }
+            let wait_slice = rem.min(Duration::from_millis(200));
+            let (guard, _) = pull.done.wait_timeout(st, wait_slice).unwrap();
+            st = guard;
+        };
+        st.waiters = st.waiters.saturating_sub(1);
+        let cancel_bg = st.waiters == 0 && st.result.is_none();
+        drop(st);
+
+        if cancel_bg {
+            pull.cancel.store(true, Ordering::Release);
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &pull)) {
+                map.remove(&key);
+            }
+        }
+
+        outcome.map_err(|msg| anyhow::anyhow!("{msg}"))
     }
 
     pub fn count(&self) -> usize {
@@ -212,10 +320,22 @@ impl ImageStore {
         &self,
         image: CriImageSpec,
         auth: Option<CriAuthConfig>,
+        sandbox_config: Option<CriPodSandboxConfig>,
+    ) -> Result<CriPullImageResult> {
+        self.pull_with_cancel(image, auth, sandbox_config, None, &|| false)
+    }
+
+    pub(crate) fn pull_with_cancel(
+        &self,
+        image: CriImageSpec,
+        auth: Option<CriAuthConfig>,
         _sandbox_config: Option<CriPodSandboxConfig>,
+        active: Option<Arc<()>>,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<CriPullImageResult> {
         let raw_ref = image.image.trim();
         ensure!(!raw_ref.is_empty(), "image reference must not be empty");
+        ensure!(!is_cancelled(), "image pull cancelled");
 
         // Explicit offline/local fallback (`oci-local://...`) for deterministic air-gapped tests.
         if let Some(local_name) = raw_ref.strip_prefix(OCI_LOCAL_SCHEME) {
@@ -237,14 +357,6 @@ impl ImageStore {
             }
             return Ok(CriPullImageResult { image_ref });
         }
-        let gate = self.gate(&normalized);
-        let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(image_ref) = self.cached(raw_ref, &normalized) {
-            if let Some(token) = cloud_token {
-                cloud::cached(token, &parsed_ref)?;
-            }
-            return Ok(CriPullImageResult { image_ref });
-        }
 
         // Fall back to registries.yaml auth when caller supplies no credentials.
         let effective_auth = match auth {
@@ -260,60 +372,56 @@ impl ImageStore {
             _ => load_registries_yaml_auth(&parsed_ref.registry),
         };
 
-        // Perform real OCI Distribution v2 pull outside the index lock.
-        let pulled = pull_oci_image(&self.images_dir, raw_ref, effective_auth.as_ref())?;
-        let repo_digest = format!("{}@{}", pulled.display_repo, pulled.manifest_digest);
-        let index_repo_digest = pulled
-            .index_digest
-            .as_ref()
-            .map(|idx_digest| format!("{}@{}", pulled.display_repo, idx_digest));
-        let repo_tag = parsed_ref.display_tag();
+        let key = (normalized.clone(), auth_fingerprint(effective_auth.as_ref()));
+        let pull_timeout = oci_pull_timeout();
+        let progress_timeout = oci_pull_progress_timeout();
+        let raw_ref_owned = raw_ref.to_string();
+        let annotations = image.annotations;
 
-        let _writer = self.writer.lock().unwrap();
-        // A removal may have won between OCI publication and this index update.
-        ensure!(pulled.rootfs_dir.is_dir(), "image removed during pull");
-        let mut map = (*self.snapshot()).clone();
-        if let Some(ref tag) = repo_tag {
-            for (id, other) in map.iter_mut() {
-                if id != &pulled.image_id {
-                    other.repo_tags.retain(|t| t != tag);
-                }
-            }
-        }
-        let entry = map
-            .entry(pulled.image_id.clone())
-            .or_insert_with(|| CriImage {
-                id: pulled.image_id.clone(),
-                repo_tags: Vec::new(),
-                repo_digests: Vec::new(),
-                size: pulled.size_bytes,
-                uid: None,
-                username: String::new(),
-                spec: Some(CriImageSpec {
-                    image: pulled.normalized_ref.clone(),
-                    annotations: image.annotations.clone(),
-                }),
-                pinned: false,
-            });
-        if let Some(tag) = repo_tag {
-            if !entry.repo_tags.iter().any(|t| t == &tag) {
-                entry.repo_tags.push(tag);
-            }
-        }
-        if let Some(idx_rd) = index_repo_digest {
-            if !entry.repo_digests.iter().any(|d| d == &idx_rd) {
-                entry.repo_digests.push(idx_rd);
-            }
-        }
-        if !entry.repo_digests.iter().any(|d| d == &repo_digest) {
-            entry.repo_digests.push(repo_digest);
-        }
-        entry.size = pulled.size_bytes;
-        self.publish(map)?;
+        let image_ref = self.run_singleflight_pull(
+            key,
+            pull_timeout,
+            is_cancelled,
+            |pull, key| {
+                let images_dir = self.images_dir.clone();
+                let writer = Arc::clone(&self.writer);
+                let images = Arc::clone(&self.images);
+                let fs_generation = Arc::clone(&self.fs_generation);
+                let inflight = Arc::clone(&self.inflight);
+                let parsed_for_bg = parsed_ref.clone();
+                let normalized_for_bg = normalized.clone();
+                std::thread::Builder::new()
+                    .name("cri-image-pull".into())
+                    .spawn(move || {
+                        let _active = active;
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            execute_oci_pull_and_commit(
+                                &images_dir,
+                                &writer,
+                                &images,
+                                &fs_generation,
+                                &raw_ref_owned,
+                                &normalized_for_bg,
+                                &parsed_for_bg,
+                                effective_auth.as_ref(),
+                                annotations,
+                                &PullControl::new(
+                                    Arc::clone(&pull.cancel),
+                                    pull_timeout,
+                                    progress_timeout,
+                                ),
+                            )
+                        }))
+                        .map_err(|_| "OCI image pull panicked".to_string())
+                        .and_then(|res| res.map_err(|e| format!("{e:#}")));
+                        pull.finish(&inflight, &key, &pull, outcome);
+                    })
+                    .context("spawning OCI image pull worker")?;
+                Ok(())
+            },
+        )?;
 
-        Ok(CriPullImageResult {
-            image_ref: pulled.image_id,
-        })
+        Ok(CriPullImageResult { image_ref })
     }
 
     fn pull_local_offline(
@@ -433,7 +541,10 @@ impl ImageStore {
     }
 
     pub fn fs_info(&self) -> Result<CriImageFsInfoResult> {
-        self.fs_info_with(Duration::from_secs(2), Self::measure_fs)
+        let cache = Arc::clone(&self.dir_usage_cache);
+        self.fs_info_with(Duration::from_secs(2), move |path| {
+            Self::measure_fs_cached(path, &cache)
+        })
     }
 
     // A recursive walk on virtiofs can take longer than the entire kubelet
@@ -491,25 +602,232 @@ impl ImageStore {
         }
     }
 
+    fn measure_fs_cached(path: &Path, cache: &DirUsageCache) -> Result<CriImageFsInfoResult> {
+        std::fs::create_dir_all(path)?;
+        crate::cri::layers::set_dir_0755(path);
+        let (used_bytes, inodes_used) = dir_usage_cached(path, cache)?;
+        Ok(Self::build_fs_info(path, used_bytes, inodes_used))
+    }
+
+    #[cfg(test)]
     fn measure_fs(path: &Path) -> Result<CriImageFsInfoResult> {
         std::fs::create_dir_all(path)?;
         crate::cri::layers::set_dir_0755(path);
         let (used_bytes, inodes_used) = dir_usage(path)?;
+        Ok(Self::build_fs_info(path, used_bytes, inodes_used))
+    }
+
+    fn build_fs_info(path: &Path, used_bytes: u64, inodes_used: u64) -> CriImageFsInfoResult {
         let usage = CriFilesystemUsage {
             timestamp: now_unix_ns(),
             fs_id: CriFilesystemIdentifier {
-                // The kubelet must resolve the real image filesystem, even on virtiofs.
-                mountpoint: path.display().to_string(),
+                mountpoint: cadvisor_mountpoint(path),
             },
             used_bytes,
             inodes_used,
         };
-        let result = CriImageFsInfoResult {
+        CriImageFsInfoResult {
             image_filesystems: vec![usage],
             container_filesystems: Vec::new(),
-        };
-        Ok(result)
+        }
     }
+}
+
+fn publish_index_into(
+    images_dir: &Path,
+    images: &Mutex<Arc<BTreeMap<String, CriImage>>>,
+    fs_generation: &AtomicU64,
+    next: BTreeMap<String, CriImage>,
+) -> Result<()> {
+    save_image_index(&images_dir.join("index.json"), &next)?;
+    *images.lock().unwrap() = Arc::new(next);
+    fs_generation.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+fn cached_in(
+    images_dir: &Path,
+    images: &Mutex<Arc<BTreeMap<String, CriImage>>>,
+    raw_ref: &str,
+    normalized: &str,
+) -> Option<String> {
+    let candidate = {
+        let map = Arc::clone(&images.lock().unwrap());
+        let existing = map
+            .values()
+            .find(|img| image_matches(img, raw_ref) || image_matches(img, normalized))?;
+        let hex = existing.id.strip_prefix("sha256:")?;
+        if hex.len() < 24 {
+            return None;
+        }
+        (
+            existing.id.clone(),
+            images_dir.join(&hex[..24]).join("rootfs"),
+        )
+    };
+    candidate.1.is_dir().then_some(candidate.0)
+}
+
+fn auth_fingerprint(auth: Option<&CriAuthConfig>) -> String {
+    let Some(a) = auth else {
+        return String::new();
+    };
+    let mut h = Sha256::new();
+    for part in [
+        a.username.as_str(),
+        a.password.as_str(),
+        a.auth.as_str(),
+        a.server_address.as_str(),
+        a.identity_token.as_str(),
+        a.registry_token.as_str(),
+    ] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_oci_pull_and_commit(
+    images_dir: &Path,
+    writer: &Mutex<()>,
+    images: &Mutex<Arc<BTreeMap<String, CriImage>>>,
+    fs_generation: &AtomicU64,
+    raw_ref: &str,
+    normalized: &str,
+    parsed_ref: &OciImageRef,
+    effective_auth: Option<&CriAuthConfig>,
+    annotations: BTreeMap<String, String>,
+    ctrl: &PullControl,
+) -> Result<String> {
+    ctrl.check()?;
+    // If another pull just committed this exact reference before we started, reuse it.
+    if let Some(image_ref) = effective_auth
+        .is_none_or(|a| !cloud::marked(a))
+        .then(|| cached_in(images_dir, images, raw_ref, normalized))
+        .flatten()
+    {
+        return Ok(image_ref);
+    }
+
+    // Perform real OCI Distribution v2 pull outside the index lock.
+    let pulled = pull_oci_image_with_control(images_dir, raw_ref, effective_auth, ctrl)?;
+    ctrl.check()?;
+    let repo_digest = format!("{}@{}", pulled.display_repo, pulled.manifest_digest);
+    let index_repo_digest = pulled
+        .index_digest
+        .as_ref()
+        .map(|idx_digest| format!("{}@{}", pulled.display_repo, idx_digest));
+    let repo_tag = parsed_ref.display_tag();
+
+    let _writer = writer.lock().unwrap();
+    // A removal may have won between OCI publication and this index update.
+    ensure!(pulled.rootfs_dir.is_dir(), "image removed during pull");
+    let mut map = (**images.lock().unwrap()).clone();
+    if let Some(ref tag) = repo_tag {
+        for (id, other) in map.iter_mut() {
+            if id != &pulled.image_id {
+                other.repo_tags.retain(|t| t != tag);
+            }
+        }
+    }
+    let entry = map
+        .entry(pulled.image_id.clone())
+        .or_insert_with(|| CriImage {
+            id: pulled.image_id.clone(),
+            repo_tags: Vec::new(),
+            repo_digests: Vec::new(),
+            size: pulled.size_bytes,
+            uid: None,
+            username: String::new(),
+            spec: Some(CriImageSpec {
+                image: pulled.normalized_ref.clone(),
+                annotations,
+            }),
+            pinned: false,
+        });
+    if let Some(tag) = repo_tag {
+        if !entry.repo_tags.iter().any(|t| t == &tag) {
+            entry.repo_tags.push(tag);
+        }
+    }
+    if let Some(idx_rd) = index_repo_digest {
+        if !entry.repo_digests.iter().any(|d| d == &idx_rd) {
+            entry.repo_digests.push(idx_rd);
+        }
+    }
+    if !entry.repo_digests.iter().any(|d| d == &repo_digest) {
+        entry.repo_digests.push(repo_digest);
+    }
+    entry.size = pulled.size_bytes;
+    publish_index_into(images_dir, images, fs_generation, map)?;
+    Ok(pulled.image_id)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn linux_dev_major(dev: u64) -> u64 {
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn linux_dev_minor(dev: u64) -> u64 {
+    (dev & 0xff) | ((dev >> 12) & 0xffff_ff00)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_is_virtiofs(mountinfo: &str, major: u64, minor: u64) -> bool {
+    let target_dev = format!("{major}:{minor}");
+    for line in mountinfo.lines() {
+        let Some((before_sep, after_sep)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(dev) = before_sep.split_whitespace().nth(2) else {
+            continue;
+        };
+        if dev == target_dev && after_sep.split_whitespace().next() == Some("virtiofs") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a cAdvisor-compatible mountpoint for `ImageFsInfo`.
+///
+/// Upstream cAdvisor (`v0.52.x`) does not index anonymous `virtiofs` superblocks
+/// (`major:0, minor:N`) and fails kubelet image GC with `ImageGCFailed: failed to find
+/// device for major:0, minor:N`. When `images_dir` lives on `virtiofs` inside a microVM
+/// whose `/` rootfs is a real block device, report `"/"` so cAdvisor resolves disk capacity
+/// cleanly while preserving the exact store path on all other filesystems (`ext4`, `xfs`,
+/// `tmpfs`, `overlay`, `btrfs`, etc.).
+#[cfg(target_os = "linux")]
+fn cadvisor_mountpoint(images_dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(images_dir) else {
+        return images_dir.display().to_string();
+    };
+    let major = linux_dev_major(meta.dev());
+    let minor = linux_dev_minor(meta.dev());
+    if major != 0 {
+        return images_dir.display().to_string();
+    }
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return images_dir.display().to_string();
+    };
+    if !mountinfo_is_virtiofs(&mountinfo, major, minor) {
+        return images_dir.display().to_string();
+    }
+    if std::fs::metadata("/")
+        .ok()
+        .is_some_and(|root| linux_dev_major(root.dev()) != 0)
+    {
+        return "/".to_string();
+    }
+    images_dir.display().to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cadvisor_mountpoint(images_dir: &Path) -> String {
+    images_dir.display().to_string()
 }
 
 pub fn normalize_image_ref(raw: &str) -> String {
@@ -580,6 +898,81 @@ fn save_image_index(path: &Path, images: &BTreeMap<String, CriImage>) -> Result<
     }
     result?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_published_image_dir(name: &str, dir: &Path) -> bool {
+    name.len() == 24
+        && name.bytes().all(|b| b.is_ascii_hexdigit())
+        && dir.join("rootfs").is_dir()
+        && dir.join("manifest.json").is_file()
+}
+
+/// Measure `images_dir` usage while caching immutable published `<24-hex>` image
+/// directories by `(name, dev, ino)` so repeated `ImageFsInfo` refreshes on `:nocache`
+/// virtiofs avoid re-walking unchanged image rootfs trees.
+#[cfg(unix)]
+fn dir_usage_cached(dir: &Path, cache: &DirUsageCache) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes = 0u64;
+    let mut inodes = 0u64;
+    let mut links = std::collections::HashSet::new();
+    let mut live_keys = std::collections::HashSet::new();
+
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            meta => meta?,
+        };
+        if !meta.is_dir() && meta.nlink() > 1 && !links.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        bytes += meta.blocks() * 512;
+        inodes += 1;
+        if meta.is_dir() {
+            let path = entry.path();
+            let published_name = entry
+                .file_name()
+                .to_str()
+                .filter(|name| is_published_image_dir(name, &path))
+                .map(str::to_owned);
+            if let Some(name) = published_name {
+                let key = (name, meta.dev(), meta.ino());
+                let cached = cache.lock().unwrap().get(&key).copied();
+                let (sub_bytes, sub_inodes) = match cached {
+                    Some(pair) => pair,
+                    None => match dir_usage(&path) {
+                        Ok(pair) => {
+                            cache.lock().unwrap().insert(key.clone(), pair);
+                            pair
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    },
+                };
+                live_keys.insert(key);
+                bytes += sub_bytes;
+                inodes += sub_inodes;
+                continue;
+            }
+            match dir_usage(&path) {
+                Ok((sub_bytes, sub_inodes)) => {
+                    bytes += sub_bytes;
+                    inodes += sub_inodes;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    cache.lock().unwrap().retain(|k, _| live_keys.contains(k));
+    Ok((bytes, inodes))
+}
+
+#[cfg(not(unix))]
+fn dir_usage_cached(dir: &Path, _cache: &DirUsageCache) -> std::io::Result<(u64, u64)> {
+    dir_usage(dir)
 }
 
 fn dir_usage(dir: &Path) -> std::io::Result<(u64, u64)> {
@@ -707,26 +1100,95 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_pulls_of_one_image_share_a_gate() {
+    fn singleflight_pull_coalesces_success_failure_and_cancellation() {
+        use std::sync::atomic::AtomicUsize;
+
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ImageStore::open(dir.path().to_path_buf()));
-        let a = store.gate("oci.hanzo.ai/hanzoai/git-runner:9.2.2");
-        let b = store.gate("oci.hanzo.ai/hanzoai/git-runner:9.2.2");
-        let c = store.gate("oci.hanzo.ai/hanzoai/sandbox:1.3.17");
-        assert!(Arc::ptr_eq(&a, &b));
-        assert!(!Arc::ptr_eq(&a, &c));
+        let key = ("oci.hanzo.ai/hanzoai/runner:1.0.8".to_string(), String::new());
 
-        // The second puller blocks until the first releases its turn.
-        let held = a.lock().unwrap();
+        // 1. Concurrent callers share one failing pull (no 9x serial retry cascade).
+        let launches = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&store);
+            let k = key.clone();
+            let launches = Arc::clone(&launches);
+            let rx = Arc::clone(&rx);
+            handles.push(std::thread::spawn(move || {
+                s.run_singleflight_pull(k, Duration::from_secs(5), &|| false, |pull, key| {
+                    launches.fetch_add(1, Ordering::Relaxed);
+                    let inflight = Arc::clone(&s.inflight);
+                    let rx = Arc::clone(&rx);
+                    std::thread::spawn(move || {
+                        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                        pull.finish(
+                            &inflight,
+                            &key,
+                            &pull,
+                            Err("registry 502 error".to_string()),
+                        );
+                    });
+                    Ok(())
+                })
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        tx.send(()).unwrap();
+        for h in handles {
+            let err = h.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains("registry 502 error"), "{err}");
+        }
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+        assert!(store.inflight.lock().unwrap().is_empty());
+
+        // 2. Cancelling all waiters immediately cancels the background pull and clears inflight.
+        let bg_cancel_flag = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+        let caller_cancel = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&store);
+        let k = key.clone();
+        let flag_slot = Arc::clone(&bg_cancel_flag);
+        let c_flag = Arc::clone(&caller_cancel);
         let waiter = std::thread::spawn(move || {
-            let g = s.gate("oci.hanzo.ai/hanzoai/git-runner:9.2.2");
-            let _turn = g.lock().unwrap();
+            s.run_singleflight_pull(
+                k,
+                Duration::from_secs(30),
+                &|| c_flag.load(Ordering::Acquire),
+                |pull, _key| {
+                    *flag_slot.lock().unwrap() = Some(Arc::clone(&pull.cancel));
+                    Ok(())
+                },
+            )
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!waiter.is_finished());
-        drop(held);
-        waiter.join().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        caller_cancel.store(true, Ordering::Release);
+        let t0 = Instant::now();
+        let err = waiter.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let observed = bg_cancel_flag.lock().unwrap().clone().unwrap();
+        assert!(observed.load(Ordering::Acquire));
+        assert!(store.inflight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn virtiofs_mountinfo_detection_and_dev_decoding() {
+        assert_eq!(linux_dev_major(32), 0);
+        assert_eq!(linux_dev_minor(32), 32);
+        assert_eq!(linux_dev_major(0x10302), 259);
+        assert_eq!(linux_dev_minor(0x10302), 2);
+        assert_eq!(linux_dev_major(254 << 8), 254);
+        assert_eq!(linux_dev_minor(254 << 8), 0);
+
+        let sample = "\
+29 1 254:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n\
+36 29 0:32 / /var/lib/rancher/k3s/storage rw,relatime shared:8 - virtiofs storage rw\n\
+40 29 0:35 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n";
+        assert!(mountinfo_is_virtiofs(sample, 0, 32));
+        assert!(!mountinfo_is_virtiofs(sample, 0, 35));
+        assert!(!mountinfo_is_virtiofs(sample, 254, 1));
     }
 
     #[test]

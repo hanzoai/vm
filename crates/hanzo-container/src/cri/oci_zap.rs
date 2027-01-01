@@ -29,7 +29,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use rustls::client::Resumption;
@@ -44,6 +44,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use webpki::aws_lc_rs::{ML_DSA_65, ML_DSA_87};
 
+use crate::cri::oci::PullControl;
 use crate::cri::registry::{basic_auth_header, parse_www_authenticate};
 use crate::cri::types::CriAuthConfig;
 
@@ -100,7 +101,7 @@ const MAX_IDLE_CONNS: usize = 8;
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(300);
+const IO_POLL_SLICE: Duration = Duration::from_secs(2);
 
 // Fixed aligned offsets for OpRequest / OpResponse / StreamFrame in lux.network/zap.
 const OP_REQ_IS_ADMIN: usize = 0; // bool   (1)
@@ -1030,6 +1031,154 @@ pub fn decode_stream_frame(raw: &[u8]) -> Result<StreamFrameView<'_>> {
     })
 }
 
+fn read_exact_cancellable<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    ctrl: &PullControl,
+    allow_eof_at_zero: bool,
+) -> Result<bool> {
+    let mut pos = 0usize;
+    let mut last_progress = Instant::now();
+    while pos < buf.len() {
+        ctrl.check()?;
+        match reader.read(&mut buf[pos..]) {
+            Ok(0) => {
+                if pos == 0 && allow_eof_at_zero {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF on ZAP stream",
+                )
+                .into());
+            }
+            Ok(n) => {
+                pos += n;
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                ctrl.check()?;
+                ensure!(
+                    last_progress.elapsed() < ctrl.progress_timeout(),
+                    "Pure-PQ ZAP OCI read stalled for {:?} with no progress",
+                    ctrl.progress_timeout()
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn write_all_cancellable<W: Write>(
+    writer: &mut W,
+    buf: &[u8],
+    ctrl: &PullControl,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let mut last_progress = Instant::now();
+    while pos < buf.len() {
+        ctrl.check()?;
+        match writer.write(&buf[pos..]) {
+            Ok(0) => {
+                return Err(
+                    io::Error::new(io::ErrorKind::WriteZero, "zero-byte write on ZAP stream")
+                        .into(),
+                );
+            }
+            Ok(n) => {
+                pos += n;
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                ctrl.check()?;
+                ensure!(
+                    last_progress.elapsed() < ctrl.progress_timeout(),
+                    "Pure-PQ ZAP OCI write stalled for {:?} with no progress",
+                    ctrl.progress_timeout()
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    loop {
+        ctrl.check()?;
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                ctrl.check()?;
+                ensure!(
+                    last_progress.elapsed() < ctrl.progress_timeout(),
+                    "Pure-PQ ZAP OCI flush stalled for {:?} with no progress",
+                    ctrl.progress_timeout()
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn read_zap_frame_cancellable<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    ctrl: &PullControl,
+) -> Result<bool> {
+    let mut len_hdr = [0u8; 4];
+    if !read_exact_cancellable(reader, &mut len_hdr[..1], ctrl, true)
+        .context("reading ZAP frame length prefix")?
+    {
+        return Ok(false);
+    }
+    read_exact_cancellable(reader, &mut len_hdr[1..], ctrl, false)
+        .context("reading truncated ZAP frame length prefix")?;
+    let frame_len = u32::from_be_bytes(len_hdr) as usize;
+    ensure!(frame_len > 0, "zap: zero-length frame");
+    ensure!(
+        frame_len <= MAX_FRAME_SIZE,
+        "zap: frame size {frame_len} exceeds MAX_FRAME_SIZE ({MAX_FRAME_SIZE})"
+    );
+    buf.resize(frame_len, 0);
+    read_exact_cancellable(reader, buf, ctrl, false)
+        .with_context(|| format!("reading ZAP frame body ({frame_len} bytes)"))?;
+    Ok(true)
+}
+
+fn write_zap_frame_cancellable<W: Write>(
+    writer: &mut W,
+    wbuf: &mut Vec<u8>,
+    msg: &[u8],
+    ctrl: &PullControl,
+) -> Result<()> {
+    ensure!(
+        !msg.is_empty() && msg.len() <= MAX_FRAME_SIZE,
+        "zap: invalid outbound frame length {}",
+        msg.len()
+    );
+    wbuf.clear();
+    wbuf.reserve(4 + msg.len());
+    wbuf.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    wbuf.extend_from_slice(msg);
+    write_all_cancellable(writer, wbuf, ctrl).context("writing ZAP frame")
+}
+
 /// Read one `[be32 frame_len][ZAP message]` frame into `buf`.
 /// Returns `Ok(false)` on clean EOF at the frame boundary.
 pub fn read_zap_frame<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> Result<bool> {
@@ -1090,6 +1239,7 @@ impl ZapResponseHead {
     }
 }
 
+#[cfg(test)]
 fn execute_zap_request_on_stream<S: Read + Write>(
     stream: &mut S,
     rbuf: &mut Vec<u8>,
@@ -1097,13 +1247,31 @@ fn execute_zap_request_on_stream<S: Read + Write>(
     op_id: &str,
     stream_id: &str,
     headers: &[(&str, &str)],
+    on_chunk: impl FnMut(u32, &[(String, String)], &[u8]) -> Result<()>,
+) -> Result<ZapResponseHead> {
+    let ctrl = PullControl::default_uncancelled();
+    execute_zap_request_on_stream_with_control(
+        stream, rbuf, wbuf, op_id, stream_id, headers, &ctrl, on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_zap_request_on_stream_with_control<S: Read + Write>(
+    stream: &mut S,
+    rbuf: &mut Vec<u8>,
+    wbuf: &mut Vec<u8>,
+    op_id: &str,
+    stream_id: &str,
+    headers: &[(&str, &str)],
+    ctrl: &PullControl,
     mut on_chunk: impl FnMut(u32, &[(String, String)], &[u8]) -> Result<()>,
 ) -> Result<ZapResponseHead> {
+    ctrl.check()?;
     let req_bytes = encode_op_request(false, 0, 0, op_id, "", "", stream_id, headers, &[]);
-    write_zap_frame(stream, wbuf, &req_bytes)?;
+    write_zap_frame_cancellable(stream, wbuf, &req_bytes, ctrl)?;
 
     ensure!(
-        read_zap_frame(stream, rbuf)?,
+        read_zap_frame_cancellable(stream, rbuf, ctrl)?,
         "zap: peer closed connection before OpResponse for '{op_id}'"
     );
     let op_resp = decode_op_response(rbuf)?;
@@ -1125,8 +1293,9 @@ fn execute_zap_request_on_stream<S: Read + Write>(
 
     if edge_flags & EDGE_FLAG_STREAMING != 0 {
         loop {
+            ctrl.check()?;
             ensure!(
-                read_zap_frame(stream, rbuf)?,
+                read_zap_frame_cancellable(stream, rbuf, ctrl)?,
                 "zap: truncated streaming response before StreamFlagEnd for '{op_id}'"
             );
             let frame = decode_stream_frame(rbuf)?;
@@ -1230,7 +1399,6 @@ fn dial_pure_pq_conn(
     server_name: &ServerName<'static>,
     tls_config: &Arc<ClientConfig>,
     connect_timeout: Duration,
-    io_timeout: Duration,
 ) -> std::result::Result<ZapConn, ZapConnectError> {
     let mut tcp = connect_tcp_with_timeout(addr, connect_timeout)
         .map_err(|e| ZapConnectError::Unreachable(anyhow::anyhow!("dial {addr}: {e}")))?;
@@ -1247,8 +1415,8 @@ fn dial_pure_pq_conn(
     }
     verify_pure_pq_client_session(&conn).map_err(ZapConnectError::Fatal)?;
 
-    let _ = tcp.set_read_timeout(Some(io_timeout));
-    let _ = tcp.set_write_timeout(Some(io_timeout));
+    let _ = tcp.set_read_timeout(Some(IO_POLL_SLICE));
+    let _ = tcp.set_write_timeout(Some(IO_POLL_SLICE));
     Ok(ZapConn {
         stream: StreamOwned::new(conn, tcp),
         rbuf: Vec::with_capacity(64 * 1024),
@@ -1263,7 +1431,6 @@ pub struct OciZapClient {
     server_name: ServerName<'static>,
     tls_config: Arc<ClientConfig>,
     connect_timeout: Duration,
-    io_timeout: Duration,
     pool: Mutex<Vec<ZapConn>>,
     stream_seq: AtomicU64,
 }
@@ -1291,7 +1458,6 @@ impl OciZapClient {
                 &server_name,
                 &tls_config,
                 DEFAULT_CONNECT_TIMEOUT,
-                DEFAULT_IO_TIMEOUT,
             ) {
                 Ok(conn) => {
                     tracing::debug!(
@@ -1306,7 +1472,6 @@ impl OciZapClient {
                         server_name,
                         tls_config,
                         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-                        io_timeout: DEFAULT_IO_TIMEOUT,
                         pool: Mutex::new(vec![conn]),
                         stream_seq: AtomicU64::new(1),
                     });
@@ -1341,7 +1506,6 @@ impl OciZapClient {
             &self.server_name,
             &self.tls_config,
             self.connect_timeout,
-            self.io_timeout,
         )
         .map_err(|e| match e {
             ZapConnectError::Unreachable(err) | ZapConnectError::Fatal(err) => err,
@@ -1360,21 +1524,24 @@ impl OciZapClient {
         &self,
         op_id: &str,
         headers: &[(&str, &str)],
+        ctrl: &PullControl,
         state: &mut S,
         mut reset: impl FnMut(&mut S),
         mut on_chunk: impl FnMut(&mut S, u32, &[(String, String)], &[u8]) -> Result<()>,
     ) -> Result<ZapResponseHead> {
         for attempt in 0..2 {
+            ctrl.check()?;
             let (mut conn, reused) = self.acquire_conn()?;
             let stream_id = self.next_stream_id();
             reset(state);
-            let res = execute_zap_request_on_stream(
+            let res = execute_zap_request_on_stream_with_control(
                 &mut conn.stream,
                 &mut conn.rbuf,
                 &mut conn.wbuf,
                 op_id,
                 &stream_id,
                 headers,
+                ctrl,
                 |status, hdrs, chunk| on_chunk(state, status, hdrs, chunk),
             );
             match res {
@@ -1382,7 +1549,7 @@ impl OciZapClient {
                     self.release_conn(conn);
                     return Ok(head);
                 }
-                Err(err) if reused && attempt == 0 => {
+                Err(err) if reused && attempt == 0 && !ctrl.is_cancelled() && !ctrl.remaining().is_zero() => {
                     tracing::debug!(
                         zap_addr = %self.addr,
                         op_id = %op_id,
@@ -1403,6 +1570,7 @@ impl OciZapClient {
         accept: &str,
         auth_header: Option<&str>,
         max_bytes: usize,
+        ctrl: &PullControl,
     ) -> Result<(ZapResponseHead, Vec<u8>)> {
         let op_id = format!("GET {target}");
         let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(3);
@@ -1418,6 +1586,7 @@ impl OciZapClient {
         let head = self.execute_pooled(
             &op_id,
             &hdrs,
+            ctrl,
             &mut body,
             |buf| buf.clear(),
             |buf, _status, _hdrs, chunk| {
@@ -1436,6 +1605,7 @@ impl OciZapClient {
         &self,
         www_auth: &str,
         auth: Option<&CriAuthConfig>,
+        ctrl: &PullControl,
     ) -> Result<String> {
         let challenge = parse_www_authenticate(www_auth)
             .with_context(|| format!("parsing WWW-Authenticate '{www_auth}'"))?;
@@ -1461,12 +1631,30 @@ impl OciZapClient {
         })?;
 
         let basic = basic_auth_header(auth);
-        let (head, body) = self.get_bytes_raw(
+        let (mut head, mut body) = self.get_bytes_raw(
             &target,
             "application/json",
             basic.as_deref(),
             MAX_TOKEN_BYTES,
+            ctrl,
         )?;
+        // Mirror HTTPS registry fallback: if supplied imagePullSecrets credentials are
+        // rejected (401/403), retry once anonymously so public internal repos still pull.
+        let try_anon = basic.is_some()
+            && matches!(head.status, 401 | 403)
+            && !ctrl.is_cancelled()
+            && !ctrl.remaining().is_zero();
+        if let Some((anon_head, anon_body)) = try_anon
+            .then(|| {
+                self.get_bytes_raw(&target, "application/json", None, MAX_TOKEN_BYTES, ctrl)
+                    .ok()
+            })
+            .flatten()
+            .filter(|(h, _)| (200..300).contains(&h.status))
+        {
+            head = anon_head;
+            body = anon_body;
+        }
         parse_token_json(&target, head.status, &body)
     }
 
@@ -1477,19 +1665,21 @@ impl OciZapClient {
         auth: Option<&CriAuthConfig>,
         bearer_token: &mut Option<String>,
         max_bytes: usize,
+        ctrl: &PullControl,
     ) -> Result<(ZapResponseHead, Vec<u8>)> {
         let mut target = api_path.to_string();
         let mut retried_auth = false;
         let mut basic_override: Option<String> = None;
 
         for _ in 0..=(MAX_REDIRECTS + 1) {
+            ctrl.check()?;
             let auth_hdr = if let Some(ref b) = basic_override {
                 Some(b.clone())
             } else {
                 bearer_token.as_deref().map(|t| format!("Bearer {t}"))
             };
             let (head, body) =
-                self.get_bytes_raw(&target, accept, auth_hdr.as_deref(), max_bytes)?;
+                self.get_bytes_raw(&target, accept, auth_hdr.as_deref(), max_bytes, ctrl)?;
 
             if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
                 let loc = head.header("location").ok_or_else(|| {
@@ -1511,7 +1701,7 @@ impl OciZapClient {
                 })?;
                 match challenge.scheme.as_str() {
                     "bearer" => {
-                        let token = self.exchange_bearer_token(&www_auth, auth)?;
+                        let token = self.exchange_bearer_token(&www_auth, auth, ctrl)?;
                         *bearer_token = Some(token);
                         continue;
                     }
@@ -1541,12 +1731,25 @@ impl OciZapClient {
         auth: Option<&CriAuthConfig>,
         bearer_token: &mut Option<String>,
     ) -> Result<(Vec<u8>, String, String)> {
+        let ctrl = PullControl::default_uncancelled();
+        self.fetch_json_bytes_with_control(api_path, accept, auth, bearer_token, &ctrl)
+    }
+
+    pub(crate) fn fetch_json_bytes_with_control(
+        &self,
+        api_path: &str,
+        accept: &str,
+        auth: Option<&CriAuthConfig>,
+        bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
+    ) -> Result<(Vec<u8>, String, String)> {
         let (head, bytes) = self.resolve_auth_and_get_bytes(
             api_path,
             accept,
             auth,
             bearer_token,
             MAX_MANIFEST_BYTES,
+            ctrl,
         )?;
         ensure!(
             (200..300).contains(&head.status),
@@ -1569,6 +1772,7 @@ impl OciZapClient {
         target: &str,
         dest_file: &Path,
         auth_header: Option<&str>,
+        ctrl: &PullControl,
     ) -> Result<(ZapResponseHead, u64, String, Vec<u8>)> {
         let op_id = format!("GET {target}");
         let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(2);
@@ -1594,6 +1798,7 @@ impl OciZapClient {
         let head = self.execute_pooled(
             &op_id,
             &hdrs,
+            ctrl,
             &mut state,
             |st| {
                 st.file = None;
@@ -1646,11 +1851,32 @@ impl OciZapClient {
         auth: Option<&CriAuthConfig>,
         bearer_token: &mut Option<String>,
     ) -> Result<u64> {
+        let ctrl = PullControl::default_uncancelled();
+        self.download_and_verify_blob_with_control(
+            api_path,
+            expected_digest,
+            dest_file,
+            auth,
+            bearer_token,
+            &ctrl,
+        )
+    }
+
+    pub(crate) fn download_and_verify_blob_with_control(
+        &self,
+        api_path: &str,
+        expected_digest: &str,
+        dest_file: &Path,
+        auth: Option<&CriAuthConfig>,
+        bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
+    ) -> Result<u64> {
         let mut target = api_path.to_string();
         let mut retried_auth = false;
         let mut basic_override: Option<String> = None;
 
         for _ in 0..=(MAX_REDIRECTS + 1) {
+            ctrl.check()?;
             let auth_hdr = if let Some(ref b) = basic_override {
                 Some(b.clone())
             } else {
@@ -1658,7 +1884,7 @@ impl OciZapClient {
             };
 
             let (head, total, actual_digest, snippet) =
-                self.stream_blob_attempt(&target, dest_file, auth_hdr.as_deref())?;
+                self.stream_blob_attempt(&target, dest_file, auth_hdr.as_deref(), ctrl)?;
 
             if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
                 let loc = head.header("location").ok_or_else(|| {
@@ -1682,7 +1908,7 @@ impl OciZapClient {
                 })?;
                 match challenge.scheme.as_str() {
                     "bearer" => {
-                        let token = self.exchange_bearer_token(&www_auth, auth)?;
+                        let token = self.exchange_bearer_token(&www_auth, auth, ctrl)?;
                         *bearer_token = Some(token);
                         continue;
                     }
@@ -2332,5 +2558,60 @@ mod tests {
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn zap_frame_read_aborts_promptly_on_cancel_and_stall() {
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Silent peer with cancellation flag aborts well before any long timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop1_tx, stop1_rx) = std::sync::mpsc::channel::<()>();
+        let hold1 = std::thread::spawn(move || {
+            let (_s, _) = listener.accept().unwrap();
+            let _ = stop1_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let mut cli = TcpStream::connect(addr).unwrap();
+        cli.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let ctrl = PullControl::new(cancel, Duration::from_secs(30), Duration::from_secs(30));
+        let t0 = Instant::now();
+        let err = read_zap_frame_cancellable(&mut cli, &mut Vec::new(), &ctrl).unwrap_err();
+        let _ = stop1_tx.send(());
+        trigger.join().unwrap();
+        hold1.join().unwrap();
+        assert!(format!("{err:#}").contains("cancelled"), "got: {err:#}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 2. Silent peer without cancel hits progress_timeout promptly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let (stop2_tx, stop2_rx) = std::sync::mpsc::channel::<()>();
+        let hold2 = std::thread::spawn(move || {
+            let (_s, _) = listener2.accept().unwrap();
+            let _ = stop2_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let mut cli2 = TcpStream::connect(addr2).unwrap();
+        cli2.set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let ctrl2 = PullControl::new(
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(30),
+            Duration::from_millis(120),
+        );
+        let t1 = Instant::now();
+        let err2 = read_zap_frame_cancellable(&mut cli2, &mut Vec::new(), &ctrl2).unwrap_err();
+        let _ = stop2_tx.send(());
+        hold2.join().unwrap();
+        assert!(format!("{err2:#}").contains("stalled"), "got: {err2:#}");
+        assert!(t1.elapsed() < Duration::from_secs(2));
     }
 }

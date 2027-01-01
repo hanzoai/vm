@@ -66,44 +66,76 @@ impl Scopes {
     pub(crate) fn configured(pod: Option<(&str, &str)>) -> Result<Self> {
         let root = std::env::var_os("HANZO_CONTAINER_CGROUP_ROOT");
         let mode = std::env::var("HANZO_CONTAINER_POD_CGROUPS");
+        Self::configured_with(pod, mode, root)
+    }
+
+    fn configured_with(
+        pod: Option<(&str, &str)>,
+        mode: std::result::Result<String, std::env::VarError>,
+        root: Option<std::ffi::OsString>,
+    ) -> Result<Self> {
         match mode.as_deref() {
             Ok("1") => {
                 ensure!(root.is_none(), "conflicting workload cgroup modes");
                 let (uid, parent) = pod.context("CRI pod metadata required for accounting")?;
-                let path = pod_path(uid, parent)?;
-                let meta = fs::symlink_metadata(&path)?;
-                ensure!(
-                    path.canonicalize()? == path
-                        && meta.is_dir()
-                        && meta.uid() == 0
-                        && meta.mode() & 0o022 == 0,
-                    "expected a trusted kubelet pod cgroup"
-                );
-                // Kubelet owns the pod and all its limits. Only enable memory
-                // accounting for children when it has not already done so.
-                let ctl = path.join("cgroup.subtree_control");
-                if !has_memory(&fs::read_to_string(&ctl)?) {
-                    ensure!(
-                        has_memory(&fs::read_to_string(path.join("cgroup.controllers"))?)
-                            && fs::read_to_string(path.join("cgroup.procs"))?
-                                .trim()
-                                .is_empty(),
-                        "pod cgroup cannot delegate memory accounting"
-                    );
-                    File::options()
-                        .write(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(ctl)?
-                        .write_all(b"+memory")?;
-                }
-                Self::new(path)
+                Self::for_pod_path(pod_path(uid, parent)?)
             }
-            Ok("0") | Err(std::env::VarError::NotPresent) => match root {
+            Ok("0") => match root {
                 Some(root) => Self::new(PathBuf::from(root)),
                 None => Ok(Self::default()),
             },
+            Err(std::env::VarError::NotPresent) => {
+                if let Some(root) = root {
+                    return Self::new(PathBuf::from(root));
+                }
+                let auto_path = pod
+                    .filter(|(u, p)| !u.is_empty() && !p.is_empty())
+                    .and_then(|(u, p)| pod_path(u, p).ok())
+                    .filter(|p| fs::symlink_metadata(p).is_ok());
+                if let Some(path) = auto_path {
+                    match Self::for_pod_path(path) {
+                        Ok(scopes) => return Ok(scopes),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %format!("{err:#}"),
+                                "auto-enabling pod cgroup v2 accounting failed; continuing without per-container cgroup leaf"
+                            );
+                        }
+                    }
+                }
+                Ok(Self::default())
+            }
             _ => anyhow::bail!("HANZO_CONTAINER_POD_CGROUPS must be 0 or 1"),
         }
+    }
+
+    fn for_pod_path(path: PathBuf) -> Result<Self> {
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            path.canonicalize()? == path
+                && meta.is_dir()
+                && meta.uid() == 0
+                && meta.mode() & 0o022 == 0,
+            "expected a trusted kubelet pod cgroup"
+        );
+        // Kubelet owns the pod and all its limits. Only enable memory
+        // accounting for children when it has not already done so.
+        let ctl = path.join("cgroup.subtree_control");
+        if !has_memory(&fs::read_to_string(&ctl)?) {
+            ensure!(
+                has_memory(&fs::read_to_string(path.join("cgroup.controllers"))?)
+                    && fs::read_to_string(path.join("cgroup.procs"))?
+                        .trim()
+                        .is_empty(),
+                "pod cgroup cannot delegate memory accounting"
+            );
+            File::options()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(ctl)?
+                .write_all(b"+memory")?;
+        }
+        Self::new(path)
     }
 
     fn new(root: PathBuf) -> Result<Self> {
@@ -249,6 +281,47 @@ mod tests {
         ] {
             assert!(pod_path(bad, &format!("/kubepods/pod{bad}")).is_err());
         }
+    }
+
+    #[test]
+    fn configured_modes_auto_opt_out_and_strict() {
+        let uid = "545f9b74-018c-411a-b73b-370693f4f180";
+        let missing_parent = format!("/kubepods/burstable/pod{uid}");
+
+        // Explicit opt-out disables pod cgroups even when pod metadata is passed.
+        let disabled =
+            Scopes::configured_with(Some((uid, &missing_parent)), Ok("0".to_string()), None)
+                .unwrap();
+        assert!(disabled.root.is_none());
+
+        // Strict opt-in fails closed when pod metadata or cgroup directory is missing.
+        assert!(Scopes::configured_with(None, Ok("1".to_string()), None).is_err());
+        assert!(
+            Scopes::configured_with(Some((uid, &missing_parent)), Ok("1".to_string()), None)
+                .is_err()
+        );
+        assert!(Scopes::configured_with(
+            Some((uid, &missing_parent)),
+            Ok("1".to_string()),
+            Some("/sys/fs/cgroup/hanzo".into()),
+        )
+        .is_err());
+
+        // Invalid env value always fails closed.
+        assert!(Scopes::configured_with(None, Ok("maybe".to_string()), None).is_err());
+
+        // Default (unset) falls back cleanly when pod metadata is absent or cgroup path
+        // does not exist on disk (e.g. unit tests / non-kubelet environments).
+        let auto_none =
+            Scopes::configured_with(None, Err(std::env::VarError::NotPresent), None).unwrap();
+        assert!(auto_none.root.is_none());
+        let auto_missing = Scopes::configured_with(
+            Some((uid, &missing_parent)),
+            Err(std::env::VarError::NotPresent),
+            None,
+        )
+        .unwrap();
+        assert!(auto_missing.root.is_none());
     }
 
     #[test]

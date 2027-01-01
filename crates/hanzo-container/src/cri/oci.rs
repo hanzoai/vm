@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,6 +28,8 @@ use crate::cri::types::CriAuthConfig;
 
 const DEFAULT_OCI_PULL_CONCURRENCY: usize = 4;
 const MAX_OCI_PULL_CONCURRENCY: usize = 8;
+pub(crate) const DEFAULT_OCI_PULL_TIMEOUT_SECS: u64 = 600;
+pub(crate) const DEFAULT_OCI_PULL_PROGRESS_TIMEOUT_SECS: u64 = 60;
 
 fn oci_pull_concurrency() -> usize {
     std::env::var("HANZO_OCI_PULL_CONCURRENCY")
@@ -36,12 +39,108 @@ fn oci_pull_concurrency() -> usize {
         .unwrap_or(DEFAULT_OCI_PULL_CONCURRENCY)
 }
 
+pub(crate) fn oci_pull_timeout() -> Duration {
+    std::env::var("HANZO_OCI_PULL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(10, 3600)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_OCI_PULL_TIMEOUT_SECS))
+}
+
+pub(crate) fn oci_pull_progress_timeout() -> Duration {
+    std::env::var("HANZO_OCI_PULL_PROGRESS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(5, 600)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_OCI_PULL_PROGRESS_TIMEOUT_SECS))
+}
+
+/// Shared cancellation, overall wall-clock deadline, and per-stream stall budget for an OCI pull.
+#[derive(Clone)]
+pub(crate) struct PullControl {
+    cancel: Arc<AtomicBool>,
+    parent: Option<Arc<AtomicBool>>,
+    deadline: Instant,
+    progress_timeout: Duration,
+}
+
+impl PullControl {
+    pub(crate) fn new(
+        cancel: Arc<AtomicBool>,
+        timeout: Duration,
+        progress_timeout: Duration,
+    ) -> Self {
+        Self {
+            cancel,
+            parent: None,
+            deadline: Instant::now() + timeout,
+            progress_timeout,
+        }
+    }
+
+    pub(crate) fn default_uncancelled() -> Self {
+        Self::new(
+            Arc::new(AtomicBool::new(false)),
+            oci_pull_timeout(),
+            oci_pull_progress_timeout(),
+        )
+    }
+
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            parent: Some(Arc::clone(&self.cancel)),
+            deadline: self.deadline,
+            progress_timeout: self.progress_timeout,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn progress_timeout(&self) -> Duration {
+        self.progress_timeout
+    }
+
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        ensure!(!self.is_cancelled(), "OCI image pull cancelled");
+        ensure!(!self.remaining().is_zero(), "OCI image pull timed out");
+        Ok(())
+    }
+
+    pub(crate) fn sleep(&self, duration: Duration) -> Result<()> {
+        let until = (Instant::now() + duration).min(self.deadline);
+        loop {
+            self.check()?;
+            let rem = until.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(rem.min(Duration::from_millis(100)));
+        }
+    }
+}
+
 trait OciTransport: Sync {
     fn fetch_json_bytes(
         &self,
         api_path: &str,
         accept: &str,
         bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
     ) -> Result<(Vec<u8>, String, String)>;
 
     fn download_and_verify_blob(
@@ -50,6 +149,7 @@ trait OciTransport: Sync {
         expected_digest: &str,
         dest_file: &Path,
         bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
     ) -> Result<u64>;
 }
 
@@ -66,6 +166,7 @@ impl OciTransport for HttpOciTransport<'_> {
         api_path: &str,
         accept: &str,
         bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
     ) -> Result<(Vec<u8>, String, String)> {
         let url = format!("{}{api_path}", self.base_url);
         fetch_json_bytes(
@@ -75,6 +176,7 @@ impl OciTransport for HttpOciTransport<'_> {
             self.auth,
             bearer_token,
             self.mirror_base,
+            ctrl,
         )
     }
 
@@ -84,6 +186,7 @@ impl OciTransport for HttpOciTransport<'_> {
         expected_digest: &str,
         dest_file: &Path,
         bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
     ) -> Result<u64> {
         let url = format!("{}{api_path}", self.base_url);
         download_and_verify_blob(
@@ -94,6 +197,7 @@ impl OciTransport for HttpOciTransport<'_> {
             self.auth,
             bearer_token,
             self.mirror_base,
+            ctrl,
         )
     }
 }
@@ -109,9 +213,10 @@ impl OciTransport for ZapOciTransport<'_> {
         api_path: &str,
         accept: &str,
         bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
     ) -> Result<(Vec<u8>, String, String)> {
         self.client
-            .fetch_json_bytes(api_path, accept, self.auth, bearer_token)
+            .fetch_json_bytes_with_control(api_path, accept, self.auth, bearer_token, ctrl)
     }
 
     fn download_and_verify_blob(
@@ -120,13 +225,15 @@ impl OciTransport for ZapOciTransport<'_> {
         expected_digest: &str,
         dest_file: &Path,
         bearer_token: &mut Option<String>,
+        ctrl: &PullControl,
     ) -> Result<u64> {
-        self.client.download_and_verify_blob(
+        self.client.download_and_verify_blob_with_control(
             api_path,
             expected_digest,
             dest_file,
             self.auth,
             bearer_token,
+            ctrl,
         )
     }
 }
@@ -568,6 +675,15 @@ pub fn pull_oci_image(
     pull_oci_image_for_arch(images_dir, raw_ref, auth, current_oci_arch())
 }
 
+pub(crate) fn pull_oci_image_with_control(
+    images_dir: &Path,
+    raw_ref: &str,
+    auth: Option<&CriAuthConfig>,
+    ctrl: &PullControl,
+) -> Result<PulledOciImage> {
+    pull_oci_image_for_arch_with_control(images_dir, raw_ref, auth, current_oci_arch(), ctrl)
+}
+
 /// Same as [`pull_oci_image`], with an explicit target OCI architecture (`amd64` / `arm64`).
 pub fn pull_oci_image_for_arch(
     images_dir: &Path,
@@ -575,16 +691,36 @@ pub fn pull_oci_image_for_arch(
     auth: Option<&CriAuthConfig>,
     target_arch: &str,
 ) -> Result<PulledOciImage> {
+    let ctrl = PullControl::default_uncancelled();
+    pull_oci_image_for_arch_with_control(images_dir, raw_ref, auth, target_arch, &ctrl)
+}
+
+fn pull_oci_image_for_arch_with_control(
+    images_dir: &Path,
+    raw_ref: &str,
+    auth: Option<&CriAuthConfig>,
+    target_arch: &str,
+    ctrl: &PullControl,
+) -> Result<PulledOciImage> {
+    ctrl.check()?;
     let parsed = parse_image_ref(raw_ref)?;
     if crate::cri::registry::cloud::credential(&parsed, auth)?.is_some() {
         let agent = crate::cri::registry::cloud::agent()?;
         return pull_oci_image_from_endpoint(
-            &agent, images_dir, &parsed, &parsed.base_url(), None, auth, target_arch,
+            &agent,
+            images_dir,
+            &parsed,
+            &parsed.base_url(),
+            None,
+            auth,
+            target_arch,
+            ctrl,
         );
     }
 
     match crate::cri::oci_zap::plan_internal_zap_pull(&parsed.registry, &parsed.api_host)? {
         crate::cri::oci_zap::InternalZapPlan::UseZap(zap_cfg) => {
+            ctrl.check()?;
             match crate::cri::oci_zap::OciZapClient::connect(&zap_cfg) {
                 Ok(zap_client) => {
                     let transport = ZapOciTransport {
@@ -597,6 +733,7 @@ pub fn pull_oci_image_for_arch(
                         &parsed,
                         auth,
                         target_arch,
+                        ctrl,
                     );
                 }
                 Err(crate::cri::oci_zap::ZapConnectError::Fatal(err)) => {
@@ -635,6 +772,7 @@ pub fn pull_oci_image_for_arch(
 
     let mut last_err: Option<anyhow::Error> = None;
     for (idx, endpoint) in endpoints.iter().enumerate() {
+        ctrl.check()?;
         let mirror_base = (endpoint != &upstream).then_some(endpoint.as_str());
         match pull_oci_image_from_endpoint(
             &agent,
@@ -644,9 +782,13 @@ pub fn pull_oci_image_for_arch(
             mirror_base,
             auth,
             target_arch,
+            ctrl,
         ) {
             Ok(pulled) => return Ok(pulled),
             Err(err) => {
+                if ctrl.is_cancelled() || ctrl.remaining().is_zero() {
+                    return Err(err);
+                }
                 if idx + 1 < endpoints.len() {
                     tracing::warn!(
                         registry = %parsed.registry,
@@ -664,6 +806,7 @@ pub fn pull_oci_image_for_arch(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no OCI registry endpoints resolved")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pull_oci_image_from_endpoint(
     agent: &ureq::Agent,
     images_dir: &Path,
@@ -672,6 +815,7 @@ fn pull_oci_image_from_endpoint(
     mirror_base: Option<&str>,
     auth: Option<&CriAuthConfig>,
     target_arch: &str,
+    ctrl: &PullControl,
 ) -> Result<PulledOciImage> {
     ensure_allowed_oci_url(base_url)?;
     let transport = HttpOciTransport {
@@ -680,7 +824,7 @@ fn pull_oci_image_from_endpoint(
         auth,
         mirror_base,
     };
-    pull_oci_image_with_transport(&transport, images_dir, parsed, auth, target_arch)
+    pull_oci_image_with_transport(&transport, images_dir, parsed, auth, target_arch, ctrl)
 }
 
 fn pull_oci_image_with_transport<T: OciTransport>(
@@ -689,7 +833,9 @@ fn pull_oci_image_with_transport<T: OciTransport>(
     parsed: &OciImageRef,
     auth: Option<&CriAuthConfig>,
     target_arch: &str,
+    ctrl: &PullControl,
 ) -> Result<PulledOciImage> {
+    ctrl.check()?;
     let mut bearer_token = initial_bearer_token(auth);
 
     let manifest_path = format!(
@@ -698,7 +844,12 @@ fn pull_oci_image_with_transport<T: OciTransport>(
         parsed.manifest_reference()
     );
     let (mut manifest_bytes, _, content_type) = transport
-        .fetch_json_bytes(&manifest_path, MANIFEST_ACCEPT_HEADER, &mut bearer_token)
+        .fetch_json_bytes(
+            &manifest_path,
+            MANIFEST_ACCEPT_HEADER,
+            &mut bearer_token,
+            ctrl,
+        )
         .with_context(|| format!("fetching OCI manifest for '{}'", parsed.display_normalized()))?;
 
     if let Some(ref expected) = parsed.digest {
@@ -720,7 +871,12 @@ fn pull_oci_image_with_transport<T: OciTransport>(
             })?;
         let child_path = format!("/v2/{}/manifests/{}", parsed.repository, selected.digest);
         let (child_bytes, _, _) = transport
-            .fetch_json_bytes(&child_path, MANIFEST_ACCEPT_HEADER, &mut bearer_token)
+            .fetch_json_bytes(
+                &child_path,
+                MANIFEST_ACCEPT_HEADER,
+                &mut bearer_token,
+                ctrl,
+            )
             .with_context(|| format!("fetching child manifest {}", selected.digest))?;
         verify_sha256_bytes(&child_bytes, &selected.digest, "child manifest")?;
         let child_digest = selected.digest.clone();
@@ -745,6 +901,7 @@ fn pull_oci_image_with_transport<T: OciTransport>(
             &config_path,
             "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, */*",
             &mut bearer_token,
+            ctrl,
         )
         .with_context(|| format!("fetching OCI config blob {}", manifest.config.digest))?;
     verify_sha256_bytes(&config_bytes, &manifest.config.digest, "image config blob")?;
@@ -784,6 +941,7 @@ fn pull_oci_image_with_transport<T: OciTransport>(
             &staging_dir,
             &staging_rootfs,
             &mut bearer_token,
+            ctrl,
         )?;
         total_bytes += layer_bytes;
 
@@ -822,23 +980,33 @@ fn download_and_unpack_layers<T: OciTransport>(
     staging_dir: &Path,
     staging_rootfs: &Path,
     bearer_token: &mut Option<String>,
+    ctrl: &PullControl,
 ) -> Result<u64> {
     if layers.is_empty() {
         return Ok(0);
     }
 
+    let layer_ctrl = ctrl.child();
     let concurrency = oci_pull_concurrency().min(layers.len());
     if concurrency <= 1 {
         let mut total_bytes = 0u64;
         for (idx, layer) in layers.iter().enumerate() {
+            layer_ctrl.check()?;
             let blob_path = format!("/v2/{}/blobs/{}", ctx.repository, layer.digest);
             let tmp_blob = staging_dir.join(format!("layer-{idx}.blob"));
             let layer_bytes = ctx
                 .transport
-                .download_and_verify_blob(&blob_path, &layer.digest, &tmp_blob, bearer_token)
+                .download_and_verify_blob(
+                    &blob_path,
+                    &layer.digest,
+                    &tmp_blob,
+                    bearer_token,
+                    &layer_ctrl,
+                )
                 .with_context(|| format!("downloading layer {idx} ({})", layer.digest))?;
             total_bytes += layer_bytes;
 
+            layer_ctrl.check()?;
             unpack_oci_layer(&tmp_blob, &layer.media_type, staging_rootfs)
                 .with_context(|| format!("unpacking layer {idx} ({})", layer.digest))?;
             let _ = fs::remove_file(&tmp_blob);
@@ -848,7 +1016,6 @@ fn download_and_unpack_layers<T: OciTransport>(
 
     let initial_token = bearer_token.clone();
     let next_job = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel::<Result<(usize, u64)>>();
 
     std::thread::scope(|scope| {
@@ -856,9 +1023,9 @@ fn download_and_unpack_layers<T: OciTransport>(
             let tx = tx.clone();
             let mut worker_token = initial_token.clone();
             let next_job = &next_job;
-            let cancelled = &cancelled;
+            let worker_ctrl = layer_ctrl.clone();
             scope.spawn(move || {
-                while !cancelled.load(Ordering::Acquire) {
+                while !worker_ctrl.is_cancelled() && !worker_ctrl.remaining().is_zero() {
                     let idx = next_job.fetch_add(1, Ordering::Relaxed);
                     if idx >= layers.len() {
                         break;
@@ -873,6 +1040,7 @@ fn download_and_unpack_layers<T: OciTransport>(
                             &layer.digest,
                             &tmp_blob,
                             &mut worker_token,
+                            &worker_ctrl,
                         )
                         .with_context(|| format!("downloading layer {idx} ({})", layer.digest))
                     {
@@ -884,7 +1052,7 @@ fn download_and_unpack_layers<T: OciTransport>(
                         }
                         Err(err) => {
                             let _ = fs::remove_file(&tmp_blob);
-                            cancelled.store(true, Ordering::Release);
+                            worker_ctrl.cancel();
                             let _ = tx.send(Err(err));
                             break;
                         }
@@ -900,11 +1068,21 @@ fn download_and_unpack_layers<T: OciTransport>(
         let mut first_err: Option<anyhow::Error> = None;
 
         while next_unpack < layers.len() {
-            match rx.recv() {
+            if let Err(err) = layer_ctrl.check() {
+                layer_ctrl.cancel();
+                first_err = Some(err);
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(Ok((idx, bytes))) => {
                     total_bytes += bytes;
                     ready.insert(idx, bytes);
                     while ready.remove(&next_unpack).is_some() {
+                        if let Err(err) = layer_ctrl.check() {
+                            layer_ctrl.cancel();
+                            first_err = Some(err);
+                            break;
+                        }
                         let layer = &layers[next_unpack];
                         let tmp_blob = staging_dir.join(format!("layer-{next_unpack}.blob"));
                         let res = unpack_oci_layer(&tmp_blob, &layer.media_type, staging_rootfs)
@@ -913,7 +1091,7 @@ fn download_and_unpack_layers<T: OciTransport>(
                             });
                         let _ = fs::remove_file(&tmp_blob);
                         if let Err(err) = res {
-                            cancelled.store(true, Ordering::Release);
+                            layer_ctrl.cancel();
                             first_err = Some(err);
                             break;
                         }
@@ -924,11 +1102,12 @@ fn download_and_unpack_layers<T: OciTransport>(
                     }
                 }
                 Ok(Err(err)) => {
-                    cancelled.store(true, Ordering::Release);
+                    layer_ctrl.cancel();
                     first_err = Some(err);
                     break;
                 }
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
 

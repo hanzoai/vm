@@ -19,12 +19,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 
+use crate::cri::oci::PullControl;
 use crate::cri::types::CriAuthConfig;
 
 pub(crate) mod cloud;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_HANZO_PQ_CA_CERT: &str = "/etc/hanzo/pq-zap-tls/ca.crt";
 
@@ -94,6 +96,7 @@ pub(crate) fn build_http_agent() -> Result<ureq::Agent> {
         .tls_config(tls)
         .http_status_as_error(false)
         .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(DEFAULT_RECV_RESPONSE_TIMEOUT))
         .timeout_global(Some(DEFAULT_GLOBAL_TIMEOUT))
         .max_idle_connections_per_host(8)
         .build();
@@ -229,21 +232,33 @@ fn disconnected(err: &std::io::Error) -> bool {
 struct Retries {
     started: Instant,
     attempt: u32,
+    ctrl: PullControl,
 }
 
 impl Retries {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_control(PullControl::default_uncancelled())
+    }
+
+    fn with_control(ctrl: PullControl) -> Self {
         Self {
             started: Instant::now(),
             attempt: 0,
+            ctrl,
         }
     }
 
     fn remaining(&self) -> Duration {
-        DEFAULT_GLOBAL_TIMEOUT.saturating_sub(self.started.elapsed())
+        DEFAULT_GLOBAL_TIMEOUT
+            .saturating_sub(self.started.elapsed())
+            .min(self.ctrl.remaining())
     }
 
     fn next(&mut self, after: Option<&str>) -> Option<Duration> {
+        if self.ctrl.is_cancelled() {
+            return None;
+        }
         let delay = retry_delay(self.attempt, after)?;
         if delay >= self.remaining() {
             return None;
@@ -252,11 +267,16 @@ impl Retries {
         Some(delay)
     }
 
+    fn sleep(&self, delay: Duration) -> Result<()> {
+        self.ctrl.sleep(delay)
+    }
+
     fn get(
         &mut self,
         request: impl Fn(Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         loop {
+            self.ctrl.check()?;
             let remaining = self.remaining();
             ensure!(!remaining.is_zero(), "OCI registry GET timed out");
             let result = request(remaining);
@@ -273,7 +293,7 @@ impl Retries {
                 return Ok(result?);
             };
             drop(result);
-            std::thread::sleep(delay);
+            self.sleep(delay)?;
         }
     }
 }
@@ -355,7 +375,9 @@ pub(crate) fn fetch_json_bytes(
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
     mirror_base: Option<&str>,
+    ctrl: &PullControl,
 ) -> Result<(Vec<u8>, String, String)> {
+    ctrl.check()?;
     let resp = get_with_auth_retry(
         agent,
         url,
@@ -363,7 +385,7 @@ pub(crate) fn fetch_json_bytes(
         auth,
         bearer_token,
         mirror_base,
-        &mut Retries::new(),
+        &mut Retries::with_control(ctrl.clone()),
     )?;
     let status = resp.status().as_u16();
     let header_digest = resp
@@ -397,6 +419,7 @@ pub(crate) fn fetch_json_bytes(
     Ok((bytes, digest, content_type))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn download_and_verify_blob(
     agent: &ureq::Agent,
     url: &str,
@@ -405,9 +428,11 @@ pub(crate) fn download_and_verify_blob(
     auth: Option<&CriAuthConfig>,
     bearer_token: &mut Option<String>,
     mirror_base: Option<&str>,
+    ctrl: &PullControl,
 ) -> Result<u64> {
-    let mut retries = Retries::new();
+    let mut retries = Retries::with_control(ctrl.clone());
     'download: loop {
+        ctrl.check()?;
         let resp =
             get_with_auth_retry(agent, url, "", auth, bearer_token, mirror_base, &mut retries)?;
         let status = resp.status().as_u16();
@@ -430,6 +455,7 @@ pub(crate) fn download_and_verify_blob(
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
+            ctrl.check()?;
             let read = match reader.read(&mut buf) {
                 Ok(0) if length.is_some_and(|len| total < len) => {
                     Err(std::io::ErrorKind::UnexpectedEof.into())
@@ -444,7 +470,7 @@ pub(crate) fn download_and_verify_blob(
             {
                 drop(reader);
                 drop(out);
-                std::thread::sleep(delay);
+                retries.sleep(delay)?;
                 continue 'download;
             }
             let n = read?;

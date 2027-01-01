@@ -35,7 +35,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, Tc
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -681,6 +681,16 @@ impl TaskRpcResponse {
 
 static DEFAULT_CRI_STATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Native ZAP Task + CRI service dispatcher backed by [`RuntimeManager`] and [`CriService`].
 pub struct TaskService {
     runtime: Arc<RuntimeManager>,
@@ -712,7 +722,11 @@ impl TaskService {
 
     /// Dispatch a single [`TaskRpcRequest`] against the underlying [`RuntimeManager`].
     pub fn dispatch(&self, req: TaskRpcRequest) -> TaskRpcResponse {
-        match self.dispatch_inner(req) {
+        self.dispatch_with_cancel(req, &NO_CANCEL)
+    }
+
+    fn dispatch_with_cancel(&self, req: TaskRpcRequest, cancel: &AtomicBool) -> TaskRpcResponse {
+        match self.dispatch_inner(req, cancel) {
             Ok(result) => TaskRpcResponse::ok(result),
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -722,7 +736,7 @@ impl TaskService {
         }
     }
 
-    fn dispatch_inner(&self, req: TaskRpcRequest) -> Result<TaskRpcResult> {
+    fn dispatch_inner(&self, req: TaskRpcRequest, cancel: &AtomicBool) -> Result<TaskRpcResult> {
         match req {
             TaskRpcRequest::State { id, exec_id } => {
                 Ok(TaskRpcResult::State(self.runtime.state(&id, &exec_id)?))
@@ -860,7 +874,9 @@ impl TaskService {
                 image,
                 auth,
                 sandbox_config,
-            } => self.cri.pull_image(image, auth, sandbox_config),
+            } => self
+                .cri
+                .pull_image_cancellable(image, auth, sandbox_config, cancel),
             TaskRpcRequest::CriRemoveImage { image } => self.cri.remove_image(image),
             TaskRpcRequest::CriImageFsInfo => self.cri.image_fs_info(),
             TaskRpcRequest::CriReopenContainerLog { container_id } => {
@@ -3636,6 +3652,7 @@ struct UnixRpcJob {
     header: ZapFrameHeader,
     req: TaskRpcRequest,
     writer: Arc<Mutex<SharedUnixStream>>,
+    cancelled: Arc<AtomicBool>,
     _conn_guard: Arc<ConnGuard<Arc<UnixStream>>>,
 }
 
@@ -3679,6 +3696,8 @@ fn serve_zap_unix_conn(
         tracker: Arc::clone(tracker),
         conn_id,
     });
+    let conn_cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&conn_cancelled));
     let writer = Arc::new(Mutex::new(SharedUnixStream(Arc::clone(&shared))));
     let mut reader = BufReader::with_capacity(ZAP_READ_BUF_CAP, SharedUnixStream(shared));
 
@@ -3712,6 +3731,7 @@ fn serve_zap_unix_conn(
                 header,
                 req,
                 writer: Arc::clone(&writer),
+                cancelled: Arc::clone(&conn_cancelled),
                 _conn_guard: Arc::clone(&conn_guard),
             });
             continue;
@@ -3787,10 +3807,13 @@ pub fn serve_zap_unix_listener(listener: ZapUnixListener, service: Arc<TaskServi
         "hc-zap-rpc",
         MAX_ZAP_DISPATCH_WORKERS,
         move |job: UnixRpcJob, _rx_buf, tx_buf| {
-            if svc_rpc.runtime().is_shutdown() {
+            if svc_rpc.runtime().is_shutdown() || job.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            let resp = svc_rpc.dispatch(job.req);
+            let resp = svc_rpc.dispatch_with_cancel(job.req, &job.cancelled);
+            if job.cancelled.load(Ordering::Acquire) {
+                return;
+            }
             if let Err(e) = encode_zap_response_into(
                 ZapTransport::Unix,
                 job.header.opcode,
