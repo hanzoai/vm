@@ -1,4 +1,4 @@
-# Canonical CI for hanzoai/vm — runs natively on Hanzo Factory (ci.hanzo.ai / git.hanzo.ai).
+# Canonical CI for hanzoai/vm — runs natively on Hanzo Factory (git.zt).
 # GitHub is a mirror only; there are no .github/workflows files so jobs never duplicate.
 # Runner labels come from hanzoai/.github/RUNNERS.md. The Factory has no
 # darwin-arm64 pool, so macOS runs from macos.yml when one is attached.
@@ -10,15 +10,20 @@ on:
   pull_request:
   workflow_dispatch:
 
-# No concurrency: here. The Factory gives a branch's queue to its newest commit;
-# a job that has started finishes, and every tag builds.
+concurrency:
+  group: vm-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   linux-arm64:
-    runs-on: linux-arm64
+    runs-on: [linux-arm64, cpu=6, mem=6Gi, disk-req=5Gi]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +31,7 @@ jobs:
       - uses: ./.hanzo/actions/linux-rust
 
   linux-amd64:
-    runs-on: linux-amd64
+    runs-on: [linux-amd64, cpu=6, mem=6Gi, disk-req=5Gi]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

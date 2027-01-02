@@ -4,9 +4,16 @@ name: macos
 on:
   workflow_dispatch:
 
+concurrency:
+  group: vm-macos-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   macos:
