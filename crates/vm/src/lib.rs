@@ -19,8 +19,8 @@ pub use gpu::{
 };
 pub use private::private_dir;
 pub use sandbox::{
-    command_line, detect_rootfs_fstype, BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode,
-    MountConfig, PortForwardHandle, RootfsFormat, Sandbox, ShareConfig, TapConfig,
+    command_line, detect_rootfs_fstype, BalloonConfig, DiskCacheMode, DiskConfig, GuestOs,
+    MountCacheMode, MountConfig, PortForwardHandle, RootfsFormat, Sandbox, ShareConfig, TapConfig,
     VirtioFsCacheMode, VmConfigBuilder,
 };
 pub use vm_proto::{

@@ -241,6 +241,16 @@ pub struct TapConfig {
     pub mac: Option<[u8; 6]>,
 }
 
+/// Guest operating system profile for direct kernel boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuestOs {
+    /// Standard Linux guest (OS1) with vm-guest vsock control agent and virtio-balloon.
+    #[default]
+    Linux,
+    /// Hanzo OS2 (Project Seijaku) VirtIO-first guest booted directly over serial console.
+    Os2,
+}
+
 // --- VmConfigBuilder ---
 
 pub struct VmConfigBuilder {
@@ -250,6 +260,8 @@ pub struct VmConfigBuilder {
     overlay_rootfs: bool,
     extra_disks: Vec<DiskConfig>,
     initrd: Option<String>,
+    command_line: Option<String>,
+    guest_os: GuestOs,
     cpus: usize,
     nested_virt: bool,
     pin_cpus: bool,
@@ -279,6 +291,8 @@ impl VmConfigBuilder {
             overlay_rootfs: false,
             extra_disks: Vec::new(),
             initrd: None,
+            command_line: None,
+            guest_os: GuestOs::Linux,
             cpus: 2,
             nested_virt: false,
             pin_cpus: false,
@@ -457,6 +471,18 @@ impl VmConfigBuilder {
         self
     }
 
+    /// Override the kernel command line verbatim (skips Linux root/auth injection).
+    pub fn command_line(mut self, cmdline: impl Into<String>) -> Self {
+        self.command_line = Some(cmdline.into());
+        self
+    }
+
+    /// Select the guest OS profile (`Linux` or `Os2`).
+    pub fn guest_os(mut self, guest: GuestOs) -> Self {
+        self.guest_os = guest;
+        self
+    }
+
     pub fn build(mut self) -> Result<Sandbox> {
         let kernel_path = self.kernel.take().context("kernel path is required")?;
         let rootfs_path = self.rootfs.take().context("rootfs path is required")?;
@@ -495,20 +521,27 @@ impl VmConfigBuilder {
         let use_overlay = self.overlay_rootfs || rootfs_format.is_immutable();
         let rootfs_read_only = self.rootfs_read_only || use_overlay;
 
-        let mut cmdline = build_rootfs_command_line(
-            self.verbose,
-            self.console,
-            rootfs_format,
-            rootfs_read_only,
-            use_overlay,
-        );
-        if self.network_tap.is_some() {
-            cmdline.push_str(" hanzo.net=tap");
-        } else if let Some(ref cidr) = self.guest_cidr {
-            cmdline.push_str(&format!(" hanzo.guest_cidr={cidr}"));
-        }
-        cmdline.push(' ');
-        cmdline.push_str(&auth::cmdline_arg(&token));
+        let cmdline = if let Some(ref custom) = self.command_line {
+            custom.clone()
+        } else if self.guest_os == GuestOs::Os2 {
+            "serial_debug pci=none root=lun1:0:0 init=/init graphics_subsystem_mode=off".to_string()
+        } else {
+            let mut cmdline = build_rootfs_command_line(
+                self.verbose,
+                self.console,
+                rootfs_format,
+                rootfs_read_only,
+                use_overlay,
+            );
+            if self.network_tap.is_some() {
+                cmdline.push_str(" hanzo.net=tap");
+            } else if let Some(ref cidr) = self.guest_cidr {
+                cmdline.push_str(&format!(" hanzo.guest_cidr={cidr}"));
+            }
+            cmdline.push(' ');
+            cmdline.push_str(&auth::cmdline_arg(&token));
+            cmdline
+        };
         boot_loader.set_command_line(&cmdline);
 
         let memory_bytes = self.memory_mb * 1024 * 1024;
@@ -671,16 +704,18 @@ impl VmConfigBuilder {
             config.set_directory_sharing_devices(&fs_devices);
         }
 
-        if let Some(ref balloon) = self.balloon {
-            config.set_memory_balloon_devices(&[VirtioMemoryBalloonDevice::with_options(
-                balloon.size_bytes,
-                balloon.deflate_on_oom,
-                balloon.free_page_reporting,
-            )]);
-        }
+        if self.guest_os == GuestOs::Linux {
+            if let Some(ref balloon) = self.balloon {
+                config.set_memory_balloon_devices(&[VirtioMemoryBalloonDevice::with_options(
+                    balloon.size_bytes,
+                    balloon.deflate_on_oom,
+                    balloon.free_page_reporting,
+                )]);
+            }
 
-        let socket_device = VirtioSocketDevice::new();
-        config.set_socket_devices(&[socket_device]);
+            let socket_device = VirtioSocketDevice::new();
+            config.set_socket_devices(&[socket_device]);
+        }
 
         config.set_entropy_devices(&[VirtioEntropyDevice::new()]);
 

@@ -883,9 +883,18 @@ fn generate_fdt(
 
     // /chosen
     let chosen = fdt.begin_node("chosen").unwrap();
-    let mut bootargs = format!("{cmdline} pci=off");
-    if initrd_addr.is_none() {
-        bootargs.push_str(" noinitrd");
+    let mut bootargs = cmdline.to_string();
+    if !cmdline.contains("pci=") {
+        if !bootargs.is_empty() {
+            bootargs.push(' ');
+        }
+        bootargs.push_str("pci=off");
+    }
+    if initrd_addr.is_none() && !cmdline.contains("noinitrd") && !cmdline.contains("serial_debug") {
+        if !bootargs.is_empty() {
+            bootargs.push(' ');
+        }
+        bootargs.push_str("noinitrd");
     }
     fdt.property_string("bootargs", &bootargs).unwrap();
     fdt.property_string("stdout-path", "/pl011@9000000")
@@ -1013,5 +1022,32 @@ fn generate_fdt(
     fdt.end_node(root).unwrap();
     fdt.finish()
         .map_err(|e| VzError::new(format!("FDT finish: {}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_fdt_preserves_os2_pci_none_and_defaults_linux_pci_off() {
+        let os2_fdt = generate_fdt(
+            1,
+            512 * 1024 * 1024,
+            "serial_debug pci=none root=lun1:0:0 init=/init",
+            None,
+            0,
+            2,
+        )
+        .unwrap();
+        let os2_s = String::from_utf8_lossy(&os2_fdt);
+        assert!(os2_s.contains("serial_debug pci=none root=lun1:0:0 init=/init"));
+        assert!(!os2_s.contains("pci=off"));
+        assert!(!os2_s.contains("noinitrd"));
+
+        let linux_fdt = generate_fdt(2, 512 * 1024 * 1024, "console=ttyAMA0 root=/dev/vda", None, 0, 2)
+            .unwrap();
+        let linux_s = String::from_utf8_lossy(&linux_fdt);
+        assert!(linux_s.contains("console=ttyAMA0 root=/dev/vda pci=off noinitrd"));
+    }
 }
 

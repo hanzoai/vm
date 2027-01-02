@@ -7,6 +7,18 @@ use crate::resize::parse_size_mb;
 
 #[derive(clap::Args)]
 pub(crate) struct VmArgs {
+    /// Target guest CPU architecture (`amd64` or `arm64`); same-arch uses native hypervisor, cross-arch uses QEMU TCG
+    #[arg(long, value_name = "ARCH")]
+    pub arch: Option<String>,
+
+    /// Guest operating system profile (`linux` or `os2`; default: linux)
+    #[arg(long, value_name = "GUEST")]
+    pub guest: Option<String>,
+
+    /// Override the guest kernel command line verbatim
+    #[arg(long, value_name = "CMDLINE")]
+    pub cmdline: Option<String>,
+
     /// Number of CPU cores
     #[arg(long)]
     pub cpus: Option<usize>,

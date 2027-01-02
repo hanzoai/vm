@@ -25,7 +25,7 @@ pub(crate) fn clone_file(src: &str, dst: &str) -> Result<()> {
 pub(crate) use vm::clone_file;
 
 use vm::{
-    BalloonConfig, DiskCacheMode, DiskConfig, MountCacheMode, MountConfig,
+    BalloonConfig, DiskCacheMode, DiskConfig, GuestOs, MountCacheMode, MountConfig,
     PortMapping, Sandbox, ShareConfig, TapConfig,
 };
 
@@ -59,6 +59,8 @@ pub(crate) struct Plan {
     pub cas_index: Option<String>,
     pub kernel_path: String,
     pub initrd_path: Option<String>,
+    pub guest_os: GuestOs,
+    pub command_line: Option<String>,
     pub cpus: usize,
     pub nested_virt: bool,
     pub pin_cpus: bool,
@@ -156,16 +158,36 @@ fn validate_source_size(source: &str, indexed: bool, disk_size: u64) -> Result<(
     require_capacity(target, current)
 }
 
+pub(crate) fn parse_guest_os(raw: Option<&str>) -> Result<GuestOs> {
+    match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("linux") | Some("os1") => Ok(GuestOs::Linux),
+        Some("os2") | Some("seijaku") | Some("serenity") => Ok(GuestOs::Os2),
+        Some(other) => bail!("unsupported --guest '{other}' (expected linux or os2)"),
+    }
+}
+
 /// Resolve a launch: flags over config over defaults, assets downloaded if
 /// missing, the root image chosen. Touches no instance state.
 pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan> {
     trace_boot("plan start");
-    let cpus = vm.cpus.or(cfg.cpus).unwrap_or(2);
+    let guest_os = parse_guest_os(vm.guest.as_deref())?;
+    let command_line = vm.cmdline.clone();
+    let default_cpus = if guest_os == GuestOs::Os2 && cfg!(target_arch = "aarch64") {
+        1
+    } else {
+        2
+    };
+    let cpus = vm.cpus.or(cfg.cpus).unwrap_or(default_cpus);
     let nested_virt = vm.nested_virt || cfg.nested_virt.unwrap_or(false);
     let pin_cpus = vm.pin_cpus || cfg.pin_cpus.unwrap_or(false);
     let lock_memory = vm.lock_memory || cfg.lock_memory.unwrap_or(false);
-    let memory = vm.memory.or(cfg.memory).unwrap_or(2048);
-    let balloon = Some(BalloonConfig::default());
+    let default_memory = if guest_os == GuestOs::Os2 { 512 } else { 2048 };
+    let memory = vm.memory.or(cfg.memory).unwrap_or(default_memory);
+    let balloon = if guest_os == GuestOs::Os2 {
+        None
+    } else {
+        Some(BalloonConfig::default())
+    };
     let explicit_disk_size = vm.disk_size.or(cfg.disk_size);
     let allow_net = vm.allow_net || cfg.allow_net.unwrap_or(false);
     let allow_host_writes = vm.allow_host_writes || cfg.allow_host_writes.unwrap_or(false);
@@ -335,17 +357,19 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
                     rootfs_path
                 );
             }
-            stamp::require(
-                &rootfs_path,
-                &format!("the root filesystem {}", rootfs_path),
-            )?;
+            if guest_os == GuestOs::Linux {
+                stamp::require(
+                    &rootfs_path,
+                    &format!("the root filesystem {}", rootfs_path),
+                )?;
+            }
             rootfs_path
         }
     };
 
     let immutable_rootfs =
         vm.immutable_rootfs || (cas_index.is_none() && is_immutable_rootfs(&source));
-    let no_copy_rootfs = vm.no_copy_rootfs || immutable_rootfs;
+    let no_copy_rootfs = vm.no_copy_rootfs || immutable_rootfs || guest_os == GuestOs::Os2;
 
     let disk_size = if no_copy_rootfs {
         anyhow::ensure!(
@@ -367,6 +391,8 @@ pub(crate) fn plan(vm: &VmArgs, cfg: &Config, from: Option<&str>) -> Result<Plan
         cas_index,
         kernel_path,
         initrd_path,
+        guest_os,
+        command_line,
         cpus,
         nested_virt,
         pin_cpus,
@@ -741,8 +767,12 @@ pub(crate) fn build_sandbox(
     let mut builder = Sandbox::builder()
         .kernel(&prepared.kernel_path)
         .rootfs(&prepared.work_rootfs)
-        .rootfs_read_only(prepared.no_copy_rootfs || prepared.immutable_rootfs)
+        .rootfs_read_only(
+            prepared.guest_os == GuestOs::Linux
+                && (prepared.no_copy_rootfs || prepared.immutable_rootfs),
+        )
         .overlay_rootfs(prepared.immutable_rootfs)
+        .guest_os(prepared.guest_os)
         .cpus(prepared.cpus)
         .nested_virt(prepared.nested_virt)
         .pin_cpus(prepared.pin_cpus)
@@ -770,6 +800,10 @@ pub(crate) fn build_sandbox(
 
     if let Some(uri) = nbd_uri {
         builder = builder.nbd_uri(uri);
+    }
+
+    if let Some(ref cmdline) = prepared.command_line {
+        builder = builder.command_line(cmdline.clone());
     }
 
     if let Some(initrd) = &prepared.initrd_path {

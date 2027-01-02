@@ -4,6 +4,7 @@ mod checkpoint;
 mod cli;
 mod config;
 mod measure;
+mod qemu;
 mod resize;
 mod signal;
 mod stamp;
@@ -154,22 +155,49 @@ fn main() -> Result<()> {
             };
 
             let plan = boot::plan(&vm, &cfg, from.as_deref())?;
+            if let Some(cross_target) =
+                qemu::resolve_cross_arch(vm.arch.as_deref(), qemu::TargetArch::host())?
+            {
+                let cmdline = plan.command_line.clone().unwrap_or_else(|| {
+                    if plan.guest_os == vm::GuestOs::Os2 {
+                        "serial_debug pci=none root=lun1:0:0 init=/init graphics_subsystem_mode=off"
+                            .to_string()
+                    } else if cross_target == qemu::TargetArch::Aarch64 {
+                        "console=ttyAMA0 root=/dev/vda rw".to_string()
+                    } else {
+                        "console=ttyS0 root=/dev/vda rw".to_string()
+                    }
+                });
+                let code = qemu::run(&qemu::QemuConfig {
+                    target: cross_target,
+                    cpus: plan.cpus,
+                    memory_mb: plan.memory,
+                    kernel: plan.kernel_path,
+                    rootfs: plan.source_rootfs,
+                    initrd: plan.initrd_path,
+                    cmdline,
+                    read_only_rootfs: plan.no_copy_rootfs && plan.guest_os == vm::GuestOs::Linux,
+                    enable_net: plan.proxy_config.is_some() || plan.net_tap.is_some(),
+                })?;
+                process::exit(code);
+            }
+            let use_console = console || plan.guest_os == vm::GuestOs::Os2;
             // What is about to be booted, stated before it is. Taken here,
             // where the source images are still the only thing that exists,
             // and only where something reads it: the stdio wire reports it to
             // whatever is driving the vm. A command run in a vm and thrown
             // away has nobody to tell.
             let launch = if stdio {
-                Some(measure::launch(&plan, console, &mut measure::cache(false))?)
+                Some(measure::launch(&plan, use_console, &mut measure::cache(false))?)
             } else {
                 None
             };
             let prepared =
-                boot::prepare_vm_with_persist(plan, !stdio && !console, persist.as_deref())?;
+                boot::prepare_vm_with_persist(plan, !stdio && !use_console, persist.as_deref())?;
 
             let result = if let Some(launch) = &launch {
                 stdio::run_stdio(&prepared, launch)
-            } else if console {
+            } else if use_console {
                 run_console(&prepared)
             } else {
                 boot::run_command(&prepared, &command).map(|r| r.exit_code)
