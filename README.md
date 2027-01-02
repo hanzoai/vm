@@ -38,14 +38,14 @@ cluster boundary with unconditional post-quantum transport security:
   execution run directly over `zap+vsock://` with exclusive per-guest vsock
   CIDs, per-run 256-bit guest auth tokens, host-only CID 2 enforcement, and
   vsock loopback disabled in the guest kernel.
-- **Pure-PQ mTLS (`zap+pq://`, `MLKEM1024` + `ML-DSA-65`)**: Outbound proxy
+- **Pure-PQ mTLS (`zap://`, `MLKEM1024` + `ML-DSA-65`)**: Outbound proxy
   and remote checkpoint/Quasar control hops enforce strict TLS 1.3 with pure
   post-quantum `MLKEM1024` key exchange and `ML-DSA-65` identities anchored to
   the native Hanzo Root CA (`/etc/hanzo/pki/ca.crt`), failing closed on
   classical-only or unauthenticated peers.
 - **`.zt` internal service identity (`vm.zt`, `*.zt`)**: Pass
   `--zt-service <domain>[:<port>][=<host:port>]` (such as `api.hanzo.zt`,
-  `s3.zt:18901`, or `oci.zt:443`) to project dark `.zt` services into the guest
+  `zap://s3.zt`, or `oci.zt:443`) to project dark `.zt` services into the guest
   through a host-managed Hanzo ZT tunnel without ever exposing host identities,
   certificates, or tokens inside the microVM.
 
